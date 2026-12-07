@@ -1,0 +1,11 @@
+[package]
+name = "kernel-fs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+description = "kernel VFS and filesystems"
+
+[dependencies]
+kernel-abi = { path = "../kernel-abi" }
+kernel-core = { path = "../kernel-core" }
