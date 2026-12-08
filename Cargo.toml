@@ -9,3 +9,4 @@ description = "kernel VFS and filesystems"
 [dependencies]
 kernel-abi = { path = "../kernel-abi" }
 kernel-core = { path = "../kernel-core" }
+ext4-ro = { path = "../../libs/ext4-ro" }

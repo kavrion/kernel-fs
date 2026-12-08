@@ -1,23 +1,31 @@
 //! kernel-fs: virtual filesystem, mount registry and filesystem drivers.
 //!
-//! Layering: `kernel` composes this crate; `kernel-fs` depends only on
-//! `kernel-abi` and `kernel-core`. No `unsafe` is allowed here.
+//! Layering: `kernel` composes this crate; `kernel-fs` depends on
+//! `kernel-abi`, `kernel-core` and the local `ext4-ro` reader. No `unsafe` is
+//! allowed here.
 //!
 //! Implemented today:
 //! - path normalization and relative resolution ([`path`]);
 //! - VFS traits and mount registry ([`vfs`], [`mount`]);
 //! - a working in-memory tmpfs ([`tmpfs`]);
+//! - a static devtmpfs with character devices and console callbacks
+//!   ([`devfs`]);
+//! - a read-only ext4 mount over any [`block::BlockDevice`] ([`ext4_fs`]);
 //! - ext4/btrfs superblock probes that fail with `NotSupported` after magic
 //!   checks ([`ext4`], [`btrfs`]);
-//! - overlay/proc/sys/dev driver placeholders.
+//! - a static read-only procfs ([`procfs`]);
+//! - a read/write overlay with whiteouts and copy-up ([`overlay`]);
+//! - a sysfs placeholder ([`sysfs`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+pub mod block;
 pub mod btrfs;
 pub mod devfs;
 pub mod ext4;
+pub mod ext4_fs;
 pub mod mount;
 pub mod overlay;
 pub mod path;
@@ -26,9 +34,11 @@ pub mod sysfs;
 pub mod tmpfs;
 pub mod vfs;
 
+pub use block::BlockDevice;
 pub use btrfs::Btrfs;
 pub use devfs::DevFs;
 pub use ext4::Ext4;
+pub use ext4_fs::{Ext4Device, Ext4Fs};
 pub use mount::{MountFlags, MountPoint};
 pub use overlay::{OverlayConfig, OverlayFs};
 pub use procfs::ProcFs;

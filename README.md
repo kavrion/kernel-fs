@@ -3,57 +3,95 @@
 ## Propósito
 
 `kernel-fs` implementa la capa de ficheros del kernel: objetos del VFS,
-resolución de paths, tabla de montajes y drivers de filesystem. El objetivo de
-la fase actual es tener una base real y testeable sobre la que `kernel`
-pueda montar `/`, `/tmp` y `/run`, y preparar la lectura de rootfs Arch.
+resolución de paths, tabla de montajes y drivers de filesystem. Es la base real
+y testeable sobre la que `kernel` monta `/`, `/dev`, `/proc`, `/mnt` y
+`/overlay`, y la que integra la lectura de ext4 read-only de `libs/ext4-ro`.
 
 ## Capa
 
-Segunda capa de servicios. Depende solo de `kernel-abi` (tipos y errno) y
-`kernel-core` (`KernelError`/`KernelResult`, `SpinLock`). No contiene `unsafe`.
+Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
+`kernel-core` (`KernelError`/`KernelResult`, `SpinLock`) y de la librería local
+`libs/ext4-ro` por path. No contiene `unsafe`.
 
 ## Interfaz pública
 
 - `vfs`: traits `Inode`, `File`, `FileSystem` y `Mount`; `InodeFile`; `Vfs`
-  (registro de montajes, `resolve`, `open`, `create`, `mkdir`, `unlink`,
-  `rmdir`); `DirEntry`, `FileType`, `StatFs` y constantes `S_IF*`.
+  (registro de montajes, `mount`, `mount_fs`, `umount`, `resolve`,
+  `resolve_relative`, `mount_snapshot`, `open`, `create`, `mkdir`, `unlink`,
+  `rmdir`), `walk_mount`; `DirEntry`, `FileType`, `StatFs` y constantes
+  `S_IF*`.
 - `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name` y límites
   (`MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`).
 - `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...) y `MountPoint`.
 - `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, lectura,
   escritura, truncado, `lookup`, `readdir`, `unlink` y `rmdir`.
-- `ext4`: `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`,
-  `Ext4ExtentIndex`, `probe` y `mount_ro` (valida magic y devuelve
-  `NotSupported`).
+- `block`: trait `BlockDevice` (`block_size`, `read_blocks`) para dispositivos
+  de bloques síncronos y de solo lectura; `BLOCK_SIZE = 512`.
+- `ext4`: estructuras on-disk (`Ext4Superblock`, `Ext4Inode`,
+  `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`) y sonda `probe`/
+  `mount_ro` (valida magic y devuelve `NotSupported`).
+- `ext4_fs`: `Ext4Fs` (monta `ext4_ro::Ext4` sobre un `Arc<dyn BlockDevice>`)
+  y `Ext4Device` (adaptador al trait de `ext4-ro`). Expone la raíz como
+  `InodeRef`, `lookup`/`readdir`/`read` reales y mutaciones `EROFS`.
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
-- `overlay`, `procfs`, `sysfs`, `devfs`: tipos de driver que aceptan la
-  configuración y devuelven `NotSupported`.
+- `procfs`: `ProcFs`, procfs mínimo read-only construido sobre un `Tmpfs`
+  privado en cada `mount`; árbol estático (`uptime`, `meminfo`, `version`,
+  `cmdline`, `filesystems`, `mounts`, `self/` y `1/`) con nodos envueltos para
+  devolver `EROFS` en cualquier mutación.
+- `devfs`: `DevFs`, devtmpfs estático con nodos de carácter reales
+  (`null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`), directorio
+  raíz con `lookup`/`readdir`, `set_console_io` para conectar la consola del
+  kernel y `FileSystem::mount` que construye el árbol.
+- `overlay`: `OverlayFs::new(lower, upper, work)` monta un overlay read/write
+  sobre dos `InodeRef` de directorio; `lookup`/`read` leen upper y caen a lower,
+  `create`/`mkdir`/`write`/`truncate` escriben en upper con copy-up, `unlink`/
+  `rmdir` crean whiteouts `.wh.<name>`, y `readdir` fusiona ambas capas. El
+  workdir se valida pero no se usa. `OverlayConfig` conserva el triple textual
+  lower/upper/work para el futuro parser de datos de montaje.
+- `sysfs`: placeholder que devuelve `NotSupported`.
 
 ## Dependencias
 
 ```
-kernel-fs -> kernel-abi, kernel-core
+kernel-fs -> kernel-abi, kernel-core, ext4-ro (path ../../libs/ext4-ro)
 ```
 
 Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
 
 ## Estado
 
-- VFS, normalización de paths, montajes y tmpfs: implementados y con tests de
-  host.
-- ext4: estructuras de superbloque/inodo/extent y sonda de montaje; recorrido
-  de inodos, extents y directorios pendiente.
+- VFS, normalización de paths, montajes y tmpfs: implementados; la suite de
+  host suma 61 tests.
+- procfs: árbol estático read-only con `mount` y `readdir` funcionales; no
+  refleja estado real del kernel ni procesos, y `self/` y `1/` comparten el
+  mismo contenido fijo.
+- devtmpfs: árbol estático de siete nodos de carácter. No hay hotplug, modelo
+  de dispositivos ni block devices: el árbol se reconstruye en cada `mount` y
+  nunca cambia mientras está montado. `random`/`urandom` usan xorshift64*
+  (no son CSPRNG); `console`/`tty` dependen de callbacks instalados por el
+  kernel y devuelven `ENXIO` si faltan. `full` responde `ENOSPC` en escritura.
+- ext4: recorrido read-only real mediante `libs/ext4-ro`; `Ext4Fs::new`
+  valida superbloque/descriptores y expone raíz (`ino` 2), `lookup`,
+  `readdir` y `read` sobre un `BlockDevice`. Montado por el kernel en `/mnt`
+  (ver `kernel`), siempre `RDONLY`. Sin escritura, journal replay ni page
+  cache; un solo dispositivo por montaje. El overlay es un driver aparte
+  (`overlay.rs`) que compone dos árboles ya resueltos, no una capa de ext4.
 - btrfs: superbloque y sonda; árboles chunk/root/extent pendientes.
-- overlay/proc/sys/dev: esqueletos que devuelven `NotSupported`.
+- overlay: funcional read/write sobre dos `InodeRef` (lower RO + upper RW) con
+  whiteouts `.wh.<name>` y copy-up de ficheros; crea los directorios upper que
+  falten al modificar un subárbol lower. Sin xattrs/ACL, opaque dirs,
+  redirect_dir, `rename`, workdir real ni copy-up recursivo de metadatos; el
+  prefijo `.wh.` queda reservado en upper.
+- sysfs: placeholder que devuelve `NotSupported`.
 - Sin page cache, dentry cache, symlinks, xattrs, locks ni permisos por
   proceso todavía.
 
 ## Cómo probar
 
 ```bash
-cargo test -p kernel-fs
-cargo check -p kernel-fs
+cargo test -p kernel-fs --offline
+cargo check -p kernel-fs --offline
 ```
 
 ## Próximos pasos
@@ -61,10 +99,21 @@ cargo check -p kernel-fs
 1. Añadir symlinks y límite de 40 enlaces en la resolución.
 2. Dentry cache y page cache por inodo.
 3. Permisos POSIX (`uid`/`gid`/`umask`) y `setattr`.
-4. ext4 RO: group descriptors, inodos, extents y directorios htree.
+4. Page cache y caché de inodos/extents para ext4; hoy cada lectura relee
+   metadatos y no hay cache.
 5. btrfs RO: chunk tree, root tree y resolución de subvolúmenes `@`/`@home`.
-6. overlay con whiteouts y copy-up.
-7. procfs/sysfs/devtmpfs conectados al modelo de dispositivos.
+6. overlay: workdir transaccional, copy-up de metadatos/xattrs, opaque dirs y
+   redirect_dir; hoy el demo cubre whiteouts y copy-up de datos.
+7. procfs dinámico (`uptime`, `meminfo`, `mounts`, `/proc/<pid>` reales) y
+   sysfs conectado al modelo de dispositivos.
+8. devtmpfs con hotplug real: registro de drivers, creación/eliminación de
+   nodos en caliente y dispositivos de bloque.
+
+## Documentación
+
+- `docs/README.md`: índice, propósito, estado y por dónde empezar.
+- `docs/tecnica.md`: diseño del VFS, montajes y cada filesystem.
+- `docs/estructura.md`: árbol de `src/`, responsabilidades, tests y límites.
 
 ## License
 
@@ -72,5 +121,6 @@ GPL-3.0-or-later. Copyright (C) 2026 xscriptor <x@xscriptor.com>. See `LICENSE`.
 
 ## Workspace
 
-This repository is part of the Kavrion kernel workspace. Cross-repo crates use
-sibling path dependencies (`../kernel-*`); check out the full workspace to build.
+Este repositorio forma parte del workspace del kernel Kavrion. Los crates entre
+repos usan dependencias de path hermanas (`../kernel-*`); clona el workspace
+completo para compilar.

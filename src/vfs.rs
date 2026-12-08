@@ -348,6 +348,21 @@ impl Vfs {
         self.resolve_absolute(&absolute)
     }
 
+    /// Clone the mount that covers `path` so the caller can walk it after
+    /// dropping the mount-registry lock.
+    ///
+    /// This keeps slow filesystem I/O (for example block-device reads on
+    /// ext4) outside the global VFS lock. The returned path is normalized and
+    /// absolute.
+    pub fn mount_snapshot(&self, path: &str) -> KernelResult<(MountPoint, String)> {
+        let normalized = self.absolute(path)?;
+        let mount = self
+            .find_mount(&normalized)
+            .ok_or(KernelError::NotFound)?
+            .clone();
+        Ok((mount, normalized))
+    }
+
     /// Open `path` with the given flags, enforcing the mount's `ro` flag.
     pub fn open(&self, path: &str, flags: OpenFlags) -> KernelResult<InodeFile> {
         let normalized = self.absolute(path)?;
@@ -405,6 +420,13 @@ impl Vfs {
             .filter(|mount| mount.covers(path))
             .max_by_key(|mount| mount.target().len())
     }
+}
+
+/// Walk `path` inside a mount snapshot returned by [`Vfs::mount_snapshot`].
+///
+/// No global VFS lock is required: the mount owns its root inode and target.
+pub fn walk_mount(mount: &MountPoint, path: &str) -> KernelResult<InodeRef> {
+    walk(mount, path)
 }
 
 fn walk(mount: &MountPoint, path: &str) -> KernelResult<InodeRef> {
