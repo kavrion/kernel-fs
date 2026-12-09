@@ -3,7 +3,7 @@
 **Versión:** 0.5 · **Fecha:** 2026-12-08 · **Estado:** VFS, paths, montajes,
 tmpfs, CpioFs, procfs, devtmpfs, ext4 read-only y overlay read/write
 implementados; btrfs en sonda; identidad de caché y hook de invalidación;
-78 tests de host
+97 tests de host
 
 ---
 
@@ -41,7 +41,8 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
 | `vfs` | Traits, `InodeFile`, `Vfs`, `DirEntry`, `StatFs`, bits `S_IF*` |
 | `path` | Normalización léxica, join contra `cwd`, split y validación |
 | `mount` | Flags y punto de montaje |
-| `block` | Trait `BlockDevice` y `BLOCK_SIZE` |
+| `block` | Trait `BlockDevice`, `BLOCK_SIZE` y `PartitionDevice` |
+| `partition` | Parser MBR/GPT, CRC32, protective MBR y `Partition` |
 | `tmpfs` | Driver en RAM completo para el subconjunto actual |
 | `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
 | `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
@@ -316,7 +317,9 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
 | `overlay::tests::*` | 12 | lower RO, upper RW, whiteouts, copy-up, merge, directorios, errores y `RDONLY` |
 | `sysfs` | 1 | nombre y `NotSupported` |
-| **Total** | **78** | |
+| `block::tests::*` | 6 | CRC32, lectura de sectores, PartitionDevice y límites |
+| `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
+| **Total** | **97** | |
 
 ## 10. Limitaciones y próximos pasos
 

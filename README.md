@@ -31,7 +31,10 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
 - Identidad de caché: `Inode::cache_id() -> Option<(u64, u64)>`, `next_fs_id`
   y `set_modify_hook`/`notify_modified` para invalidar el page cache de tmpfs.
 - `block`: trait `BlockDevice` (`block_size`, `read_blocks`) para dispositivos
-  de bloques síncronos y de solo lectura; `BLOCK_SIZE = 512`.
+  de bloques síncronos y de solo lectura; `BLOCK_SIZE = 512` y
+  `PartitionDevice` (vista read-only de una partición).
+- `partition`: parser MBR/GPT (`read_partitions`, `read_partitions_with_capacity`),
+  CRC32 IEEE, protective MBR y `Partition { index, start_lba, sectors, kind }`.
 - `ext4`: estructuras on-disk (`Ext4Superblock`, `Ext4Inode`,
   `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`) y sonda `probe`/
   `mount_ro` (valida magic y devuelve `NotSupported`).

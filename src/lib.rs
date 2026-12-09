@@ -12,6 +12,8 @@
 //! - a static devtmpfs with character devices and console callbacks
 //!   ([`devfs`]);
 //! - a read-only ext4 mount over any [`block::BlockDevice`] ([`ext4_fs`]);
+//! - MBR/GPT partition parsing and a partition-scoped block device
+//!   ([`partition`], [`PartitionDevice`]);
 //! - ext4/btrfs superblock probes that fail with `NotSupported` after magic
 //!   checks ([`ext4`], [`btrfs`]);
 //! - a static read-only procfs ([`procfs`]);
@@ -30,13 +32,14 @@ pub mod ext4;
 pub mod ext4_fs;
 pub mod mount;
 pub mod overlay;
+pub mod partition;
 pub mod path;
 pub mod procfs;
 pub mod sysfs;
 pub mod tmpfs;
 pub mod vfs;
 
-pub use block::BlockDevice;
+pub use block::{BlockDevice, PartitionDevice, SECTOR_SIZE};
 pub use btrfs::Btrfs;
 pub use cpio_fs::{CpioEntrySpec, CpioFs};
 pub use devfs::DevFs;
@@ -44,6 +47,7 @@ pub use ext4::Ext4;
 pub use ext4_fs::{Ext4Device, Ext4Fs};
 pub use mount::{MountFlags, MountPoint};
 pub use overlay::{OverlayConfig, OverlayFs};
+pub use partition::{Partition, PartitionKind, read_partitions, read_partitions_with_capacity};
 pub use procfs::ProcFs;
 pub use sysfs::SysFs;
 pub use tmpfs::Tmpfs;

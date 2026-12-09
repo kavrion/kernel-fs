@@ -22,6 +22,7 @@ kernel-fs/
     ├── path.rs
     ├── mount.rs
     ├── block.rs
+    ├── partition.rs
     ├── tmpfs.rs
     ├── cpio_fs.rs
     ├── procfs.rs
@@ -48,7 +49,8 @@ de tamaño (`overlay` es el primer caso).
 | `vfs.rs` | 639 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; identidad de caché y hook de modificación. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`. |
 | `path.rs` | 211 | Normalización léxica de paths, join contra `cwd`, split padre/hijo y validación de nombres. | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`. |
 | `mount.rs` | 176 | Flags de montaje y punto de montaje que envuelve un inodo raíz. | `MountFlags`, `MountPoint`; `MountPoint::covers` marca si un path cae bajo el punto y `Vfs::find_mount` elige el prefijo más largo. |
-| `block.rs` | 27 | Contrato de dispositivo de bloques síncrono y read-only. | `BlockDevice`, `BLOCK_SIZE`. |
+| `block.rs` | 200+ | Contrato de dispositivo de bloques síncrono y read-only; vistas de partición. | `BlockDevice`, `BLOCK_SIZE`, `PartitionDevice`, `SECTOR_SIZE`. |
+| `partition.rs` | 500+ | Parser MBR/GPT con CRC32, protective MBR y límites. | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind`. |
 | `tmpfs.rs` | 581 | Filesystem en RAM con directorios y ficheros; locks por nodo, `fs_id`, hook de modificación y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `fs_id`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`. |
 | `cpio_fs.rs` | 563 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas y `cache_id`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
 | `procfs.rs` | 700+ | procfs read-only con backend dinámico y fallback estático. | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/maps. |
