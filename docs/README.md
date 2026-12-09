@@ -1,63 +1,286 @@
 # kernel-fs — documentación
 
-Índice de la documentación de `kernel-fs`, la capa de ficheros del kernel:
-VFS, resolución de paths, tabla de montajes y drivers de filesystem.
+Esta carpeta reúne la documentación de `kernel-fs`, la capa de ficheros del
+kernel: objetos del VFS, resolución de paths, registro de montajes y drivers de
+filesystem. El portal no sustituye a los documentos técnicos ni a
+`estructura.md`: sirve para decidir qué documento leer, qué módulo tocar y qué
+test o smoke valida el cambio.
 
-## Propósito
+## Qué es esta carpeta y cómo usarla
 
-`kernel-fs` ofrece a `kernel` la base para montar `/`, `/tmp`, `/run`,
-`/proc`, `/dev`, `/mnt` y `/overlay`: objetos del VFS, normalización y
-resolución de paths, registro de montajes, tmpfs en RAM, procfs estático,
-devtmpfs estático, un montaje ext4 read-only sobre `libs/ext4-ro` y un overlay
-read/write sobre dos árboles resueltos. No contiene `unsafe` ni crates
-externos; fuera de tests es `no_std` + `alloc`.
+`docs/` se organiza en cuatro niveles:
 
-## Estado actual
+| Nivel | Documento | Rol |
+|---|---|---|
+| Portal | `README.md` (este archivo) | Navegación, mapa por tareas y estado resumido. |
+| Índice | [`tecnica.md`](tecnica.md) | Tabla de dominios y criterio para elegir cada uno. |
+| Detalle | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md), [`02-filesystems.md`](tecnica/02-filesystems.md), [`03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) | Diseño del VFS, comportamiento de cada driver, errores y límites. |
+| Estructura | [`estructura.md`](estructura.md) | Organización del crate, árbol de `src/` y límites de dependencia. |
 
-- VFS, paths, montajes y tmpfs: implementados y cubiertos por tests de host.
-- procfs: árbol estático read-only; no refleja estado real del kernel ni
-  procesos.
-- devtmpfs: árbol estático de siete nodos de carácter; sin hotplug, modelo de
-  dispositivos ni block devices.
-- ext4: montaje read-only real sobre un `BlockDevice` (`Ext4Fs`): superbloque,
-  descriptores, inodos, extents, directorios, symlinks y lecturas; sin
-  escritura, journal ni page cache. El kernel lo monta en `/mnt`.
-- btrfs: superbloque, validación y `probe`; `mount_ro` termina en
-  `NotSupported` porque falta el recorrido real.
-- overlay: montaje read/write sobre lower RO + upper RW con whiteouts
-  `.wh.<name>`, copy-up de datos, creación de directorios upper al modificar un
-  subárbol lower y `readdir` fusionado; `OverlayFs::new` valida los tres
-  directorios y `MountFlags::RDONLY` ignora upper. Sin xattrs/ACL, opaque dirs,
-  redirect_dir, `rename`, workdir real ni copy-up de metadatos.
-- sysfs: placeholder que devuelve `NotSupported`.
-- 61 tests de host en los módulos de `src/`; los tests de imagen real de
-  `ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace.
+Rutas de lectura recomendadas:
 
-## Por dónde empezar
-
-1. `../README.md`: propósito, interfaz pública y comandos rápidos.
-2. `tecnica.md`: diseño del VFS, montajes, tmpfs, overlay, procfs, devtmpfs y
-   formato on-disk de ext4/btrfs.
-3. `estructura.md`: árbol de `src/`, responsabilidad de cada archivo, dónde
-   añadir código y límites del repo.
-
-Si vas a **consumir** la API, empieza por `tecnica.md`. Si vas a **añadir** un
-filesystem, un nodo especial o un test, empieza por `estructura.md`.
-
-## Documentos
-
-| Documento | Contenido |
+| Perfil | Orden |
 |---|---|
-| `../README.md` | Resumen del crate, interfaz pública y comandos de build/test. |
-| `tecnica.md` | Arquitectura, resolución de paths, montajes, cada driver y errores. |
-| `estructura.md` | Árbol de `src/`, mapa de módulos, tests y límites de dependencia. |
+| Consumir la API desde `kernel` | `../README.md` → `tecnica/01-arquitectura-y-vfs.md` y `tecnica/02-filesystems.md` → `../src/vfs.rs` |
+| Añadir un filesystem | `estructura.md` §4 → `tecnica/01-arquitectura-y-vfs.md` §arquitectura/§montajes → tests del módulo |
+| Depurar un montaje o un path | `tecnica/01-arquitectura-y-vfs.md` §paths/§montajes → `../src/vfs.rs`, `../src/path.rs` |
+| Revisar límites y deuda | `tecnica/03-errores-tests-limites.md` → `estructura.md` §6-§7 |
 
-## Verificación
+Convenciones: documentación en español, identificadores y comentarios de código
+en inglés, sin `unsafe` en el crate y sin crates externos.
+
+## Inventario de documentos
+
+| Documento | Propósito | Contenido | Cuándo usarlo | Secciones clave |
+|---|---|---|---|---|
+| [`../README.md`](../README.md) | Resumen del crate | Propósito, capa, interfaz pública, estado, comandos y próximos pasos | Primera toma de contacto o para consultar la API exportada | Interfaz pública, Estado, Cómo probar |
+| [`tecnica.md`](tecnica.md) | Índice técnico | Tabla de dominios y regla de lectura | Para elegir el documento de detalle | Documentos, Regla de lectura |
+| [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) | Arquitectura y VFS | Arquitectura, módulos, identidad de caché/invalidación, CpioFs, paths y montajes | Para consumir el VFS o depurar paths y montajes | Arquitectura, Identidad de caché, Paths, Montajes |
+| [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | Drivers de filesystem | tmpfs, procfs, devtmpfs, overlay, ext4 y btrfs | Antes de consumir o modificar un driver | tmpfs, procfs, devtmpfs, overlay, ext4 |
+| [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) | Calidad y límites | Errores, suite de host y limitaciones/próximos pasos | Para validar un cambio o revisar deuda | Errores, Tests, Limitaciones |
+| [`estructura.md`](estructura.md) | Organización del crate | Árbol de `src/`, responsabilidad por archivo, mapa de módulos, dónde añadir código y límites de dependencia | Antes de añadir un módulo, un nodo especial o un test | §2 Responsabilidad por archivo, §3 Mapa de módulos, §4 Dónde añadir código, §6 Qué no debe entrar, §7 Límites |
+| `README.md` | Portal de navegación | Inventario, mapa por tareas, contratos, tests y deuda | Para orientarse rápido sin leer los otros documentos completos | Este documento |
+
+Fuera de `docs/`, las referencias primarias son
+[`../src/lib.rs`](../src/lib.rs) (re-exports y límites del crate),
+[`../Cargo.toml`](../Cargo.toml) (dependencias) y los módulos de `../src/`.
+
+## Mapa orientado a tareas
+
+| Quiero... | Documento y sección | Código | Verificación |
+|---|---|---|---|
+| Añadir un filesystem nuevo | `estructura.md` §4 «Nuevo filesystem»; [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §arquitectura | `../src/vfs.rs` (`FileSystem`, `Inode`), `../src/lib.rs` | Tests del módulo nuevo; `cargo test -p kernel-fs --offline` |
+| Entender cómo se resuelve un path | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §paths | `../src/path.rs`, `../src/vfs.rs` (`resolve`, `resolve_relative`, `mount_snapshot`) | `path::tests`, `vfs::tests` |
+| Montar o desmontar un filesystem | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §montajes | `../src/mount.rs`, `../src/vfs.rs` (`mount`, `mount_fs`, `umount`) | `mount::tests`, `vfs::tests` |
+| Añadir un nodo a `/dev` | `estructura.md` §4 «Nuevo nodo especial»; [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §devtmpfs | `../src/devfs.rs` (`NODES`, `DevKind`, `set_console_io`) | `devfs::tests`; `boot-smoke.sh`/`interactive-smoke.py` |
+| Exponer un dato nuevo en `/proc` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §procfs | `../src/procfs.rs` (`ProcBackend`, `ProcProcess`); `kernel/src/proc_backend.rs` | `procfs::tests`; `boot-smoke.sh` |
+| Montar un disco ext4 | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4 | `../src/ext4_fs.rs` (`Ext4Fs`); `kernel/src/virtio_blk.rs`, `kernel/src/vfs.rs` | `ext4_fs::tests`, `ext4-smoke.py`, `partition-smoke.py` |
+| Parsear una tabla MBR o GPT | `estructura.md` §2; [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §módulos | `../src/partition.rs` (`read_partitions*`) | `partition::tests`; `partition-smoke.py` |
+| Leer una partición como dispositivo | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4; `estructura.md` §2 | `../src/block.rs` (`BlockDevice`, `PartitionDevice`) | `block::tests`; `partition-smoke.py` |
+| Implementar copy-up, whiteouts, hard links, rename o xattrs de overlay | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §overlay | `../src/overlay.rs`, `../src/overlay/copy.rs`, `../src/overlay/links.rs`, `../src/overlay/xattr.rs`, `../src/overlay/tests.rs` | `overlay::tests`; `overlay-smoke.py` |
+| Crear symlinks, hard links, FIFOs, renombrar o cambiar metadatos | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §tmpfs y [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §contrato de Inode | `../src/tmpfs.rs` (`NodeData`, `FileMeta`), `../src/overlay.rs`, `../src/overlay/links.rs`, `../src/vfs.rs` (`Inode`) | `tmpfs::tests`, `overlay::tests`, `vfs::tests`; `fsmeta-smoke.py`, `mknod-smoke.py` y `overlay-smoke.py` |
+| Añadir o depurar xattrs | [`tecnica/02-filesystems.md#xattrs`](tecnica/02-filesystems.md#xattrs) | `../src/vfs.rs` (`get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`), `../src/tmpfs.rs`, `../src/overlay/xattr.rs` | `tmpfs::tests`, `overlay::tests`; `xattrflock-smoke.py` y `overlay-smoke.py` |
+| Servir el initramfs en `/usr`, `/lib` y `/lib64` | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §CpioFs | `../src/cpio_fs.rs`; `kernel/src/vfs.rs` (`setup_cpio`) | `cpio_fs::tests`; `filemap-smoke.py` |
+| Cambiar los flags de un montaje | `estructura.md` §4 «Nuevo flag de montaje» | `../src/mount.rs`; `kernel/src/vfs.rs` (traducción de `MS_*`) | `mount::tests`, `vfs::tests` |
+| Saber qué error devuelve una operación | [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §errores | `../src/vfs.rs`, `../src/mount.rs`, driver concreto | Tests del módulo; casos `EROFS`, `ENOTDIR`, `EISDIR`, `ENOENT` |
+| Añadir tests de host | `estructura.md` §4 «Nuevos tests» | `#[cfg(test)] mod tests` del módulo afectado | `cargo test -p kernel-fs --offline` |
+| Revisar límites de dependencia | `estructura.md` §6-§7 | `../Cargo.toml`, `../src/lib.rs` | `cargo check -p kernel-fs --offline` |
+
+## Mapa de módulos
+
+| Módulo | Archivo | Responsabilidad | API pública principal | Tests host |
+|---|---|---|---|---:|
+| `vfs` | [`vfs.rs`](../src/vfs.rs) | Traits del VFS, `InodeFile`, registro de montajes, identidad de caché, `cache_sharable`, hook de modificación, getters de metadatos, operaciones de nodo/enlace/metadata y xattrs con defaults | `Inode`, `File`, `FileSystem`, `Mount`, `Vfs`, `InodeFile`, `DirEntry`, `StatFs`, `CacheId`, `next_fs_id`, `set_modify_hook` | 7 |
+| `path` | [`path.rs`](../src/path.rs) | Normalización léxica, join contra `cwd`, split padre/hijo y validación de nombres | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH` | 5 |
+| `mount` | [`mount.rs`](../src/mount.rs) | Flags internos de montaje y punto de montaje con inodo raíz | `MountFlags`, `MountPoint` | 3 |
+| `block` | [`block.rs`](../src/block.rs) | Contrato de dispositivo de bloques síncrono y de solo lectura; vista de partición | `BlockDevice`, `BLOCK_SIZE`, `SECTOR_SIZE`, `PartitionDevice` | 6 |
+| `partition` | [`partition.rs`](../src/partition.rs) | Parser de tabla primaria MBR/GPT con CRC32 y protective MBR | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind` | 13 |
+| `tmpfs` | [`tmpfs.rs`](../src/tmpfs.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado y rename vía take/put | `Tmpfs`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 16 |
+| `cpio_fs` | [`cpio_fs.rs`](../src/cpio_fs.rs) | Vista read-only del initramfs indexada por prefijo; `cache_sharable` | `CpioFs`, `CpioEntrySpec` | 8 |
+| `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs read-only con backend dinámico y árbol estático de fallback | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 9 |
+| `devfs` | [`devfs.rs`](../src/devfs.rs) | devtmpfs estático con nodos de carácter y callbacks de consola | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead` | 6 |
+| `ext4` | [`ext4.rs`](../src/ext4.rs) | Estructuras on-disk de ext4, validación de geometría y sonda | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4` | 7 |
+| `ext4_fs` | [`ext4_fs.rs`](../src/ext4_fs.rs) | Adaptador VFS sobre `libs/ext4-ro`; inodos inmutables `cache_sharable` | `Ext4Fs`, `Ext4Device` | 3 |
+| `btrfs` | [`btrfs.rs`](../src/btrfs.rs) | Superbloque btrfs, validación y sonda | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs` | 7 |
+| `overlay` | [`overlay.rs`](../src/overlay.rs), [`overlay/copy.rs`](../src/overlay/copy.rs), [`overlay/links.rs`](../src/overlay/links.rs), [`overlay/xattr.rs`](../src/overlay/xattr.rs) | Overlay read/write sobre lower RO y upper RW con whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros | `OverlayFs`, `OverlayConfig`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG` | 39 |
+| `sysfs` | [`sysfs.rs`](../src/sysfs.rs) | Placeholder de sysfs | `SysFs` | 1 |
+
+Total actual: **130 tests de host** en `src/` (los tests de imagen real de
+`ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace).
+
+## Contratos con el kernel y reglas de dependencia
+
+Dependencias del crate:
+
+```text
+kernel-fs -> kernel-abi   (Errno, Ino, Mode, OpenFlags, Off)
+          -> kernel-core  (KernelError, KernelResult, SpinLock)
+          -> ext4-ro      (path ../../libs/ext4-ro)
+```
+
+Puntos de integración con `kernel`:
+
+- `kernel/src/vfs.rs` monta `/` (tmpfs), `/dev` (devtmpfs), `/proc`,
+  `/mnt` (ext4), `/overlay` y las vistas del initramfs en `/usr`, `/lib` y
+  `/lib64`.
+- `kernel/src/virtio_blk.rs` implementa `BlockDevice` sobre virtio-blk; el
+  adaptador `Ext4Device` lo conecta con `ext4-ro`.
+- `kernel/src/proc_backend.rs` implementa `ProcBackend` y lo instala antes de
+  crear el punto de montaje de `/proc`.
+- `kernel/src/pty.rs` intercepta `/dev/ptmx` y `/dev/pts/N` antes de recorrer
+  el VFS; `DevFs` solo publica el nodo `ptmx` y el directorio `pts/`.
+- `kernel/src/page_cache.rs` usa `Inode::cache_id`, el hook de modificación
+  para invalidar páginas de tmpfs y `Inode::cache_sharable` para decidir si un
+  mapeo read-only puede compartir el frame cacheado o necesita una copia
+  privada. El page cache y sus pins no viven en este crate.
+
+Contratos que no deben romperse:
+
+- `Inode`: las operaciones no soportadas devuelven `NotSupported` (`ENOSYS`)
+  por defecto; los xattrs usan `EOPNOTSUPP` y un driver read-only solo
+  implementa lo que puede servir. Los getters de metadatos devuelven
+  `0/0/1/cero`; `set_parent` es no-op y `materialize_upper` devuelve
+  `NotSupported` por defecto. tmpfs
+  implementa `mknod`, `symlink`, `hard_link`, `take_child`, `put_child`,
+  `set_parent`, `add_link`, `drop_link`, `set_mode`, `set_owner`, `set_times` y
+  los cuatro métodos de xattr; overlay implementa `materialize_upper`,
+  `symlink`, `hard_link`, `take_child`/`put_child`, `set_parent` y
+  `set_mode`/`set_owner`/`set_times`/xattrs con copy-up; cpio, ext4, devfs,
+  procfs y sysfs heredan los defaults salvo las operaciones que ya servían.
+- `FileSystem::mount(source, flags)` devuelve el inodo raíz de una instancia.
+  `MountFlags` es interno del kernel; la traducción desde `MS_*` se hace en
+  `kernel/src/vfs.rs`.
+- `BlockDevice`: lecturas síncronas, buffer no vacío y múltiplo del tamaño de
+  bloque; el dispositivo no se escribe.
+- `Inode::cache_id`: solo tmpfs, ext4 y CpioFs exponen identidad de caché;
+  devfs, procfs, sysfs y overlay devuelven `None`. Los hard links de tmpfs
+  comparten el mismo `cache_id`; los cambios de metadata no invalidan páginas.
+- Rename: el kernel lo compone con `take_child`/`put_child` y `set_parent` sobre
+  el mismo filesystem; `kernel-fs` no expone un `rename` propio y no hay
+  soporte de cruce de montajes. En overlay el rename de ficheros hace copy-up y
+  deja whiteout del nombre anterior; el de directorios devuelve `EXDEV`.
+- `Inode::cache_sharable`: `false` por defecto. Solo `CpioInode` y `Ext4Inode`
+  devuelven `true` porque son inmutables. tmpfs, overlay, devfs y procfs no
+  comparten páginas: un tmpfs mutable tendría que invalidar y desmapear los
+  pins de forma atómica, y eso queda para más adelante.
+- `ProcBackend`: métodos baratos y sin bloqueo; cada consulta devuelve una
+  instantánea propia.
+- `set_console_io`: instalación única; la segunda llamada devuelve
+  `AlreadyExists` y, sin callbacks, `console`/`tty` responden `ENXIO`.
+
+Reglas de dependencia:
+
+- Prohibido depender de `kernel`, `kernel-drivers`, `kernel-net`, `kernel-gfx`,
+  `kernel-user` o `kernel-tools`.
+- Sin `unsafe` (`#![forbid(unsafe_code)]`), sin `std` fuera de tests y sin
+  crates externos.
+- Sin I/O de hardware, interrupciones, DMA ni syscalls; eso pertenece a
+  `kernel-core`/`arch` y a `kernel`.
+- Las definiciones ABI de userspace viven en `kernel-abi`; aquí se consumen.
+
+## Tests host y smokes QEMU
+
+Comandos locales:
 
 ```bash
 cargo test -p kernel-fs --offline
 cargo check -p kernel-fs --offline
 ```
 
-Los tests son de host (`cfg(test)`); los e2e de arranque y VFS viven en
-`kernel-tests`, no en este repo.
+Cobertura de host: paths, VFS, montajes, tmpfs (crear/leer/escribir, sparse,
+truncate, readdir, errores, identidad de caché, `mknod` de ficheros/FIFOs y
+xattrs), procfs, devtmpfs, contrato de bloque, MBR/GPT, ext4 on-disk, adaptador
+ext4, btrfs, overlay (whiteouts, copy-up de datos/metadatos/xattrs, symlinks,
+hard links y rename de ficheros) y sysfs. Los enlaces, metadatos, FIFOs,
+`dirfd`, xattrs y `flock` se validan desde `kernel` (`vfs/tests.rs`,
+`syscall/tests.rs`, `fd/tests.rs`) y los smokes `fsmeta`, `fsat`, `xattrflock`,
+`mknod` y `overlay`; los tests de integración de filesystem real no viven aquí.
+
+Smokes relevantes, desde la raíz del workspace:
+
+```bash
+python3 repos/kernel-tests/qemu/ext4-smoke.py esp
+python3 repos/kernel-tests/qemu/partition-smoke.py esp
+python3 repos/kernel-tests/qemu/overlay-smoke.py esp
+python3 repos/kernel-tests/qemu/fsmeta-smoke.py esp
+python3 repos/kernel-tests/qemu/fsat-smoke.py esp
+python3 repos/kernel-tests/qemu/xattrflock-smoke.py esp
+python3 repos/kernel-tests/qemu/mknod-smoke.py esp
+python3 repos/kernel-tests/qemu/filemap-smoke.py esp
+bash repos/kernel-tests/qemu/boot-smoke.sh esp
+bash repos/kernel-tests/qemu/matrix-smoke.sh
+```
+
+| Smoke | Qué valida | Requisitos |
+|---|---|---|
+| `ext4-smoke.py` | Imagen ext4 real de 16 MiB, `ls /mnt` y `cat /mnt/hello.txt`; exige `kernel: ext4 mounted` | `mkfs.ext4` |
+| `partition-smoke.py` | MBR y GPT de 32 MiB, primera partición montada en `/mnt` | `sfdisk`, `sgdisk`, `mkfs.ext4` |
+| `overlay-smoke.py` | `/overlay`: lower, copy-up con `echo >`, `ln -s`/`readlink`, `chmod`/`chown`/`touch -d`, `setfattr`/`removexattr`, hard links/`nlink`, rename de ficheros y whiteout tras `rm` | `userland/build/busybox` |
+| `fsmeta-smoke.py` | tmpfs: `mkdir -p`, `dd`, `ln`, `ln -s`, `chmod`, `chown`, `mv`, `stat`, `readlink` y `touch -d`; exige `600:1000:1000:2`, `symbolic link`, target `a` y mtime `1234567890` | `userland/build/busybox` |
+| `fsat-smoke.py` | `dirfd` real: `openat`/`newfstatat`/`mkdirat`/`symlinkat`/`readlinkat`/`linkat`/`renameat`/`fchmodat`/`fchownat`/`utimensat`/`unlinkat`; exige `EBADF`/`ENOTDIR` y que una ruta absoluta ignore el descriptor | Ninguno (fixture propio) |
+| `xattrflock-smoke.py` | tmpfs: xattrs `user.*` y `flock` con `LOCK_NB`, `dup` y wake padre/hijo; exige `xattrflock: ok` y `xattrflock: status=0` | Ninguno (fixture propio) |
+| `mknod-smoke.py` | `mknod`/`mknodat` y FIFOs: fichero regular vacío, FIFO, tipos con `newfstatat` e I/O no bloqueante; exige `mknod: ok` y `mknod: status=0` | Ninguno (fixture propio) |
+| `filemap-smoke.py` | `mmap` file-backed sobre tmpfs y el `CpioFs` de `/usr`; pins compartidos con `/proc/meminfo` y `filemap: share ok` si hay `CpioFs` | Imagen con la closure dinámica |
+| `boot-smoke.sh` | Arranque, consola, `/proc` y montajes base | QEMU/OVMF y ESP preparada |
+
+`matrix-smoke.sh` ejecuta ext4 y particiones por defecto (`EXT4=1`,
+`PARTITION=1`), overlay si existe busybox (`OVERLAY=1`), y fsmeta, fsat,
+xattrflock y mknod por defecto (`FSMETA=1`, `FSAT=1`, `XATTRFLOCK=1`,
+`MKNOD=1`); el valor `0` omite cada uno. Los smokes viven en
+`repos/kernel-tests`, no en este repo; no se debe crear un `tests/` local.
+
+## Límites, deuda y próximos pasos
+
+Límites actuales:
+
+- ext4 es solo lectura: sin escritura, journal replay, xattrs, ACLs ni caché de
+  inodos/extents en el driver. El page cache read-through pertenece a `kernel`
+  y puede compartir sus páginas porque los inodos ext4 RO son inmutables.
+- El parser de particiones solo lee tablas primarias: MBR extendido devuelve
+  `NotSupported`; GPT limita a 256 entradas de hasta 4096 bytes.
+- devtmpfs es estático: ocho nodos de carácter más `pts/`, sin hotplug, modelo
+  de dispositivos ni nodos de bloque; `random`/`urandom` no son CSPRNG.
+- procfs depende del backend del kernel; sin él mantiene un árbol estático.
+  `MemTotal` es una cota inferior, `PageTables`/`Buffers` quedan a 0 y
+  `starttime` es 0.
+- overlay soporta whiteouts, copy-up de datos/metadatos/xattrs, symlink,
+  hard links, rename de ficheros y `chmod`/`chown`/`utimensat`; el rename de
+  directorios devuelve `EXDEV`, los alias lower no copiados no se unifican y no
+  hay ACLs, opaque dirs, `redirect_dir` ni workdir transaccional. El prefijo
+  `.wh.` está reservado.
+- btrfs solo sonda el superbloque; `sysfs` devuelve `NotSupported`.
+- El VFS no tiene dentry cache, resolución de symlinks en el path walk
+  (`MAX_SYMLINKS` reservado), permisos POSIX por proceso ni locks POSIX.
+  tmpfs crea ficheros regulares/FIFOs con `mknod` y guarda xattrs `user.*`;
+  `dirfd` y `flock` se implementan en `kernel` sobre `cache_id`/`FileObject`.
+  tmpfs crea symlinks y hard links, y `readlink` lo compone el kernel; el rename
+  usa `take_child`/`put_child` y no cruza filesystems.
+
+Deuda y próximos pasos coherentes con F3:
+
+1. 9p/virtio-fs como filesystem de host y alternativa al montaje por bloque,
+   con la red de F3.2 como siguiente bloque.
+2. Nodos de dispositivo de bloque en devtmpfs/VFS y modelo de dispositivos;
+   `mknod` solo crea ficheros regulares y FIFOs (char/block/socket
+   `EOPNOTSUPP`).
+3. ext4 read/write con journal y caché, manteniendo el camino read-only actual.
+4. Overlay con rename de directorios, workdir transaccional, ACLs y opaque
+   dirs; el copy-up de datos/metadatos/xattrs, los symlinks, los hard links y el
+   rename de ficheros ya están.
+5. Compartición de páginas en tmpfs cuando exista invalidación atómica de
+   pins; hoy solo los inodos inmutables (`CpioFs`, ext4 RO) son
+   `cache_sharable`.
+6. Resolución de symlinks (`MAX_SYMLINKS`) y permisos POSIX;
+   `mknod`/FIFOs, `dirfd`, xattrs y `flock` ya están cubiertos entre este crate
+   y `kernel`, igual que la creación de enlaces, el rename de ficheros y
+   `readlink`.
+7. btrfs RO real (chunk tree, root tree y subvolúmenes) y sysfs conectado al
+   modelo de dispositivos.
+8. Integración de `xpm`/`xpkg` sobre la superficie local cerrada en F3.1-a,
+   F3.1-b y F3.1-c.
+
+## Documentos relacionados y mantenimiento
+
+- [`../README.md`](../README.md): resumen del crate y comandos rápidos.
+- [`tecnica.md`](tecnica.md): índice de los dominios técnicos.
+- [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md),
+  [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) y
+  [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md):
+  diseño, comportamiento por driver y límites.
+- [`estructura.md`](estructura.md): árbol, módulos y límites de dependencia.
+- En el workspace, `repos/kernel-tests/docs/` y
+  `repos/kernel-tests/qemu/README.md` documentan los smokes y sus requisitos.
+
+Al cambiar este repo:
+
+1. Si añades un módulo, actualiza el mapa de módulos de este índice y el de
+   `estructura.md`.
+2. Si añades tests, actualiza el recuento y la columna de verificación; el
+   número vigente se obtiene de los `#[test]` de `src/`.
+3. Si añades un smoke, enlaza el script y sus variables en la tabla de tests.
+4. No dupliques en este índice el diseño de `tecnica/` ni el árbol de
+   `estructura.md`; enlaza el documento y la sección concreta.
+5. Verifica que los enlaces relativos a `../src/` siguen existiendo y que no se
+   introducen rutas locales ni dependencias nuevas.
+
+Licencia: GPL-3.0-or-later. Copyright (C) 2026 xscriptor.

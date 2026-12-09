@@ -18,18 +18,33 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
 - `vfs`: traits `Inode`, `File`, `FileSystem` y `Mount`; `InodeFile`; `Vfs`
   (registro de montajes, `mount`, `mount_fs`, `umount`, `resolve`,
   `resolve_relative`, `mount_snapshot`, `open`, `create`, `mkdir`, `unlink`,
-  `rmdir`), `walk_mount`; `DirEntry`, `FileType`, `StatFs` y constantes
-  `S_IF*`.
+  `rmdir`, `parent`), `walk_mount`; `DirEntry`, `FileType`, `StatFs` y
+  constantes `S_IF*`. `Inode` expone getters `uid`/`gid`/`nlink`/`atime`/
+  `mtime`/`ctime`, operaciones `mknod`, `symlink`, `hard_link`, `take_child`,
+  `put_child`, `set_parent`, `materialize_upper`, `add_link`, `drop_link`,
+  `set_mode`, `set_owner` y `set_times`, y xattrs
+  `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`, todos con defaults
+  seguros para drivers read-only (`NotSupported` o `EOPNOTSUPP`).
 - `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name` y límites
   (`MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`).
 - `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...) y `MountPoint`.
-- `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, lectura,
-  escritura, truncado, `lookup`, `readdir`, `unlink` y `rmdir`.
+- `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, symlinks y FIFOs;
+  lectura, escritura, truncado, `lookup`, `readdir`, `unlink`, `rmdir`,
+  `mknod` (`S_IFREG` vacío y `S_IFIFO`; char/block/socket `EOPNOTSUPP`),
+  `symlink`/`readlink`, hard links con `nlink`, `take_child`/`put_child` para
+  rename, metadatos mutables (`chmod`, `chown`, `set_times`) y xattrs
+  `user.*` (nombre <= 255 bytes, valor/lista <= 64 KiB, presupuesto de 64 KiB
+  por inodo y flags `CREATE`/`REPLACE`).
 - `cpio_fs`: `CpioFs` read-only sobre una lista de `CpioEntrySpec` ya parseadas
   del initramfs; indexa un prefijo (`usr`, `lib`, `lib64`) y expone inodos con
   `lookup`/`readdir`/`read` sin copiar los datos.
-- Identidad de caché: `Inode::cache_id() -> Option<(u64, u64)>`, `next_fs_id`
-  y `set_modify_hook`/`notify_modified` para invalidar el page cache de tmpfs.
+- Identidad de caché: `Inode::cache_id() -> Option<(u64, u64)>`,
+  `Inode::cache_sharable() -> bool` (por defecto `false`), `next_fs_id` y
+  `set_modify_hook`/`notify_modified` para invalidar el page cache de tmpfs.
+  Solo `CpioInode` y `Ext4Inode` devuelven `true`; tmpfs, overlay, devfs y
+  procfs conservan copias privadas. La política es compartir únicamente inodos
+  inmutables: tmpfs tendría que invalidar y desmapear pins de forma atómica y
+  queda para más adelante.
 - `block`: trait `BlockDevice` (`block_size`, `read_blocks`) para dispositivos
   de bloques síncronos y de solo lectura; `BLOCK_SIZE = 512` y
   `PartitionDevice` (vista read-only de una partición).
@@ -55,9 +70,15 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
 - `overlay`: `OverlayFs::new(lower, upper, work)` monta un overlay read/write
   sobre dos `InodeRef` de directorio; `lookup`/`read` leen upper y caen a lower,
   `create`/`mkdir`/`write`/`truncate` escriben en upper con copy-up, `unlink`/
-  `rmdir` crean whiteouts `.wh.<name>`, y `readdir` fusiona ambas capas. El
-  workdir se valida pero no se usa. `OverlayConfig` conserva el triple textual
-  lower/upper/work para el futuro parser de datos de montaje.
+  `rmdir` crean whiteouts `.wh.<name>`, y `readdir` fusiona ambas capas.
+  `symlink`, `hard_link`, `take_child`/`put_child` (rename de ficheros),
+  `set_mode`/`set_owner`/`set_times` y xattrs usan copy-up preservando datos,
+  metadatos y xattrs del lower; `materialize_upper` expone el backing superior
+  para los enlaces. El rename de directorios devuelve `EXDEV`, los alias lower
+  que nunca se copiaron no se unifican y el workdir se valida pero no se usa.
+  La implementación se divide en `overlay.rs`, `overlay/copy.rs`,
+  `overlay/links.rs` y `overlay/xattr.rs`. `OverlayConfig` conserva el triple
+  textual lower/upper/work para el futuro parser de datos de montaje.
 - `sysfs`: placeholder que devuelve `NotSupported`.
 
 ## Dependencias
@@ -70,12 +91,25 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
 
 ## Estado
 
-- VFS, normalización de paths, montajes, tmpfs, `CpioFs` e identidad de caché:
-  implementados; la suite de host suma 74 tests.
-- procfs: árbol estático read-only con `mount` y `readdir` funcionales; no
-  refleja estado real del kernel ni procesos, y `self/` y `1/` comparten el
-  mismo contenido fijo.
-- devtmpfs: árbol estático de siete nodos de carácter. No hay hotplug, modelo
+- VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
+  política `cache_sharable`: implementados; la suite de host suma 130 tests.
+- F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
+  `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
+  hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
+  `chmod`/`chown`/`utimensat` y `stat`/`statx` con esos campos.
+- F3.1-b: tmpfs guarda xattrs `user.*` en un `BTreeMap` por inodo (compartido
+  por hard links, 64 KiB de presupuesto y `ENODATA` si falta); overlay añade
+  symlink y copy-up de modo/owner/tiempos con getters efectivos upper/lower.
+  `dirfd`, `flock` y los locks POSIX viven en `kernel`.
+- F3.1-c: tmpfs crea ficheros regulares vacíos y FIFOs con `mknod` y rechaza
+  char/block/socket con `EOPNOTSUPP`; overlay añade `hard_link`,
+  `take_child`/`put_child` (rename de ficheros, `EXDEV` en directorios),
+  `materialize_upper` y xattrs con copy-up. La apertura de una FIFO se resuelve
+  en `kernel` (`fd/fifo.rs`), que comparte un `Pipe` por inodo.
+- procfs: árbol read-only con backend dinámico opcional (`ProcBackend`) y
+  fallback estático; expone `uptime`, `meminfo`, `mounts`, `/proc/<pid>` y
+  `/proc/self`, y sin backend mantiene el contenido fijo anterior.
+- devtmpfs: árbol estático de ocho nodos de carácter. No hay hotplug, modelo
   de dispositivos ni block devices: el árbol se reconstruye en cada `mount` y
   nunca cambia mientras está montado. `random`/`urandom` usan xorshift64*
   (no son CSPRNG); `console`/`tty` dependen de callbacks instalados por el
@@ -84,17 +118,32 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
   valida superbloque/descriptores y expone raíz (`ino` 2), `lookup`,
   `readdir` y `read` sobre un `BlockDevice`. Montado por el kernel en `/mnt`
   (ver `kernel`), siempre `RDONLY`. Sin escritura, journal replay ni page
-  cache; un solo dispositivo por montaje. El overlay es un driver aparte
-  (`overlay.rs`) que compone dos árboles ya resueltos, no una capa de ext4.
+  cache; un solo dispositivo por montaje. Las operaciones nuevas de `Inode`
+  (`mknod`, `symlink`, `hard_link`, `take_child`/`put_child`, `set_mode`,
+  `set_owner`, `set_times`) y los xattrs heredan el default
+  (`NotSupported`/`EOPNOTSUPP`); el kernel corta las rutas sobre un montaje
+  `RDONLY` con `EROFS`. El overlay es un driver aparte (`overlay.rs` y sus
+  módulos) que compone dos árboles ya resueltos, no una capa de ext4.
 - btrfs: superbloque y sonda; árboles chunk/root/extent pendientes.
 - overlay: funcional read/write sobre dos `InodeRef` (lower RO + upper RW) con
   whiteouts `.wh.<name>` y copy-up de ficheros; crea los directorios upper que
-  falten al modificar un subárbol lower. Sin xattrs/ACL, opaque dirs,
-  redirect_dir, `rename`, workdir real ni copy-up recursivo de metadatos; el
+  falten al modificar un subárbol lower y copia modo, owner, `atime`/`mtime` y
+  xattrs. Implementa
+  `symlink`, `hard_link`, `take_child`/`put_child` (rename de ficheros) y
+  `set_mode`/`set_owner`/`set_times`; el rename de directorios devuelve `EXDEV`
+  y los alias lower no copiados no se unifican. Sin ACLs, opaque dirs,
+  redirect_dir ni workdir real. La implementación se reparte entre
+  `overlay.rs`, `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. El
   prefijo `.wh.` queda reservado en upper.
 - sysfs: placeholder que devuelve `NotSupported`.
-- Sin page cache, dentry cache, symlinks, xattrs, locks ni permisos por
-  proceso todavía.
+- El page cache y sus pins viven en `kernel`; este crate solo expone
+  `cache_id` y `cache_sharable`. Sin dentry cache ni resolución de symlinks en
+  el path walk (`MAX_SYMLINKS` reservado) y sin permisos por proceso todavía.
+  Los xattrs existen en tmpfs y overlay (el overlay depende del backing);
+  `dirfd`, `flock` y los locks POSIX se implementan en `kernel` sobre este
+  contrato. `readlink` lo compone el kernel leyendo el payload del inodo. tmpfs
+  aún no comparte páginas: invalidar un pin exigiría desmapear las VMAs que lo
+  usan.
 
 ## Cómo probar
 
@@ -105,14 +154,21 @@ cargo check -p kernel-fs --offline
 
 ## Próximos pasos
 
-1. Añadir symlinks y límite de 40 enlaces en la resolución.
-2. Dentry cache y page cache por inodo.
-3. Permisos POSIX (`uid`/`gid`/`umask`) y `setattr`.
-4. Page cache y caché de inodos/extents para ext4; hoy cada lectura relee
-   metadatos y no hay cache.
+1. Resolución de symlinks en el path walk (límite `MAX_SYMLINKS`), permisos
+   POSIX y `mknod` de char/block/socket; los FIFOs, `dirfd`, xattrs, `flock`,
+   `readlink` y la creación de enlaces ya están cubiertos entre este crate y
+   `kernel`.
+2. Permisos POSIX reales (`umask`, comprobación de uid/gid) y `setattr`
+   completo; los campos ya se guardan y reportan en tmpfs.
+3. Dentry cache y caché de inodos/extents para ext4; hoy cada lectura relee
+   metadatos.
+4. Compartición de páginas en tmpfs cuando exista invalidación atómica de pins;
+   hoy solo los inodos inmutables son `cache_sharable`.
 5. btrfs RO: chunk tree, root tree y resolución de subvolúmenes `@`/`@home`.
-6. overlay: workdir transaccional, copy-up de metadatos/xattrs, opaque dirs y
-   redirect_dir; hoy el demo cubre whiteouts y copy-up de datos.
+6. overlay: workdir transaccional, ACLs, opaque dirs, redirect_dir y rename de
+   directorios; la unificación de alias lower no copiados también queda
+   pendiente. Hoy cubre whiteouts, copy-up de datos/metadatos/xattrs, symlinks,
+   hard links y rename de ficheros.
 7. procfs dinámico (`uptime`, `meminfo`, `mounts`, `/proc/<pid>` reales) y
    sysfs conectado al modelo de dispositivos.
 8. devtmpfs con hotplug real: registro de drivers, creación/eliminación de
@@ -120,9 +176,17 @@ cargo check -p kernel-fs --offline
 
 ## Documentación
 
-- `docs/README.md`: índice, propósito, estado y por dónde empezar.
-- `docs/tecnica.md`: diseño del VFS, montajes y cada filesystem.
-- `docs/estructura.md`: árbol de `src/`, responsabilidades, tests y límites.
+- [`docs/README.md`](docs/README.md): portal, propósito, estado y por dónde
+  empezar.
+- [`docs/tecnica.md`](docs/tecnica.md): índice breve de los dominios técnicos.
+- [`docs/tecnica/01-arquitectura-y-vfs.md`](docs/tecnica/01-arquitectura-y-vfs.md):
+  arquitectura, caché, CpioFs, paths y montajes.
+- [`docs/tecnica/02-filesystems.md`](docs/tecnica/02-filesystems.md): tmpfs,
+  procfs, devtmpfs, overlay, ext4 y btrfs.
+- [`docs/tecnica/03-errores-tests-limites.md`](docs/tecnica/03-errores-tests-limites.md):
+  errores, tests, limitaciones y próximos pasos.
+- [`docs/estructura.md`](docs/estructura.md): árbol de `src/`, responsabilidades,
+  tests y límites.
 
 ## License
 

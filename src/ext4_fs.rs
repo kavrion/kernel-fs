@@ -188,6 +188,10 @@ impl Inode for Ext4Inode {
         Some((self.fs_id, u64::from(self.ino)))
     }
 
+    fn cache_sharable(&self) -> bool {
+        true
+    }
+
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
         let child = self
             .state

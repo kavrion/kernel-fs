@@ -189,6 +189,10 @@ impl Inode for CpioInode {
         Some((self.index.fs_id, self.ino.get()))
     }
 
+    fn cache_sharable(&self) -> bool {
+        true
+    }
+
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
         path::validate_name(name)?;
         if !self.file_type.is_dir() {

@@ -1,0 +1,166 @@
+# kernel-fs — arquitectura y VFS
+
+Volver al [índice](../tecnica.md).
+
+## 1. Arquitectura
+
+```text
+kernel
+   │
+   ▼
+  Vfs ── MountPoint ── MountFlags
+   │        │
+   │        └── root: Arc<dyn Inode>
+   ▼
+Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
+   │
+   ├── Tmpfs
+   ├── CpioFs (initramfs read-only por prefijo)
+   ├── ProcFs (árbol estático sobre Tmpfs)
+   ├── DevFs (devtmpfs estático con nodos char)
+   ├── Ext4Fs (ext4 read-only sobre BlockDevice)
+   ├── OverlayFs (lower RO + upper RW con whiteouts y copy-up)
+   ├── Ext4 (probe)
+   ├── Btrfs (probe)
+   └── Sys (stub)
+```
+
+`Vfs` no conoce drivers concretos: solo recibe `MountPoint` con un
+`Arc<dyn Inode>` raíz. `MountPoint` se construye a partir de un
+`dyn FileSystem` mediante `Vfs::mount_fs`.
+
+## 2. Módulos
+
+| Módulo | Contenido |
+|---|---|
+| `vfs` | Traits, `InodeFile`, `Vfs`, `DirEntry`, `StatFs`, bits `S_IF*` |
+| `path` | Normalización léxica, join contra `cwd`, split y validación |
+| `mount` | Flags y punto de montaje |
+| `block` | Trait `BlockDevice`, `BLOCK_SIZE` y `PartitionDevice` |
+| `partition` | Parser MBR/GPT, CRC32, protective MBR y `Partition` |
+| `tmpfs` | Driver en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadata mutable, rename vía take/put y xattrs `user.*` |
+| `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
+| `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
+| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device`, inodos |
+| `btrfs` | Superbloque, `probe`/`mount_ro` |
+| `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
+| `procfs` | procfs read-only con backend dinámico (`ProcBackend`) y fallback estático |
+| `sysfs` | Esqueleto del FS de dispositivos |
+| `devfs` | devtmpfs estático con nodos de carácter y callbacks de consola |
+
+### Contrato de `Inode`
+
+El trait `Inode` expone tres capas:
+
+- **Lectura y recorrido**: `ino`, `mode`, `size`, `file_type`, `lookup`,
+  `readdir`, `read`, `cache_id` y `cache_sharable`.
+- **Metadatos**: getters `uid`, `gid`, `nlink`, `atime`, `mtime` y `ctime`.
+  Los defaults son `0/0/1/{0,0}`; el kernel compone `Metadata` con ellos.
+- **Mutaciones**: `create`, `mkdir`, `mknod`, `unlink`, `rmdir`, `write`,
+  `truncate`, `symlink`, `hard_link`, `take_child`, `put_child`, `set_parent`,
+  `materialize_upper`, `add_link`, `drop_link`, `set_mode`, `set_owner` y
+  `set_times`. `set_parent` es no-op y `materialize_upper` devuelve
+  `NotSupported` por defecto; el resto de operaciones también devuelve
+  `NotSupported` si el driver no las implementa.
+- **Xattrs**: `get_xattr`, `set_xattr`, `list_xattrs` y `remove_xattr`; el
+  default de las cuatro es `EOPNOTSUPP` y un atributo ausente en un driver que
+  sí los soporta devuelve `ENODATA`.
+
+`tmpfs` implementa las mutaciones (incluido `mknod` de `S_IFREG`/`S_IFIFO`),
+los getters y los xattrs (`user.*`); `cpio` y `ext4` conservan los defaults
+read-only; `overlay` implementa los getters, `materialize_upper`, `symlink`,
+`hard_link`, `take_child`/`put_child` y
+`set_mode`/`set_owner`/`set_times`/xattrs con copy-up, pero el rename de
+directorios devuelve `EXDEV`. El kernel traduce `NotSupported` a `ENOSYS` y
+corta antes con `EROFS` cuando la ruta cae en un montaje `RDONLY`.
+
+`Vfs` no implementa `rename` ni `link` de alto nivel: el kernel resuelve el
+padre y compone `take_child`/`put_child`/`set_parent`. Es responsabilidad del
+driver mantener la coherencia de `nlink` (`add_link`/`drop_link`). `link` en
+overlay exige materializar el target lower con copy-up; los alias lower que
+nunca se copiaron no se unifican.
+
+## 3. Identidad de caché e invalidación
+
+`Inode::cache_id()` devuelve `Option<(fs_id, ino)>`. Cada instancia de
+`Tmpfs`, `Ext4Fs` y `CpioFs` recibe un `fs_id` único de `next_fs_id()`, de modo
+que el page cache del kernel indexa por `(fs_id, ino, página)` sin colisiones
+entre montajes. `devfs`, `procfs`, `sysfs` y overlay devuelven `None`.
+
+`Inode::cache_sharable()` decide si un mapeo de solo lectura puede apuntar al
+frame del page cache o necesita una copia privada:
+
+| Driver | `cache_sharable` | Motivo |
+|---|---|---|
+| `CpioFs` (`CpioInode`) | `true` | initramfs inmutable; los datos son `&'static [u8]` |
+| `Ext4Fs` (`Ext4Inode`) | `true` | montaje siempre read-only |
+| `tmpfs` (`TmpInode`) | `false` (default) | mutable; invalidar exigiría desmapear pins atómicamente |
+| `overlay`, `devfs`, `procfs`, `sysfs` | `false` (default) | contenido mutable o sin identidad de caché |
+
+La política es compartir solo inodos inmutables. Un fallo de `cache_sharable`
+no invalida `cache_id`: el kernel puede cachear la página y aun así materializar
+una copia privada para el mapeo.
+
+`set_modify_hook(hook)` instala un callback global que se invoca tras
+`write`/`truncate` de tmpfs y antes de eliminar un hijo con `unlink`/`rmdir`.
+El kernel lo usa para invalidar las páginas cacheadas; el hook se copia fuera
+del lock y se llama sin mantenerlo. Los hard links comparten el mismo
+`cache_id`, de modo que invalidar uno invalida las páginas de todos; los
+cambios de metadata (`chmod`/`chown`/`set_times`) no notifican porque no
+modifican las páginas de datos. `rename` tampoco notifica: reutiliza el inodo y
+su identidad de caché.
+
+## 4. CpioFs
+
+`CpioFs::new(prefix, entries)` recibe `CpioEntrySpec { name, mode, data }` ya
+parseadas (el parser newc vive en `kernel-libs` y lo usa `kernel`). Indexa solo
+el subárbol bajo `prefix`, sintetiza directorios padre, asigna inos
+deterministas sobre rutas ordenadas (root 1), conserva los datos como slices
+`&'static [u8]`, incluye `.`/`..` en `readdir`, modela las entradas `S_IFLNK`
+con su payload y expone `cache_id`. Las mutaciones y los getters de metadata
+quedan como `NotSupported`/defaults (`ENOSYS`/`0/0/1/cero`); el kernel corta
+las rutas de escritura con `EROFS` porque el montaje es `RDONLY`.
+
+## 5. Resolución de paths
+
+`path::normalize` es léxica y no sigue symlinks:
+
+- colapsa `//`, `.` y `..`;
+- en paths absolutos `..` nunca sube de `/`;
+- en relativos conserva `..` iniciales;
+- rechaza NUL, componentes de más de 255 bytes, paths de más de 4096 bytes y
+  profundidad mayor que `MAX_DEPTH` (`ELOOP`).
+
+`path::resolve_at(cwd, path)` normaliza `cwd`, concatena el path relativo y
+normaliza otra vez, de modo que `../../..` se recorta en `/`. El path walk no
+sigue symlinks: `MAX_SYMLINKS` (40) queda reservado para cuando exista esa
+resolución. `tmpfs` puede crearlos, `readlink` los lee en el kernel y
+`lookup`/`walk_mount` devuelven el inodo del enlace sin resolverlo.
+
+`Vfs::resolve` exige path absoluto. `Vfs::resolve_relative` aplica
+`resolve_at`. El montaje ganador es el de prefijo más largo; el path restante
+se recorre componente a componente con `Inode::lookup`. Este crate no resuelve
+`dirfd` ni implementa `flock`: el kernel guarda la ruta absoluta del descriptor
+en su `FileObject` y mantiene la tabla de advisory locks; aquí solo se aporta
+el `cache_id` del inodo que usa `flock` como clave.
+
+Para no mantener el lock global durante I/O lento, `Vfs::mount_snapshot(path)`
+clona el `MountPoint` ganador y devuelve el path normalizado; el llamador
+suelta el lock y recorre con `vfs::walk_mount(&mount, path)`. El kernel usa
+este camino en `stat_path`/`open_file`, de modo que los `lookup` de ext4 leen
+el bloque sin el lock del registro de montajes. `create` y `mkdir` siguen
+resolviendo bajo lock porque solo se usan con tmpfs.
+
+## 6. Montajes
+
+- `MountPoint::new` normaliza el target y exige que sea absoluto.
+- `Vfs::mount` rechaza targets duplicados con `AlreadyExists`.
+- `Vfs::umount` rechaza `/` con `Busy` y exige coincidencia exacta.
+- `MountFlags` es interno del kernel, no el ABI `MS_*` de `mount(2)`.
+- `MountFlags::RDONLY` se aplica en `Vfs::open`: abrir para escritura devuelve
+  `EROFS`. El kernel también comprueba el flag antes de `mkdir`, `mknod`,
+  `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times` y
+  `setxattr`/`removexattr` de ruta; `unlink`/`rmdir` dependen del driver.
+- No hay namespaces de montaje ni propagación todavía. Rename/link se limitan
+  al mismo filesystem: el kernel compara `cache_id` y devuelve `EXDEV`, y el
+  driver puede rechazarlo con `NotSupported`.

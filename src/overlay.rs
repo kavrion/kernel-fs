@@ -3,12 +3,20 @@
 //! The driver merges two resolved directory trees. Lookups and reads come
 //! from the upper layer when it has the entry, otherwise from the lower layer.
 //! Mutations always land in the upper layer; writing a lower-only file first
-//! copies its data up. Deleting an entry that still exists in the lower layer
-//! leaves a whiteout file named `.wh.<name>` in the upper directory.
+//! copies its data and metadata up. Deleting an entry that still exists in the
+//! lower layer leaves a whiteout file named `.wh.<name>` in the upper
+//! directory.
 //!
-//! This is deliberately a small overlay: no xattrs, ACLs, opaque directories,
-//! redirect directories or metadata copy-up of directories beyond the mode
-//! needed to create children. The work directory is validated but unused, and
+//! This is deliberately a small overlay: no ACLs, opaque directories or
+//! redirect directories. Symlinks, metadata (`chmod`/`chown`/`utimensat`),
+//! extended attributes, hard links and file renames are supported through
+//! copy-up. Extended attributes are served from the effective backing inode
+//! (upper once materialized, otherwise lower); mutating them forces copy-up
+//! and copy-up preserves every lower attribute. Hard links require the target
+//! on the upper backing filesystem; a lower-only target is copied up first, so
+//! pre-existing lower aliases that were never copied up are not unified.
+//! Renaming a directory still returns `EXDEV` because overlay directory
+//! rename is not implemented. The work directory is validated but unused, and
 //! the `.wh.` namespace is reserved in the upper layer.
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -17,20 +25,23 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kernel_abi::Errno;
+use kernel_abi::structs::Timespec;
 use kernel_abi::types::{Ino, Mode};
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::mount::MountFlags;
 use crate::path;
-use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFDIR};
+use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef};
+
+mod copy;
+mod links;
+mod xattr;
 
 /// Prefix of upper-layer whiteout files.
 pub const WHITEOUT_PREFIX: &str = ".wh.";
 /// XOR bit that keeps lower inode numbers distinct from upper ones.
 pub const LOWER_INO_FLAG: u64 = 1 << 63;
-/// Permissions reported for overlay directories.
-const DIR_MODE: u32 = 0o755;
 /// Whiteout file permissions; the file is hidden from the merged namespace.
 const WHITEOUT_MODE: u32 = 0o600;
 /// Chunk size used to copy lower data during copy-up.
@@ -67,6 +78,7 @@ struct OverlayDir {
     name: String,
     parent: Option<Arc<OverlayDir>>,
     upper: Arc<SpinLock<Option<InodeRef>>>,
+    lower: Option<InodeRef>,
     ino: SpinLock<Ino>,
     readonly: bool,
 }
@@ -105,21 +117,28 @@ impl OverlayDir {
             self.set_upper(&existing);
             return Ok(existing);
         }
-        match parent_upper.mkdir(&self.name, Mode::new(DIR_MODE)) {
-            Ok(upper) => {
-                self.set_upper(&upper);
-                Ok(upper)
-            }
+        let lower = self.lower.as_ref();
+        let permissions = lower.map_or(0o755, |lower| lower.mode().get() & 0o7777);
+        let upper = match parent_upper.mkdir(&self.name, Mode::new(permissions)) {
+            Ok(upper) => upper,
             Err(KernelError::AlreadyExists) => {
                 let existing = parent_upper.lookup(&self.name)?;
                 if !existing.file_type().is_dir() {
                     return Err(KernelError::Abi(Errno::ENOTDIR));
                 }
                 self.set_upper(&existing);
-                Ok(existing)
+                return Ok(existing);
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if let Some(lower) = lower
+            && let Err(error) = copy::copy_owner_and_times(lower, &upper)
+        {
+            let _ = parent_upper.rmdir(&self.name);
+            return Err(error);
         }
+        self.set_upper(&upper);
+        Ok(upper)
     }
 }
 
@@ -152,6 +171,7 @@ impl OverlayInode {
                 name: String::from(name),
                 parent: parent.clone(),
                 upper: Arc::clone(&cell),
+                lower: lower.clone(),
                 ino: SpinLock::new(ino),
                 readonly,
             }))
@@ -172,6 +192,11 @@ impl OverlayInode {
         self.upper.lock().clone()
     }
 
+    /// Effective backing inode: upper when present, otherwise lower.
+    fn backing(&self) -> Option<InodeRef> {
+        self.upper().or_else(|| self.lower.clone())
+    }
+
     fn dir(&self) -> KernelResult<&Arc<OverlayDir>> {
         self.dir.as_ref().ok_or(KernelError::Abi(Errno::ENOTDIR))
     }
@@ -182,6 +207,26 @@ impl OverlayInode {
             return Err(KernelError::Abi(Errno::EROFS));
         }
         self.dir()?.ensure_upper()
+    }
+
+    /// Read a property from upper if present, then lower, else `default`.
+    fn effective<T>(&self, read: impl Fn(&InodeRef) -> T, default: T) -> T {
+        match self.upper().or_else(|| self.lower.clone()) {
+            Some(node) => read(&node),
+            None => default,
+        }
+    }
+
+    /// Writable inode that receives metadata changes.
+    fn metadata_target(&self) -> KernelResult<InodeRef> {
+        if self.readonly {
+            return Err(KernelError::Abi(Errno::EROFS));
+        }
+        match self.file_type() {
+            FileType::Dir => self.upper_dir(),
+            FileType::File | FileType::Symlink => copy::copy_up(self),
+            _ => Err(KernelError::NotSupported),
+        }
     }
 
     /// Look up a child in the lower layer only.
@@ -210,40 +255,6 @@ impl OverlayInode {
         Ok(optional_lookup(upper_dir, &whiteout)?.is_some())
     }
 
-    /// Copy a lower file into the upper parent and cache the new inode.
-    fn copy_up(&self) -> KernelResult<InodeRef> {
-        if self.readonly {
-            return Err(KernelError::Abi(Errno::EROFS));
-        }
-        if let Some(upper) = self.upper() {
-            return Ok(upper);
-        }
-        let Some(lower) = &self.lower else {
-            return Err(KernelError::NotFound);
-        };
-        if lower.file_type().is_dir() {
-            return Err(KernelError::Abi(Errno::EISDIR));
-        }
-        if !matches!(lower.file_type(), FileType::File) {
-            return Err(KernelError::NotSupported);
-        }
-        let Some(parent) = &self.parent else {
-            return Err(KernelError::InvalidArgument);
-        };
-        let parent_upper = parent.ensure_upper()?;
-        if let Some(existing) = optional_lookup(&parent_upper, &self.name)? {
-            if existing.file_type().is_dir() {
-                return Err(KernelError::Abi(Errno::EISDIR));
-            }
-            *self.upper.lock() = Some(Arc::clone(&existing));
-            return Ok(existing);
-        }
-        let upper = parent_upper.create(&self.name, Mode::new(lower.mode().get() & 0o7777))?;
-        copy_data(lower, &upper)?;
-        *self.upper.lock() = Some(Arc::clone(&upper));
-        Ok(upper)
-    }
-
     fn create_entry(&self, name: &str, mode: Mode, dir: bool) -> KernelResult<InodeRef> {
         validate_new_name(name)?;
         let upper_dir = self.upper_dir()?;
@@ -259,7 +270,7 @@ impl OverlayInode {
             }
         }
         let upper = if dir {
-            upper_dir.mkdir(name, Mode::new(DIR_MODE))?
+            upper_dir.mkdir(name, mode)?
         } else {
             upper_dir.create(name, mode)?
         };
@@ -273,22 +284,29 @@ impl OverlayInode {
     }
 }
 
+macro_rules! delegate_getter {
+    ($name:ident, $ty:ty, $default:expr) => {
+        fn $name(&self) -> $ty {
+            self.effective(|node| node.$name(), $default)
+        }
+    };
+}
+
 impl Inode for OverlayInode {
     fn ino(&self) -> Ino {
         effective_ino(self.upper().as_ref(), self.lower.as_ref())
     }
 
     fn mode(&self) -> Mode {
-        match self.upper() {
-            Some(upper) if upper.file_type().is_dir() => Mode::new(S_IFDIR | DIR_MODE),
-            Some(upper) => upper.mode(),
-            None => match self.lower.as_ref() {
-                Some(lower) if lower.file_type().is_dir() => Mode::new(S_IFDIR | DIR_MODE),
-                Some(lower) => lower.mode(),
-                None => Mode::new(0),
-            },
-        }
+        self.effective(|node| node.mode(), Mode::new(0))
     }
+
+    delegate_getter!(uid, u32, 0);
+    delegate_getter!(gid, u32, 0);
+    delegate_getter!(nlink, u32, 1);
+    delegate_getter!(atime, Timespec, Timespec::ZERO);
+    delegate_getter!(mtime, Timespec, Timespec::ZERO);
+    delegate_getter!(ctime, Timespec, Timespec::ZERO);
 
     fn size(&self) -> u64 {
         match self.upper() {
@@ -404,6 +422,64 @@ impl Inode for OverlayInode {
         self.create_entry(name, mode, true)
     }
 
+    fn materialize_upper(&self) -> KernelResult<InodeRef> {
+        match self.file_type() {
+            FileType::Dir => self.upper_dir(),
+            FileType::File | FileType::Symlink => copy::copy_up(self),
+            _ => Err(KernelError::NotSupported),
+        }
+    }
+
+    fn symlink(&self, name: &str, target: &str) -> KernelResult<InodeRef> {
+        validate_new_name(name)?;
+        validate_symlink_target(target)?;
+        let upper_dir = self.upper_dir()?;
+        match self.lookup(name) {
+            Ok(_) => return Err(KernelError::AlreadyExists),
+            Err(KernelError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let removed = match whiteout_for(name)? {
+            Some(whiteout) => match upper_dir.unlink(&whiteout) {
+                Ok(()) => true,
+                Err(KernelError::NotFound) => false,
+                Err(error) => return Err(error),
+            },
+            None => false,
+        };
+        match upper_dir.symlink(name, target) {
+            Ok(upper) => Ok(Arc::new(Self::new(
+                name,
+                Some(upper),
+                None,
+                Some(Arc::clone(self.dir()?)),
+                self.readonly,
+            )?)),
+            Err(error) => {
+                if removed {
+                    let _ = self.whiteout(&upper_dir, name);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn hard_link(&self, name: &str, target: &InodeRef) -> KernelResult<()> {
+        links::hard_link(self, name, target)
+    }
+
+    fn take_child(&self, name: &str) -> KernelResult<InodeRef> {
+        links::take_child(self, name)
+    }
+
+    fn put_child(&self, name: &str, inode: InodeRef) -> KernelResult<()> {
+        links::put_child(self, name, inode)
+    }
+
+    fn set_parent(&self, parent: Ino) -> KernelResult<()> {
+        links::set_parent(self, parent)
+    }
+
     fn unlink(&self, name: &str) -> KernelResult<()> {
         validate_new_name(name)?;
         let upper_dir = self.upper_dir()?;
@@ -492,6 +568,40 @@ impl Inode for OverlayInode {
         Ok(())
     }
 
+    fn set_mode(&self, mode: Mode) -> KernelResult<()> {
+        self.metadata_target()?.set_mode(mode)
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
+        self.metadata_target()?.set_owner(uid, gid)
+    }
+
+    fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()> {
+        let target = self.metadata_target()?;
+        // UTIME_OMIT for atime keeps the lower timestamp after a copy-up.
+        let atime = match (atime, &self.lower) {
+            (None, Some(lower)) if mtime.is_some() => Some(lower.atime()),
+            _ => atime,
+        };
+        target.set_times(atime, mtime)
+    }
+
+    fn get_xattr(&self, name: &str) -> KernelResult<Arc<[u8]>> {
+        xattr::get_xattr(self, name)
+    }
+
+    fn set_xattr(&self, name: &str, value: &[u8], flags: u32) -> KernelResult<()> {
+        xattr::set_xattr(self, name, value, flags)
+    }
+
+    fn list_xattrs(&self) -> KernelResult<Vec<String>> {
+        xattr::list_xattrs(self)
+    }
+
+    fn remove_xattr(&self, name: &str) -> KernelResult<()> {
+        xattr::remove_xattr(self, name)
+    }
+
     fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         if self.file_type().is_dir() {
             return Err(KernelError::Abi(Errno::EISDIR));
@@ -512,7 +622,7 @@ impl Inode for OverlayInode {
             FileType::Dir => return Err(KernelError::Abi(Errno::EISDIR)),
             _ => return Err(KernelError::NotSupported),
         }
-        self.copy_up()?.write(offset, data)
+        copy::copy_up(self)?.write(offset, data)
     }
 
     fn truncate(&self, size: u64) -> KernelResult<()> {
@@ -521,7 +631,7 @@ impl Inode for OverlayInode {
             FileType::Dir => return Err(KernelError::Abi(Errno::EISDIR)),
             _ => return Err(KernelError::NotSupported),
         }
-        self.copy_up()?.truncate(size)
+        copy::copy_up(self)?.truncate(size)
     }
 }
 
@@ -577,6 +687,7 @@ impl FileSystem for OverlayFs {
             name: String::from(ROOT_NAME),
             parent: None,
             upper: Arc::clone(&cell),
+            lower: Some(Arc::clone(&self.lower)),
             ino: SpinLock::new(ino),
             readonly,
         });
@@ -599,7 +710,7 @@ fn require_dir(inode: &InodeRef) -> KernelResult<()> {
     }
 }
 
-fn optional_lookup(inode: &InodeRef, name: &str) -> KernelResult<Option<InodeRef>> {
+pub(super) fn optional_lookup(inode: &InodeRef, name: &str) -> KernelResult<Option<InodeRef>> {
     match inode.lookup(name) {
         Ok(child) => Ok(Some(child)),
         Err(KernelError::NotFound) => Ok(None),
@@ -617,7 +728,7 @@ fn effective_ino(upper: Option<&InodeRef>, lower: Option<&InodeRef>) -> Ino {
     }
 }
 
-fn whiteout_for(name: &str) -> KernelResult<Option<String>> {
+pub(super) fn whiteout_for(name: &str) -> KernelResult<Option<String>> {
     if name.len() + WHITEOUT_PREFIX.len() > path::MAX_NAME_LEN {
         return Ok(None);
     }
@@ -627,7 +738,7 @@ fn whiteout_for(name: &str) -> KernelResult<Option<String>> {
     Ok(Some(whiteout))
 }
 
-fn validate_new_name(name: &str) -> KernelResult<()> {
+pub(super) fn validate_new_name(name: &str) -> KernelResult<()> {
     path::validate_name(name)?;
     if name.starts_with(WHITEOUT_PREFIX) {
         return Err(KernelError::InvalidArgument);
@@ -635,24 +746,21 @@ fn validate_new_name(name: &str) -> KernelResult<()> {
     Ok(())
 }
 
-fn copy_data(lower: &InodeRef, upper: &InodeRef) -> KernelResult<()> {
-    let mut offset = 0u64;
-    let mut buffer = [0u8; COPY_CHUNK];
-    loop {
-        let read = lower.read(offset, &mut buffer)?;
-        if read == 0 {
-            return Ok(());
-        }
-        let mut written = 0;
-        while written < read {
-            let count = upper.write(offset + written as u64, &buffer[written..read])?;
-            if count == 0 {
-                return Err(KernelError::Io);
-            }
-            written += count;
-        }
-        offset += read as u64;
+fn validate_symlink_target(target: &str) -> KernelResult<()> {
+    if target.is_empty() || target.len() > path::MAX_PATH_LEN || target.as_bytes().contains(&0) {
+        return Err(KernelError::InvalidArgument);
     }
+    Ok(())
+}
+
+/// Reject hard links or renames that would cross backing filesystems.
+pub(super) fn require_same_filesystem(left: &InodeRef, right: &InodeRef) -> KernelResult<()> {
+    if let (Some((left_fs, _)), Some((right_fs, _))) = (left.cache_id(), right.cache_id())
+        && left_fs != right_fs
+    {
+        return Err(KernelError::Abi(Errno::EXDEV));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

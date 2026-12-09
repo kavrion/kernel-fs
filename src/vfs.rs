@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
+use kernel_abi::structs::Timespec;
 use kernel_abi::types::{Ino, Mode, Off, seek};
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
@@ -159,6 +160,42 @@ pub trait Inode: Send + Sync {
         None
     }
 
+    /// Whether read-only mappings may share the cached physical pages.
+    ///
+    /// Only immutable filesystems return `true`. A mutable filesystem must
+    /// keep private copies until it can invalidate and unmap pinned mappings
+    /// atomically.
+    fn cache_sharable(&self) -> bool {
+        false
+    }
+
+    /// Owner user ID reported by `stat`.
+    fn uid(&self) -> u32 {
+        0
+    }
+
+    /// Owner group ID reported by `stat`.
+    fn gid(&self) -> u32 {
+        0
+    }
+
+    /// Number of hard links reported by `stat`.
+    fn nlink(&self) -> u32 {
+        1
+    }
+
+    fn atime(&self) -> Timespec {
+        Timespec::ZERO
+    }
+
+    fn mtime(&self) -> Timespec {
+        Timespec::ZERO
+    }
+
+    fn ctime(&self) -> Timespec {
+        Timespec::ZERO
+    }
+
     fn lookup(&self, _name: &str) -> KernelResult<InodeRef> {
         Err(KernelError::NotSupported)
     }
@@ -175,11 +212,72 @@ pub trait Inode: Send + Sync {
         Err(KernelError::NotSupported)
     }
 
+    /// Create a regular file, FIFO or device node inside this directory.
+    fn mknod(&self, _name: &str, _mode: Mode, _dev: u64) -> KernelResult<InodeRef> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Return the writable upper backing inode for a layered filesystem.
+    ///
+    /// Overlay uses it to copy a lower-only target up before creating a hard
+    /// link. Non-layered filesystems keep the default.
+    fn materialize_upper(&self) -> KernelResult<InodeRef> {
+        Err(KernelError::NotSupported)
+    }
+
     fn unlink(&self, _name: &str) -> KernelResult<()> {
         Err(KernelError::NotSupported)
     }
 
     fn rmdir(&self, _name: &str) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Create a symbolic link `name` pointing at `target` inside this
+    /// directory.
+    fn symlink(&self, _name: &str, _target: &str) -> KernelResult<InodeRef> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Create a hard link `name` in this directory pointing at `target`.
+    fn hard_link(&self, _name: &str, _target: &InodeRef) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Remove `name` without adjusting its link count (rename support).
+    fn take_child(&self, _name: &str) -> KernelResult<InodeRef> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Insert an existing inode under `name` without adjusting its link count.
+    fn put_child(&self, _name: &str, _inode: InodeRef) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Update the cached parent inode number of a directory or link.
+    fn set_parent(&self, _parent: Ino) -> KernelResult<()> {
+        Ok(())
+    }
+
+    /// Increment the hard-link count (called by [`Self::hard_link`]).
+    fn add_link(&self) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Decrement the hard-link count (called by unlink).
+    fn drop_link(&self) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn set_mode(&self, _mode: Mode) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn set_owner(&self, _uid: u32, _gid: u32) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn set_times(&self, _atime: Option<Timespec>, _mtime: Option<Timespec>) -> KernelResult<()> {
         Err(KernelError::NotSupported)
     }
 
@@ -193,6 +291,33 @@ pub trait Inode: Send + Sync {
 
     fn truncate(&self, _size: u64) -> KernelResult<()> {
         Err(KernelError::NotSupported)
+    }
+
+    /// Read the extended attribute `name`.
+    ///
+    /// Missing attributes return `ENODATA`; drivers that do not implement
+    /// extended attributes keep the default `EOPNOTSUPP`.
+    fn get_xattr(&self, _name: &str) -> KernelResult<Arc<[u8]>> {
+        Err(KernelError::Abi(Errno::EOPNOTSUPP))
+    }
+
+    /// Create or replace the extended attribute `name`.
+    ///
+    /// `flags` carries the Linux `XATTR_CREATE`/`XATTR_REPLACE` bits.
+    fn set_xattr(&self, _name: &str, _value: &[u8], _flags: u32) -> KernelResult<()> {
+        Err(KernelError::Abi(Errno::EOPNOTSUPP))
+    }
+
+    /// List the extended attribute names of this inode.
+    fn list_xattrs(&self) -> KernelResult<Vec<String>> {
+        Err(KernelError::Abi(Errno::EOPNOTSUPP))
+    }
+
+    /// Remove the extended attribute `name`.
+    ///
+    /// A missing attribute returns `ENODATA`.
+    fn remove_xattr(&self, _name: &str) -> KernelResult<()> {
+        Err(KernelError::Abi(Errno::EOPNOTSUPP))
     }
 }
 
@@ -457,7 +582,7 @@ impl Vfs {
         walk(mount, path)
     }
 
-    fn parent(&self, path: &str) -> KernelResult<(InodeRef, String)> {
+    pub fn parent(&self, path: &str) -> KernelResult<(InodeRef, String)> {
         let normalized = self.absolute(path)?;
         let (parent_path, name) = path::split_parent(&normalized)?;
         let parent = self.resolve_absolute(parent_path)?;

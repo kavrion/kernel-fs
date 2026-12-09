@@ -15,6 +15,10 @@ kernel-fs/
 ├── docs/
 │   ├── README.md
 │   ├── tecnica.md
+│   ├── tecnica/
+│   │   ├── 01-arquitectura-y-vfs.md
+│   │   ├── 02-filesystems.md
+│   │   └── 03-errores-tests-limites.md
 │   └── estructura.md
 └── src/
     ├── lib.rs
@@ -33,6 +37,9 @@ kernel-fs/
     ├── btrfs.rs
     ├── overlay.rs
     ├── overlay/
+    │   ├── copy.rs
+    │   ├── links.rs
+    │   ├── xattr.rs
     │   └── tests.rs
     └── sysfs.rs
 ```
@@ -45,21 +52,24 @@ de tamaño (`overlay` es el primer caso).
 
 | Archivo | Líneas | Responsabilidad | API principal |
 |---|---:|---|---|
-| `lib.rs` | 49 | Declara los módulos y re-exporta la API pública. No contiene lógica. | Re-exports de `Vfs`, `MountFlags`, `Tmpfs`, `ProcFs`, `DevFs`, `Ext4`, `Btrfs`, `OverlayFs`/`OverlayConfig`, `SysFs` y los traits del VFS. |
-| `vfs.rs` | 639 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; identidad de caché y hook de modificación. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`. |
+| `lib.rs` | 57 | Declara los módulos y re-exporta la API pública. No contiene lógica. | Re-exports de `Vfs`, `MountFlags`, `Tmpfs`, `ProcFs`, `DevFs`, `Ext4`, `Btrfs`, `OverlayFs`/`OverlayConfig`, `SysFs` y los traits del VFS. |
+| `vfs.rs` | 764 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; identidad de caché, `cache_sharable`, hook de modificación y operaciones de nodo/metadatos/enlaces/xattrs con defaults. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`; getters `uid`/`gid`/`nlink`/`atime`/`mtime`/`ctime`, operaciones `mknod`/`symlink`/`hard_link`/`take_child`/`put_child`/`set_parent`/`materialize_upper`/`set_mode`/`set_owner`/`set_times` y `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`. |
 | `path.rs` | 211 | Normalización léxica de paths, join contra `cwd`, split padre/hijo y validación de nombres. | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`. |
 | `mount.rs` | 176 | Flags de montaje y punto de montaje que envuelve un inodo raíz. | `MountFlags`, `MountPoint`; `MountPoint::covers` marca si un path cae bajo el punto y `Vfs::find_mount` elige el prefijo más largo. |
 | `block.rs` | 200+ | Contrato de dispositivo de bloques síncrono y read-only; vistas de partición. | `BlockDevice`, `BLOCK_SIZE`, `PartitionDevice`, `SECTOR_SIZE`. |
 | `partition.rs` | 500+ | Parser MBR/GPT con CRC32, protective MBR y límites. | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind`. |
-| `tmpfs.rs` | 581 | Filesystem en RAM con directorios y ficheros; locks por nodo, `fs_id`, hook de modificación y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `fs_id`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`. |
-| `cpio_fs.rs` | 563 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas y `cache_id`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
+| `tmpfs.rs` | 1106 | Filesystem en RAM con directorios, ficheros, symlinks y FIFOs; metadatos mutables, hard links, rename vía take/put, `mknod` y xattrs `user.*`; locks por nodo, `fs_id`, hook de modificación y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `fs_id`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET`. |
+| `cpio_fs.rs` | 575 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas, `cache_id` y `cache_sharable = true`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
 | `procfs.rs` | 700+ | procfs read-only con backend dinámico y fallback estático. | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/maps. |
-| `devfs.rs` | 477 | devtmpfs estático con nodos de carácter reales y callbacks de consola. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`. |
+| `devfs.rs` | 477 | devtmpfs estático con nodos de carácter reales y callbacks de consola. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`. |
 | `ext4.rs` | 509 | Estructuras on-disk de ext4, validación de geometría y sonda de montaje. | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4`. |
-| `ext4_fs.rs` | 347 | Adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone inodos read-only y mapea errores. | `Ext4Device`, `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` e `Inode` implementados. |
+| `ext4_fs.rs` | 368 | Adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone inodos read-only, `cache_sharable = true` y mapea errores. | `Ext4Device`, `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` e `Inode` implementados. |
 | `btrfs.rs` | 336 | Superbloque btrfs, validación de geometría y sonda de montaje. | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs`. |
-| `overlay.rs` | 659 | Overlay read/write sobre lower RO + upper RW: `OverlayInode`, `OverlayDir`, whiteouts y copy-up. | `OverlayConfig`, `OverlayFs::new(lower, upper, work)`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG`; `FileSystem`/`Inode` implementados. |
-| `overlay/tests.rs` | 346 | Tests de host del overlay con tres `Tmpfs`. | Merge, whiteouts, copy-up, directorios, errores y `RDONLY`. |
+| `overlay.rs` | 767 | Overlay read/write sobre lower RO + upper RW: `OverlayInode`, `OverlayDir`, whiteouts, getters efectivos y coordinación del copy-up. | `OverlayConfig`, `OverlayFs::new(lower, upper, work)`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG`; `FileSystem`/`Inode` implementados. |
+| `overlay/copy.rs` | 139 | Copy-up de datos, symlinks, metadatos y xattrs del lower al upper, con rollback de la entrada parcial. | `copy_up`, `copy_owner_and_times`; usado por `links.rs` y por las mutaciones. |
+| `overlay/links.rs` | 142 | Hard links, `take_child`/`put_child` (rename) y `set_parent`: materialización del target, comprobación de `cache_id` y restauración de whiteouts. | `hard_link`, `take_child`, `put_child`, `set_parent`. |
+| `overlay/xattr.rs` | 43 | Xattrs del overlay: lectura del backing efectivo y mutaciones con copy-up. | `get_xattr`, `set_xattr`, `list_xattrs`, `remove_xattr`. |
+| `overlay/tests.rs` | 1234 | Tests de host del overlay con tres `Tmpfs`. | Merge, whiteouts, copy-up, symlinks, metadatos, xattrs, hard links, rename, rollback, directorios, errores y `RDONLY`. |
 | `sysfs.rs` | 46 | Placeholder de sysfs. | `SysFs`; `mount` devuelve `NotSupported`. |
 
 ## 3. Mapa de módulos
@@ -79,6 +89,7 @@ lib
 ├── ext4_fs ─────> vfs, mount, block, ext4-ro
 ├── btrfs ───────> vfs, mount
 ├── overlay ─────> vfs, mount, path, kernel-core (sync)
+│   └── overlays internos: copy, links, xattr
 └── sysfs ───────> vfs, mount
 ```
 
@@ -106,27 +117,34 @@ el mapa solo detalla las dependencias estructurales.
 
 ### Cambios en overlay
 
-1. Añade la operación a `OverlayInode`/`OverlayDir` en `overlay.rs` y mantén
-   las reglas de visibilidad: whiteout `.wh.<name>` primero, upper después y
-   fallback a lower.
-2. Si la operación muta un fichero lower, haz copy-up de datos antes de
-   escribir; si afecta a un directorio, crea la cadena de padres upper con el
-   modo mínimo y no copies metadatos que el driver no modela.
+1. Coloca la operación en el módulo que le corresponde: visibilidad/merge en
+   `overlay.rs`, copy-up en `overlay/copy.rs`, enlaces y rename en
+   `overlay/links.rs` y xattrs en `overlay/xattr.rs`. Mantén las reglas de
+   visibilidad: whiteout `.wh.<name>` primero, upper después y fallback a
+   lower.
+2. Si la operación muta un fichero lower, haz copy-up de datos, metadatos y
+   xattrs antes de escribir; si afecta a un directorio, crea la cadena de
+   padres upper con modo, owner y tiempos del lower. El rename de directorios
+   sigue devolviendo `EXDEV` y los alias lower no copiados no se unifican.
 3. Los tests van en `overlay/tests.rs` con tres `Tmpfs` (lower, upper, work),
-   cubriendo `RDONLY`, `ENOENT`, `EISDIR`/`ENOTDIR` y el estado del árbol upper
-   (whiteouts incluidos).
-4. Si el archivo supera el límite blando, divide a `src/overlay/` con `mod.rs`,
-   `inode.rs`, `dir.rs` y `tests.rs`, como indica el estándar 19 §2.1.
+   cubriendo `RDONLY`, `ENOENT`, `EISDIR`/`ENOTDIR`, `EXDEV` y el estado del
+   árbol upper (whiteouts y rollback incluidos).
+4. Los módulos `copy.rs`, `links.rs` y `xattr.rs` ya separan el driver por
+   responsabilidad; no devuelvas esa lógica al archivo principal. Si un módulo
+   nuevo crece, añade otro submódulo en `src/overlay/` y actualiza esta tabla.
 
 ### Nueva operación del VFS
 
 1. Añade el método al trait correspondiente en `vfs.rs` (`Inode`, `File`,
    `FileSystem` o `Mount`) con implementación por defecto
-   `Err(KernelError::NotSupported)` si es opcional.
+   `Err(KernelError::NotSupported)` si es opcional. Los getters de metadata
+   nuevos deben tener default (`0/0/1/cero`) para no romper drivers read-only.
 2. Implementa el método en los drivers que lo soporten (`tmpfs`, `procfs`,
-   `devfs` o un FS nuevo).
-3. Añade el caso de error esperado (`ENOTDIR`, `EISDIR`, `EROFS`, etc.) y un
-   test en el módulo que corresponda.
+   `devfs` o un FS nuevo). `rename`/`link` de alto nivel se componen en el
+   kernel con `take_child`/`put_child`; el driver solo debe mantener `nlink` y
+   el padre cacheado.
+3. Añade el caso de error esperado (`ENOTDIR`, `EISDIR`, `EROFS`, `EPERM`,
+   etc.) y un test en el módulo que corresponda.
 
 ### Nuevo nodo especial
 
@@ -156,17 +174,20 @@ no los `MS_*` del ABI de userspace; la traducción desde `mount(2)` se hace en
 | Módulo | Tests | Cubre |
 |---|---:|---|
 | `path` | 5 | Normalización, join, límites, split y nombres. |
-| `vfs` | 5 | Resolución, montaje anidado, solo lectura, umount y tipos. |
+| `vfs` | 7 | Resolución, montaje anidado, solo lectura, umount, tipos e identidad de caché. |
 | `mount` | 3 | Flags y cobertura de prefijos. |
-| `tmpfs` | 7 | Crear, leer, escribir, sparse, truncate, readdir y errores. |
-| `procfs` | 5 | Montaje, readdir, contenido estático, `EROFS` y VFS `ro`. |
+| `block` | 6 | CRC32, lectura de sectores, `PartitionDevice` y límites. |
+| `partition` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores. |
+| `tmpfs` | 16 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `mknod` de ficheros/FIFOs y xattrs; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
+| `cpio_fs` | 8 | Índice por prefijo, inos deterministas, `cache_id` y `EROFS`. |
+| `procfs` | 9 | Backend dinámico, `self`, readlink, fallback, `EROFS` y VFS `ro`. |
 | `devfs` | 6 | Árbol, modos, null/zero/full, random, consola, `ENXIO` y mutaciones. |
 | `ext4` | 7 | Magic, geometría, offsets, extents y `mount_ro`. |
 | `ext4_fs` | 3 | Adaptador de dispositivo, fallo de montaje tipado y mapeo de errores. |
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
-| `overlay` | 12 | Lower RO, upper RW, whiteouts, copy-up, merge, directorios, errores y `RDONLY`. |
+| `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
 | `sysfs` | 1 | Nombre y `NotSupported`. |
-| **Total** | **61** | |
+| **Total** | **130** | |
 
 Comandos:
 
@@ -200,10 +221,10 @@ kernel-fs -> kernel-abi, kernel-core
 - Prohibido depender de `kernel`, `kernel-drivers`, `kernel-net`, `kernel-gfx`,
   `kernel-user` o `kernel-tools`.
 - Sin dependencias circulares entre crates; el grafo de `Cargo.toml` manda.
-- `overlay.rs` (659) y `vfs.rs` (534) superan el límite blando de 600 pero
-  siguen por debajo del duro de 800 del estándar 19 §2.1. El overlay ya separó
-  sus tests a `src/overlay/tests.rs`; si crece (workdir, xattrs, opaque dirs)
-  debe pasar a `src/overlay/` con `mod.rs`, `inode.rs`, `dir.rs` y `tests.rs`.
-  `ext4_fs.rs` (347) se acerca al límite blando: si crece (symlinks, readlink,
-  cache) debe pasar a `src/ext4/` con `mod.rs`, `device.rs`, `inode.rs` y
-  `tests.rs`.
+- `tmpfs.rs` (1106), `vfs.rs` (764) y `overlay.rs` (767) superan el límite
+  blando de 600; `tmpfs.rs` está por encima del duro de 800 y debe dividirse
+  por responsabilidad (nodos/metadatos/enlaces/xattrs/FIFOs) al tocarlo. El
+  overlay ya separó `copy.rs`, `links.rs`, `xattr.rs` y `tests.rs`; mantén las
+  operaciones nuevas en el módulo correspondiente. `ext4_fs.rs` (368) se acerca
+  al límite blando: si crece (symlinks, readlink, cache) debe pasar a
+  `src/ext4/` con `mod.rs`, `device.rs`, `inode.rs` y `tests.rs`.

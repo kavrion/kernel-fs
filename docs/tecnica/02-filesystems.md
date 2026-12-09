@@ -1,0 +1,296 @@
+# kernel-fs — filesystems
+
+Volver al [índice](../tecnica.md).
+
+## 1. tmpfs
+
+Cada nodo `TmpInode` guarda:
+
+- `ino`, `parent` (`AtomicU64` para rename), `fs_id` y un `Arc<AtomicU64>` para
+  asignar inodos hijos;
+- `SpinLock<FileMeta>` con `mode`, `uid`, `gid`, `nlink`, `atime`, `mtime` y
+  `ctime`;
+- `SpinLock<NodeData>` con `File(Vec<u8>)`, `Dir(BTreeMap<String, ...>)`,
+  `Symlink(String)` o `Fifo`;
+- `SpinLock<BTreeMap<String, Arc<[u8]>>>` con los xattrs del inodo.
+
+Los locks son por nodo, no globales. `readdir` devuelve `.` y `..` seguidos de
+los hijos en orden determinista. Las escrituras dispersas rellenan con ceros y
+el tamaño máximo por fichero es 64 MiB (`EFBIG`). `write`/`truncate` usan
+`try_reserve` y devuelven `NoMemory` si falla la reserva; no hay `unwrap` en
+código de kernel. Una FIFO no tiene buffer en el inodo: `read`/`write`/`truncate`
+directos devuelven `ENXIO`/`EINVAL` porque la E/S la resuelve la capa de
+descriptores del kernel.
+
+### Metadatos y enlaces
+
+- **Metadatos**: `FileMeta::new` arranca con `uid = gid = 0`, `nlink = 1` y los
+  tres timestamps a cero. `metadata_for` los lee con los getters; `stat`/`statx`
+  los reportan. `set_mode` conserva los bits de tipo y recorta a `0o7777`;
+  `set_owner` fija uid/gid; `set_times` acepta `Option<Timespec>` y actualiza
+  `ctime` con el nuevo `mtime`. `write`/`truncate` **no** actualizan `mtime`
+  todavía.
+- **Symlinks**: `symlink(name, target)` valida el nombre y que el target no esté
+  vacío, no tenga NUL y quepa en `MAX_PATH_LEN`; crea un nodo `S_IFLNK | 0777`
+  cuyo `size()` es la longitud del target. `read` devuelve el payload y
+  `readlink` (en el kernel) lo copia sin NUL.
+- **Hard links**: `hard_link(name, target)` rechaza directorios con `EPERM`,
+  inserta el mismo `Arc` y llama a `add_link`; si el incremento falla, retira la
+  entrada. `unlink` llama a `drop_link`, de modo que `nlink` refleja los nombres
+  vivos. Los enlaces comparten `cache_id` y datos.
+- **Rename**: `take_child` retira el nombre sin tocar `nlink`; `put_child`
+  inserta un inodo existente y `set_parent` actualiza el padre cacheado. El
+  kernel compone el rename con estas tres operaciones y restaura el nombre
+  original si la inserción falla. No hay rename entre filesystems distintos ni
+  validación completa de ciclos/tipos POSIX.
+- **Directorios**: `mkdir`/`rmdir` no modifican `nlink` del padre; `rmdir` exige
+  que el directorio esté vacío en la vista de `readdir`.
+
+### Nodos con `mknod`
+
+`TmpInode::mknod(name, mode, dev)` valida el nombre y crea el nodo en el
+directorio bajo el mismo lock que `create`/`mkdir`:
+
+| Tipo (`mode & S_IFMT`) | Resultado |
+|---|---|
+| `S_IFREG` | `FileType::File` con `NodeData::File(Vec::new())`; fichero vacío y escribible |
+| `S_IFIFO` | `FileType::Fifo` con `NodeData::Fifo`; sin buffer propio |
+| `S_IFCHR`, `S_IFBLK`, `S_IFSOCK` | `EOPNOTSUPP`; no se crean nodos a medias |
+| otro | `EINVAL` |
+
+Los permisos de `mode` se conservan (incluidos los bits de tipo) y `dev` se
+ignora: no hay números de dispositivo en el VFS. Un nombre existente devuelve
+`EEXIST`, un nodo no directorio `ENOTDIR` y un nombre inválido el error de
+`path::validate_name`. La FIFO aparece en `readdir` como `FileType::Fifo`;
+`stat`/`statx` reportan `S_IFIFO` y su modo real. La E/S directa sobre el inodo
+FIFO devuelve `ENXIO` (lectura/escritura) o `EINVAL` (truncado): el kernel
+intercepta la apertura en `fd/fifo.rs` y comparte un `Pipe` por inodo, como se
+describe en la documentación de `kernel`. Overlay hereda `NotSupported` para
+`mknod` y ext4 queda cortado por el montaje `RDONLY`; solo tmpfs lo implementa.
+
+### Xattrs
+
+`TmpInode` guarda los atributos extendidos en un `BTreeMap` propio, fuera de
+`NodeData`, para que `write`/`truncate`/`chmod` no los toquen y para que todos
+los hard links (que comparten el mismo `Arc<TmpInode>`) vean los mismos
+atributos. Solo se acepta el namespace `user.*`; `trusted.*`, `security.*`,
+`system.*` y prefijos desconocidos devuelven `EOPNOTSUPP`. El nombre vacío,
+`user.` sin sufijo o con NUL es `EINVAL`, más de 255 bytes `ERANGE`, el valor máximo es 64 KiB (la
+lista de nombres también) y cada inodo tiene un presupuesto de 64 KiB para la
+suma de valores (`TMPFS_XATTR_BUDGET`); pasarse devuelve `ENOSPC`. `set_xattr` solo acepta
+`XATTR_CREATE` y `XATTR_REPLACE` (ambos o bits desconocidos `EINVAL`); crear un
+atributo existente es `EEXIST` y reemplazar uno ausente `ENODATA`. `get_xattr`
+y `remove_xattr` de un nombre inexistente devuelven `ENODATA` y `list_xattrs`
+devuelve los nombres en orden del `BTreeMap`.
+
+Errores principales: `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EEXIST`, `ENOENT`,
+`EPERM` (hard link a directorio), `EINVAL` (target de symlink inválido),
+`EFBIG`, `ENOMEM`, `EOPNOTSUPP` (namespace no soportado), `ENODATA` (xattr
+ausente), `ERANGE` (nombre largo), `E2BIG` (valor grande) y `ENOSPC`
+(presupuesto de xattrs).
+
+## 2. procfs
+
+`ProcFs` expone un árbol read-only con contenido resuelto bajo demanda. El
+crate `kernel` registra un `ProcBackend` object-safe (`set_backend`) que
+suministra uptime, meminfo, mounts, ids de proceso, `ProcProcess` (estado,
+cmdline, maps, exe, fds), `self_pid` y `readlink`. Los inodos dinámicos
+consultan el backend en `read`/`readdir`/`lookup`, mientras que
+`/proc/self` es un directorio alias resuelto al pid actual.
+
+Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
+`mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N}` y
+`/proc/self/...`. Si no hay backend, se mantiene un árbol estático de fallback
+con el contenido anterior para no romper el boot ni los tests.
+
+Limitaciones: `MemTotal` es una cota inferior del allocator, `PageTables` y
+`Buffers` quedan a 0, `starttime` es 0, un hijo sin `execve` muestra cmdline
+vacía, `fd/N` de fichero usa `file:[N]` y `mounts` usa el nombre del driver como
+source.
+
+## 3. devtmpfs
+
+`DevFs::mount` reconstruye en cada llamada un árbol fijo de ocho nodos de
+carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1):
+
+| Nodo | Modo | `read` | `write` |
+|---|---|---|---|
+| `null` | `S_IFCHR \| 0o666` | 0 (`EOF`) | descarta, devuelve `len` |
+| `zero` | `S_IFCHR \| 0o666` | rellena con ceros | descarta, devuelve `len` |
+| `full` | `S_IFCHR \| 0o666` | rellena con ceros | `ENOSPC` |
+| `random` | `S_IFCHR \| 0o666` | xorshift64* | descarta, devuelve `len` |
+| `urandom` | `S_IFCHR \| 0o666` | xorshift64* | descarta, devuelve `len` |
+| `console` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
+| `tty` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
+| `ptmx` | `S_IFCHR \| 0o666` | `ENXIO` (la apertura real la intercepta `kernel`) | `ENXIO` |
+
+Cada `DevInode` guarda `ino`, `mode`, `DevKind` y un `AtomicU64` de estado
+sembrado con `kernel_core::cpu::rdtsc() ^ ino`. El generador es xorshift64*:
+**no es un CSPRNG** y solo sirve para datos de arranque que no deben repetirse
+(`getrandom` sigue teniendo su propio camino). `size()` es siempre 0 y
+`read`/`write` ignoran el offset.
+
+`console` y `tty` delegan en dos function pointers globales instalados con
+`set_console_io(write, read)`. La instalación es única: la segunda llamada
+devuelve `AlreadyExists`. Sin callbacks ambas operaciones devuelven `ENXIO`.
+El callback de lectura puede bloquear hasta el primer byte; el kernel lo
+implementa sobre `serial_read` (COM1, polling y drenaje de lo disponible). Los
+callbacks se copian fuera del `SpinLock` antes de invocarlos para no mantenerlo
+durante una lectura bloqueante.
+
+El directorio raíz solo implementa `lookup` y `readdir` (`.`/`..` más los
+nodos en orden de `BTreeMap`); `create`, `mkdir`, `unlink`, `rmdir`, `truncate`
+y las operaciones de lectura/escritura sobre directorios devuelven
+`NotSupported`. No hay hotplug ni modelo de dispositivos.
+
+## 4. overlay
+
+`OverlayFs::new(lower, upper, work)` recibe tres `InodeRef` ya resueltos y
+valida que los tres sean directorios (`ENOTDIR`). `FileSystem::mount` devuelve
+la raíz del overlay; con `MountFlags::RDONLY` no consulta ni escribe en upper y
+toda mutación devuelve `EROFS`. El workdir se conserva en el driver pero no se
+usa todavía: no hay copy-up transaccional ni recuperación tras corte.
+
+### Modelo
+
+Cada `OverlayInode` guarda:
+
+- `upper: SpinLock<Option<InodeRef>>` y `lower: Option<InodeRef>`;
+- el nombre y un `Option<Arc<OverlayDir>>` hacia el directorio padre;
+- para directorios, un `OverlayDir` con su propio upper, el padre y el inodo
+  sintético, de modo que el copy-up pueda crear la cadena de directorios upper
+  que falte sin referencias cíclicas.
+
+`ino` es sintético: el de upper si existe; si solo existe en lower,
+`lower.ino() ^ LOWER_INO_FLAG` (bit 63) para no colisionar con los inodos de
+upper. Los getters `mode`, `uid`, `gid`, `nlink`, `atime`, `mtime` y `ctime`
+delegan en upper si existe y, si no, en lower, de modo que `stat`/`statx`
+reflejan los metadatos efectivos. El copy-up copia `atime`/`mtime`; `ctime` lo
+genera la operación en upper. La implementación no usa `unsafe`.
+
+### Operaciones
+
+| Operación | Semántica |
+|---|---|
+| `lookup` | Comprueba primero el whiteout `.wh.<name>` en upper; si existe, `ENOENT` aunque hubiera entrada upper. Después busca en upper y cae a lower. Las entradas upper `.wh.*` nunca son visibles. |
+| `readdir` | Fusiona upper (sin `.wh.*`) y lower (sin las entradas ocultas por whiteout o por una entrada upper), añade `.`/`..` y ordena por nombre con `BTreeMap`. |
+| `read` | Upper si existe; si no, lower. Directorio devuelve `EISDIR`. |
+| `write`/`truncate` | Solo ficheros regulares. Si el fichero solo está en lower, crea la entrada en upper, copia los datos por bloques de 512 bytes y aplica la escritura/truncado. |
+| `symlink` | Crea el enlace en upper (copy-up de la cadena de padres); si había un whiteout lo retira y, si la creación falla, lo restaura. El target se valida como en tmpfs. |
+| `hard_link` | Materializa el target con `materialize_upper` (copy-up si solo existe en lower), exige el mismo backing (`cache_id`) y crea el enlace en el directorio upper. Rechaza directorios con `EPERM`; retira el whiteout del nombre nuevo y lo restaura si el enlace falla. Los alias lower que nunca se copiaron no quedan unificados. |
+| `materialize_upper` | Devuelve el inodo upper si existe; si no, copia el lower (datos, symlink, modo, owner, tiempos y xattrs) y lo cachea. Es la pieza que usan `hard_link`, `put_child` y `set_parent`. |
+| `take_child` | Retira un nombre del upper sin tocar `nlink` (rename). Si el fichero solo está en lower, lo copia primero; si también existe en lower, deja un whiteout del nombre anterior. Los directorios devuelven `EXDEV`; un fallo al crear el whiteout restaura el nombre. |
+| `put_child` | Inserta un inodo existente bajo un nombre sin tocar `nlink`. Materializa el origen si es un overlay lower-only, exige el mismo `cache_id`, retira el whiteout del destino y lo restaura si la inserción falla. |
+| `set_parent` | Actualiza el padre cacheado del inodo upper; un inodo solo-lower es no-op. |
+| `create`/`mkdir` | Escriben en upper; si existe una entrada lower visible devuelven `EEXIST`; si había un whiteout lo retiran antes de crear. Crear dentro de un directorio solo-lower copia primero el directorio (y sus padres) a upper con el modo y permisos del lower. |
+| `set_mode`/`set_owner`/`set_times` | Hacen copy-up del fichero, symlink o cadena de directorios y aplican el cambio en upper; `UTIME_OMIT` conserva el tiempo del lower. |
+| `get_xattr`/`list_xattrs` | Leen el backing efectivo: upper si ya está materializado, lower en caso contrario. |
+| `set_xattr`/`remove_xattr` | Fuerzan copy-up del inodo y aplican el cambio en upper. Los ficheros y symlinks copian todos sus xattrs lower en el copy-up; los directorios suben con `ensure_upper` (modo, owner y tiempos) sin copiar sus xattrs. |
+| `unlink` | Si hay entrada upper, la borra; si además existe en lower, crea `.wh.<name>`. Si solo existe en lower, crea el whiteout. Directorios devuelven `EISDIR`. |
+| `rmdir` | Exige un directorio vacío en la vista fusionada; elimina la entrada upper (incluidos sus whiteouts internos) y crea `.wh.<name>` si queda una copia lower. |
+
+Errores principales: `EROFS` sin upper escribible, `ENOTDIR`, `EISDIR`,
+`ENOTEMPTY`, `EEXIST`, `ENOENT`, `ENAMETOOLONG` (nombres que no caben en un
+whiteout), `EPERM` (hard link a directorio), `EXDEV` (rename de directorio o
+cruce de `cache_id`) y `EOPNOTSUPP` si el backing no implementa xattrs.
+
+### Límites
+
+- Sin ACLs, `security.capability`, opaque dirs, `redirect_dir`, `index`,
+  `metacopy` ni workdir real. El copy-up de ficheros y symlinks preserva datos,
+  modo, owner, `atime`/`mtime` y xattrs; `ensure_upper` copia modo, owner y
+  tiempos de los directorios lower, pero no sus xattrs.
+- El rename de directorios devuelve `EXDEV`: haría falta metadata
+  redirect/opaque para no corromper las capas. El rename de ficheros sí está
+  soportado y deja whiteout del nombre anterior cuando el origen existía en
+  lower.
+- Un hard link a un target solo-lower lo materializa primero en upper. Los
+  alias lower que nunca se copiaron no se unifican: cada nombre mantiene su
+  inodo lower hasta que se copia.
+- `ensure_upper` crea la cadena de padres en upper con el modo, owner y
+  `atime`/`mtime` del lower, pero no copia el contenido del directorio ni sus
+  xattrs: los hijos siguen leyéndose de lower hasta que se copian.
+- El prefijo `.wh.` está reservado en upper: `create`/`mkdir`/`symlink`/
+  `hard_link`/`put_child`/`unlink`/`rmdir` lo rechazan con `EINVAL`. Una entrada
+  lower llamada `.wh.*` queda oculta si upper tiene el whiteout correspondiente.
+- Sin semántica completa de ficheros abiertos y desenlazados; el kernel corta
+  las rutas nuevas sobre un montaje `RDONLY` con `EROFS`.
+- Sin page cache: cada lectura de lower va al inodo subyacente.
+- La implementación se reparte en `overlay.rs` (~767 líneas) y los módulos
+  `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`; los tests viven en
+  `overlay/tests.rs`.
+
+## 5. ext4
+
+### 5.1 Sonda on-disk (`ext4.rs`)
+
+Estructuras `#[repr(C)]` que replican el prefijo on-disk:
+
+- superbloque: 104 bytes, magic en el offset 56 (`0xEF53`);
+- inodo: 160 bytes;
+- extent header/extent/idx: 12 bytes, magic `0xF30A`.
+
+`Ext4Superblock::parse` valida tamaño y magic; `Ext4Inode::parse` solo tamaño;
+los extent headers validan magic, contadores y profundidad.
+`Ext4Superblock::validate` comprueba contadores no nulos, tamaño de bloque
+(`1024 << log_block_size`, log <= 6) y tamaño de inodo.
+`mount_ro(source, superbloque)` parsea, valida y devuelve `NotSupported`.
+`probe(image)` lee el superbloque en el offset 1024. El journal no se reproduce.
+
+### 5.2 Montaje read-only (`ext4_fs.rs`)
+
+`kernel-fs` depende de `libs/ext4-ro` por path. El adaptador tiene dos piezas:
+
+- `block::BlockDevice`: `block_size() -> u32` y
+  `read_blocks(first, buf) -> KernelResult<()>`; lecturas síncronas, buffer no
+  vacío y múltiplo del tamaño de bloque.
+- `Ext4Device`: envuelve `Arc<dyn BlockDevice>` e implementa el trait
+  homónimo de `ext4-ro`; traduce cualquier error del dispositivo a
+  `ext4_ro::Error::Io`.
+- `Ext4Fs::new(device)`: llama `ext4_ro::Ext4::mount`, valida el inodo raíz
+  (`ino` 2) y guarda el parser y el dispositivo dentro de
+  `Arc<SpinLock<Ext4<Ext4Device>>>`. Copia `block_size`, número de bloques,
+  inodos y libres para `statfs`.
+
+`Ext4Inode` guarda el `Arc` del estado, la ruta absoluta, `ino`, `mode`
+(incluye bits de tipo), `size` y `FileType`. Las operaciones son:
+
+| Operación | Implementación |
+|---|---|
+| `ino`/`mode`/`size`/`file_type` | Metadatos capturados al crear el inodo. |
+| `lookup(name)` | `ext4.lookup(ino, name)` y ruta hija `parent/name`; no hay symlink resolution en el VFS. |
+| `readdir()` | `ext4.readdir(path)` y mapeo de `DirEntry`/`FileType`. |
+| `read(offset, buf)` | `ext4.inode(ino)` y `ext4.read_at(inode, offset, buf)` bajo el lock del parser. |
+| `write`/`create`/`mkdir`/`unlink`/`rmdir`/`truncate` | `KernelError::Abi(Errno::EROFS)`. |
+| `symlink`/`hard_link`/`take_child`/`put_child`/`mknod`/`set_mode`/`set_owner`/`set_times` | heredan el default `NotSupported` (`ENOSYS`); `set_parent` es no-op. |
+| `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr` | heredan el default `EOPNOTSUPP`. |
+
+Los getters `uid`/`gid`/`nlink`/`atime`/`mtime`/`ctime` también heredan los
+defaults (`0/0/1/cero`), así que `stat`/`statx` sobre ext4 siguen mostrando esos
+valores hasta que el adaptador lea los metadatos on-disk. Las rutas de mutación
+nuevas sobre el montaje `RDONLY` se cortan en el kernel con `EROFS` antes de
+llegar al inodo.
+
+El lock del ext4 cubre dispositivo y parser y se toma durante el I/O; el VFS
+no se toca desde los inodos. `Ext4Fs` implementa `FileSystem` con nombre
+`ext4`, `mount` que exige `MountFlags::RDONLY` (si no, `EROFS`) y devuelve la
+raíz ya montada, y `statfs` con `blocks_free = blocks_available = 0`
+(montaje read-only).
+
+Los errores de `ext4-ro` se traducen a `KernelError`: `NotFound`,
+`ENOTDIR`, `EISDIR`, `ENAMETOOLONG`, `ELOOP`, `NoMemory`, `NotSupported` para
+features no soportadas y `Corrupted`/`Io` para el resto.
+
+Limitaciones: sin escritura, journal replay, page cache, xattrs ni ACLs; un
+solo dispositivo por montaje; cada lectura vuelve al disco (sin caché de
+inodos/extents). No implementa las nuevas operaciones de metadatos/enlaces y el
+path walk del VFS no resuelve los symlinks on-disk. El overlay es un driver
+independiente y no envuelve a ext4.
+
+## 6. btrfs
+
+Superbloque de 200 bytes (prefijo de los 4096 on-disk), magic `_BHRfS_M` en el
+offset 64. `probe(image)` lo lee en el offset `0x10000`. `validate` exige
+magic válido, `total_bytes > 0`, `num_devices > 0`, `sectorsize` potencia de
+dos y al menos 4096, y `nodesize` potencia de dos, `>= sectorsize` y
+`<= 65536`. Un superbloque válido termina en `NotSupported`; nunca se escribe.
