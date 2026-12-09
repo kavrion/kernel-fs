@@ -23,7 +23,9 @@ kernel-fs/
     ├── mount.rs
     ├── block.rs
     ├── tmpfs.rs
+    ├── cpio_fs.rs
     ├── procfs.rs
+    ├── procfs/tests.rs
     ├── devfs.rs
     ├── ext4.rs
     ├── ext4_fs.rs
@@ -43,12 +45,13 @@ de tamaño (`overlay` es el primer caso).
 | Archivo | Líneas | Responsabilidad | API principal |
 |---|---:|---|---|
 | `lib.rs` | 49 | Declara los módulos y re-exporta la API pública. No contiene lógica. | Re-exports de `Vfs`, `MountFlags`, `Tmpfs`, `ProcFs`, `DevFs`, `Ext4`, `Btrfs`, `OverlayFs`/`OverlayConfig`, `SysFs` y los traits del VFS. |
-| `vfs.rs` | 534 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; permite clonar un `MountPoint` para recorrer sin el lock global. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `Vfs::mount_snapshot`, `walk_mount`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`. |
+| `vfs.rs` | 639 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; identidad de caché y hook de modificación. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`. |
 | `path.rs` | 211 | Normalización léxica de paths, join contra `cwd`, split padre/hijo y validación de nombres. | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`. |
 | `mount.rs` | 176 | Flags de montaje y punto de montaje que envuelve un inodo raíz. | `MountFlags`, `MountPoint`; `MountPoint::covers` marca si un path cae bajo el punto y `Vfs::find_mount` elige el prefijo más largo. |
 | `block.rs` | 27 | Contrato de dispositivo de bloques síncrono y read-only. | `BlockDevice`, `BLOCK_SIZE`. |
-| `tmpfs.rs` | 463 | Filesystem en RAM con directorios y ficheros; locks por nodo y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`. |
-| `procfs.rs` | 315 | procfs estático read-only construido sobre un `Tmpfs` privado por montaje. | `ProcFs`; árbol fijo con `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`, `self/` y `1/`. |
+| `tmpfs.rs` | 581 | Filesystem en RAM con directorios y ficheros; locks por nodo, `fs_id`, hook de modificación y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `fs_id`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`. |
+| `cpio_fs.rs` | 563 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas y `cache_id`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
+| `procfs.rs` | 700+ | procfs read-only con backend dinámico y fallback estático. | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/maps. |
 | `devfs.rs` | 477 | devtmpfs estático con nodos de carácter reales y callbacks de consola. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`. |
 | `ext4.rs` | 509 | Estructuras on-disk de ext4, validación de geometría y sonda de montaje. | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4`. |
 | `ext4_fs.rs` | 347 | Adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone inodos read-only y mapea errores. | `Ext4Device`, `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` e `Inode` implementados. |
@@ -66,6 +69,7 @@ lib
 ├── mount ───────> vfs (InodeRef, Mount)
 │   └────────────> path
 ├── tmpfs ───────> vfs, mount, path, kernel-core (sync)
+├── cpio_fs ─────> vfs, mount, path
 ├── procfs ──────> tmpfs, vfs, mount
 ├── devfs ───────> vfs, mount, kernel-core (cpu, sync)
 ├── block ───────> kernel-core (KernelResult)

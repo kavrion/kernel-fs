@@ -17,7 +17,10 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::mount::MountFlags;
 use crate::path;
-use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFDIR, StatFs};
+use crate::vfs::{
+    CacheId, DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFDIR, StatFs, next_fs_id,
+    notify_modified,
+};
 
 /// Page/block size reported by `statfs`.
 pub const TMPFS_BLOCK_SIZE: u32 = 4096;
@@ -33,6 +36,7 @@ enum NodeData {
 }
 
 struct TmpInode {
+    fs_id: u64,
     ino: Ino,
     parent: Ino,
     mode: Mode,
@@ -41,8 +45,16 @@ struct TmpInode {
 }
 
 impl TmpInode {
-    fn new(ino: Ino, parent: Ino, mode: Mode, data: NodeData, ino_seq: Arc<AtomicU64>) -> Self {
+    fn new(
+        fs_id: u64,
+        ino: Ino,
+        parent: Ino,
+        mode: Mode,
+        data: NodeData,
+        ino_seq: Arc<AtomicU64>,
+    ) -> Self {
         Self {
+            fs_id,
             ino,
             parent,
             mode,
@@ -58,6 +70,7 @@ impl TmpInode {
     fn make_child(&self, kind: FileType, permissions: u32, data: NodeData) -> Arc<Self> {
         let mode = Mode::new(kind.to_mode() | (permissions & 0o7777));
         Arc::new(Self::new(
+            self.fs_id,
             self.allocate_ino(),
             self.ino,
             mode,
@@ -81,6 +94,10 @@ impl Inode for TmpInode {
             NodeData::File(bytes) => bytes.len() as u64,
             NodeData::Dir(_) => 0,
         }
+    }
+
+    fn cache_id(&self) -> Option<CacheId> {
+        Some((self.fs_id, self.ino.get()))
     }
 
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
@@ -149,39 +166,50 @@ impl Inode for TmpInode {
 
     fn unlink(&self, name: &str) -> KernelResult<()> {
         path::validate_name(name)?;
-        let mut data = self.data.lock();
-        let NodeData::Dir(children) = &mut *data else {
-            return Err(KernelError::Abi(Errno::ENOTDIR));
+        let child_id = {
+            let mut data = self.data.lock();
+            let NodeData::Dir(children) = &mut *data else {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            };
+            let is_dir = match children.get(name) {
+                Some(node) => node.file_type().is_dir(),
+                None => return Err(KernelError::NotFound),
+            };
+            if is_dir {
+                return Err(KernelError::Abi(Errno::EISDIR));
+            }
+            let node = children.remove(name).ok_or(KernelError::NotFound)?;
+            (node.fs_id, node.ino.get())
         };
-        let is_dir = match children.get(name) {
-            Some(node) => node.file_type().is_dir(),
-            None => return Err(KernelError::NotFound),
-        };
-        if is_dir {
-            return Err(KernelError::Abi(Errno::EISDIR));
-        }
-        children.remove(name);
+        notify_modified(child_id);
         Ok(())
     }
 
     fn rmdir(&self, name: &str) -> KernelResult<()> {
         path::validate_name(name)?;
-        let mut data = self.data.lock();
-        let NodeData::Dir(children) = &mut *data else {
-            return Err(KernelError::Abi(Errno::ENOTDIR));
+        let child_id = {
+            let mut data = self.data.lock();
+            let NodeData::Dir(children) = &mut *data else {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            };
+            let id = {
+                let node = children.get(name).ok_or(KernelError::NotFound)?;
+                if !node.file_type().is_dir() {
+                    return Err(KernelError::Abi(Errno::ENOTDIR));
+                }
+                let empty = match &*node.data.lock() {
+                    NodeData::Dir(grandchildren) => grandchildren.is_empty(),
+                    NodeData::File(_) => false,
+                };
+                if !empty {
+                    return Err(KernelError::Abi(Errno::ENOTEMPTY));
+                }
+                (node.fs_id, node.ino.get())
+            };
+            children.remove(name);
+            id
         };
-        let node = children.get(name).ok_or(KernelError::NotFound)?;
-        if !node.file_type().is_dir() {
-            return Err(KernelError::Abi(Errno::ENOTDIR));
-        }
-        let empty = match &*node.data.lock() {
-            NodeData::Dir(grandchildren) => grandchildren.is_empty(),
-            NodeData::File(_) => false,
-        };
-        if !empty {
-            return Err(KernelError::Abi(Errno::ENOTEMPTY));
-        }
-        children.remove(name);
+        notify_modified(child_id);
         Ok(())
     }
 
@@ -200,24 +228,27 @@ impl Inode for TmpInode {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> KernelResult<usize> {
-        let mut node = self.data.lock();
-        let NodeData::File(bytes) = &mut *node else {
-            return Err(KernelError::Abi(Errno::EISDIR));
-        };
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or(KernelError::InvalidArgument)?;
-        if end > TMPFS_MAX_FILE_SIZE {
-            return Err(KernelError::Abi(Errno::EFBIG));
+        {
+            let mut node = self.data.lock();
+            let NodeData::File(bytes) = &mut *node else {
+                return Err(KernelError::Abi(Errno::EISDIR));
+            };
+            let end = offset
+                .checked_add(data.len() as u64)
+                .ok_or(KernelError::InvalidArgument)?;
+            if end > TMPFS_MAX_FILE_SIZE {
+                return Err(KernelError::Abi(Errno::EFBIG));
+            }
+            let end = end as usize;
+            if end > bytes.len() {
+                bytes
+                    .try_reserve(end - bytes.len())
+                    .map_err(|_| KernelError::NoMemory)?;
+                bytes.resize(end, 0);
+            }
+            bytes[offset as usize..end].copy_from_slice(data);
         }
-        let end = end as usize;
-        if end > bytes.len() {
-            bytes
-                .try_reserve(end - bytes.len())
-                .map_err(|_| KernelError::NoMemory)?;
-            bytes.resize(end, 0);
-        }
-        bytes[offset as usize..end].copy_from_slice(data);
+        notify_modified((self.fs_id, self.ino.get()));
         Ok(data.len())
     }
 
@@ -225,17 +256,20 @@ impl Inode for TmpInode {
         if size > TMPFS_MAX_FILE_SIZE {
             return Err(KernelError::Abi(Errno::EFBIG));
         }
-        let mut node = self.data.lock();
-        let NodeData::File(bytes) = &mut *node else {
-            return Err(KernelError::Abi(Errno::EISDIR));
-        };
-        let size = size as usize;
-        if size > bytes.len() {
-            bytes
-                .try_reserve(size - bytes.len())
-                .map_err(|_| KernelError::NoMemory)?;
+        {
+            let mut node = self.data.lock();
+            let NodeData::File(bytes) = &mut *node else {
+                return Err(KernelError::Abi(Errno::EISDIR));
+            };
+            let size = size as usize;
+            if size > bytes.len() {
+                bytes
+                    .try_reserve(size - bytes.len())
+                    .map_err(|_| KernelError::NoMemory)?;
+            }
+            bytes.resize(size, 0);
         }
-        bytes.resize(size, 0);
+        notify_modified((self.fs_id, self.ino.get()));
         Ok(())
     }
 }
@@ -243,26 +277,38 @@ impl Inode for TmpInode {
 /// A tmpfs instance. Cloning shares the same tree.
 #[derive(Clone)]
 pub struct Tmpfs {
+    fs_id: u64,
     root: Arc<TmpInode>,
     ino_seq: Arc<AtomicU64>,
 }
 
 impl Tmpfs {
     pub fn new() -> Self {
+        let fs_id = next_fs_id();
         let ino_seq = Arc::new(AtomicU64::new(FIRST_FREE_INO));
         let root = Arc::new(TmpInode::new(
+            fs_id,
             Ino::new(ROOT_INO),
             Ino::new(ROOT_INO),
             Mode::new(S_IFDIR | 0o755),
             NodeData::Dir(BTreeMap::new()),
             Arc::clone(&ino_seq),
         ));
-        Self { root, ino_seq }
+        Self {
+            fs_id,
+            root,
+            ino_seq,
+        }
     }
 
     /// Root inode of this instance.
     pub fn root(&self) -> InodeRef {
         self.root.clone()
+    }
+
+    /// Filesystem instance identifier used in inode cache keys.
+    pub fn fs_id(&self) -> u64 {
+        self.fs_id
     }
 
     /// Number of inodes allocated so far, including the root.
@@ -303,8 +349,26 @@ impl FileSystem for Tmpfs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::{File, InodeFile, S_IFMT, S_IFREG};
+    use crate::vfs::{
+        File, HookReset, InodeFile, S_IFMT, S_IFREG, TEST_HOOK_LOCK, set_modify_hook,
+    };
     use kernel_abi::flags::OpenFlags;
+
+    static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_FS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_INO: AtomicU64 = AtomicU64::new(0);
+
+    fn counting_hook(id: CacheId) {
+        if id.0 == HOOK_FS.load(Ordering::Relaxed) && id.1 == HOOK_INO.load(Ordering::Relaxed) {
+            HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn expect(id: CacheId) {
+        HOOK_FS.store(id.0, Ordering::Relaxed);
+        HOOK_INO.store(id.1, Ordering::Relaxed);
+        HOOK_CALLS.store(0, Ordering::Relaxed);
+    }
 
     fn fresh() -> (Tmpfs, InodeRef) {
         let fs = Tmpfs::new();
@@ -459,5 +523,59 @@ mod tests {
                 .unwrap(),
             KernelError::Abi(Errno::ENOTDIR)
         );
+    }
+
+    #[test]
+    fn cache_id_is_stable_and_scoped_per_instance() {
+        let (fs_a, root_a) = fresh();
+        let file = root_a.create("f", Mode::new(0o644)).unwrap();
+        let id = file.cache_id().unwrap();
+        assert_eq!(id, (fs_a.fs_id(), file.ino().get()));
+        assert_eq!(file.cache_id(), Some(id));
+        assert_eq!(root_a.lookup("f").unwrap().cache_id(), Some(id));
+        assert_eq!(root_a.cache_id(), Some((fs_a.fs_id(), 1)));
+
+        let (fs_b, root_b) = fresh();
+        let other = root_b
+            .create("f", Mode::new(0o644))
+            .unwrap()
+            .cache_id()
+            .unwrap();
+        assert_eq!(other.1, id.1);
+        assert_ne!(other.0, id.0);
+        assert_eq!(other, (fs_b.fs_id(), other.1));
+    }
+
+    #[test]
+    fn writes_and_truncates_notify_the_hook() {
+        let _guard = TEST_HOOK_LOCK.lock();
+        let _reset = HookReset;
+        let (_fs, root) = fresh();
+        let file = root.create("hooked", Mode::new(0o644)).unwrap();
+
+        expect(file.cache_id().unwrap());
+        set_modify_hook(counting_hook);
+        file.write(0, b"abc").unwrap();
+        assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 1);
+        file.truncate(1).unwrap();
+        assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn unlink_and_rmdir_notify_the_child() {
+        let _guard = TEST_HOOK_LOCK.lock();
+        let _reset = HookReset;
+        let (_fs, root) = fresh();
+        let file = root.create("gone", Mode::new(0o644)).unwrap();
+        let dir = root.mkdir("empty", Mode::new(0o755)).unwrap();
+
+        set_modify_hook(counting_hook);
+        expect(file.cache_id().unwrap());
+        root.unlink("gone").unwrap();
+        assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 1);
+
+        expect(dir.cache_id().unwrap());
+        root.rmdir("empty").unwrap();
+        assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 1);
     }
 }

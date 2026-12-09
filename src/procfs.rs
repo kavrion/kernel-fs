@@ -1,68 +1,367 @@
-//! Minimal read-only procfs.
+//! Dynamic read-only procfs.
 //!
-//! procfs is a synthetic filesystem normally generated from kernel state, but
-//! the current implementation is static: [`ProcFs::mount`] materializes a
-//! private [`Tmpfs`] tree with fixed contents. `uptime`, `meminfo`, `mounts`,
-//! `self/status` and the `1/` directory do not track live kernel or process
-//! state yet.
+//! The filesystem is a synthetic tree generated on demand. Every `lookup`,
+//! `readdir` and `read` asks the registered [`ProcBackend`] for a fresh
+//! snapshot, so `/proc` tracks live kernel state without caching process or
+//! memory data inside the VFS.
 //!
-//! Every inode is wrapped in [`ProcNode`], which delegates reads and metadata
-//! and rejects every mutation with `EROFS`. This makes the tree read-only even
-//! when a caller mounts it without `MountFlags::RDONLY`; the kernel mount
-//! helper still forces the flag for `proc`.
+//! [`set_backend`] installs the kernel implementation once during boot. If no
+//! backend is registered the same nodes serve the static fallback contents the
+//! driver used before Block 5, which keeps early boot and host tests working.
+//! Every inode is read-only and rejects mutations with `EROFS`.
+//!
+//! The backend is copied out of its lock before any method runs, so callbacks
+//! may take process, VMA, frame or VFS locks without inverting the procfs
+//! lock. Procfs itself never holds a lock while returning data.
 
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kernel_abi::Errno;
 use kernel_abi::types::{Ino, Mode};
+use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::mount::MountFlags;
-use crate::tmpfs::Tmpfs;
-use crate::vfs::{DirEntry, FileSystem, Inode, InodeRef, S_IFDIR};
+use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFDIR, S_IFLNK, S_IFREG};
 
 /// Root directory mode: read-only and executable.
 const ROOT_MODE: u32 = S_IFDIR | 0o555;
-/// Subdirectory mode.
-const DIR_MODE: u32 = 0o555;
-/// Static file mode.
-const FILE_MODE: u32 = 0o444;
+/// Regular proc file mode.
+const FILE_MODE: u32 = S_IFREG | 0o444;
+/// Proc symlink mode; the payload is served by `read`.
+const LINK_MODE: u32 = S_IFLNK | 0o777;
 
-/// Fixed `uptime` contents (seconds idle, seconds total).
+/// Fixed `version` fallback contents.
+const VERSION: &[u8] = b"Linux version 0.1.0 (kavrion) #1\n";
+/// Fixed `cmdline` fallback contents.
+const CMDLINE: &[u8] = b"init\n";
+/// Fixed `filesystems` contents.
+const FILESYSTEMS: &[u8] = b"nodev\tproc\nnodev\ttmpfs\n";
+/// Fixed `uptime` fallback contents (idle seconds, total seconds).
 const UPTIME: &[u8] = b"0.00 0.00\n";
-/// Fixed `meminfo` contents. The values are plausible placeholders, not a
-/// memory-manager snapshot.
+/// Fixed `meminfo` fallback contents.
 const MEMINFO: &[u8] = b"MemTotal:        1024000 kB\n\
 MemFree:          921600 kB\n\
 MemAvailable:     972800 kB\n\
 Buffers:            8192 kB\n\
 Cached:            32768 kB\n";
-/// Fixed `version` contents.
-const VERSION: &[u8] = b"Linux version 0.1.0 (kavrion) #1\n";
-/// Fixed `cmdline` contents.
-const CMDLINE: &[u8] = b"init\n";
-/// Fixed `filesystems` contents.
-const FILESYSTEMS: &[u8] = b"nodev\tproc\nnodev\ttmpfs\n";
-/// Fixed `mounts` contents. It does not reflect the real mount table.
+/// Fixed `mounts` fallback contents.
 const MOUNTS: &[u8] = b"proc /proc proc ro 0 0\n";
-/// Fixed per-process `status` contents.
+/// Fixed fallback `status` for the synthetic process directory.
 const STATUS: &[u8] = b"Name:\tbusybox\nPid:\t1\nUid:\t0\nGid:\t0\n";
 
-/// Root-level static files.
-const ROOT_FILES: [(&str, &[u8]); 6] = [
-    ("uptime", UPTIME),
-    ("meminfo", MEMINFO),
-    ("version", VERSION),
-    ("cmdline", CMDLINE),
-    ("filesystems", FILESYSTEMS),
-    ("mounts", MOUNTS),
-];
-/// Per-process static files.
-const PROCESS_FILES: [(&str, &[u8]); 2] = [("status", STATUS), ("cmdline", CMDLINE)];
-/// Directory used for every (currently fictitious) process.
-const PROCESS_DIRS: [&str; 2] = ["self", "1"];
+/// Root inode number.
+const ROOT_INO: u64 = 1;
+/// First inode number reserved for static files.
+const STATIC_INO_BASE: u64 = 16;
+/// Base of the per-PID inode range.
+const PID_INO_BASE: u64 = 0x1000_0000;
+/// Inode stride per PID; leaves room for the fixed and dynamic children.
+const PID_INO_STRIDE: u64 = 128;
+/// PID used by the static fallback tree.
+const FALLBACK_PID: u64 = 1;
 
+/// One process snapshot served by [`ProcBackend::process`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcProcess {
+    /// Process ID.
+    pub pid: u64,
+    /// Parent process ID.
+    pub ppid: u64,
+    /// Process group ID.
+    pub pgid: u64,
+    /// Session ID.
+    pub sid: u64,
+    /// Linux `/proc/<pid>/stat` state letter (`R`, `S`, `Z`, `X`).
+    pub state: u8,
+    /// NUL-separated argument vector, including the trailing NUL.
+    pub cmdline: Vec<u8>,
+    /// Text block for `/proc/<pid>/maps`.
+    pub maps: Vec<u8>,
+    /// Target of `/proc/<pid>/exe`, without a trailing NUL.
+    pub exe: Vec<u8>,
+    /// Total virtual size of the mapped VMAs.
+    pub vm_size: u64,
+    /// Resident pages, or `None` when the backend does not track residency.
+    pub rss_pages: Option<u64>,
+    /// Start time in timer ticks, or zero when the backend does not track it.
+    pub start_ticks: u64,
+}
+/// Kernel-state source for [`ProcFs`].
+///
+/// Implementations must be cheap and must not block. Every method returns an
+/// owned snapshot so procfs never holds a kernel lock while formatting or
+/// copying to a reader.
+pub trait ProcBackend: Send + Sync {
+    /// Monotonic uptime in timer ticks.
+    fn uptime_ticks(&self) -> u64;
+
+    /// Timer frequency used to format [`uptime_ticks`](Self::uptime_ticks).
+    fn ticks_per_second(&self) -> u64 {
+        100
+    }
+    /// Text for `/proc/meminfo`.
+    fn meminfo(&self) -> Vec<u8>;
+
+    /// Text for `/proc/mounts`.
+    fn mounts(&self) -> Vec<u8>;
+
+    /// Text for `/proc/version`; the default keeps the boot banner.
+    fn version(&self) -> Vec<u8> {
+        VERSION.to_vec()
+    }
+    /// Text for `/proc/cmdline`; the default keeps the historical value.
+    fn cmdline(&self) -> Vec<u8> {
+        CMDLINE.to_vec()
+    }
+    /// Text for `/proc/filesystems`; the default lists the built-in drivers.
+    fn filesystems(&self) -> Vec<u8> {
+        FILESYSTEMS.to_vec()
+    }
+    /// PIDs currently present in the process table.
+    fn process_ids(&self) -> Vec<u64>;
+
+    /// Live snapshot of `pid`, or `None` when it does not exist.
+    fn process(&self, pid: u64) -> Option<ProcProcess>;
+
+    /// Open descriptor numbers of `pid`, used by `/proc/<pid>/fd`.
+    fn process_fds(&self, _pid: u64) -> Vec<u64> {
+        Vec::new()
+    }
+    /// PID of the running process, used to resolve `/proc/self`.
+    fn self_pid(&self) -> u64;
+
+    /// Target of the `exe` or `fd/N` symlink under `/proc/<pid>`.
+    fn readlink(&self, pid: u64, name: &str) -> Option<Vec<u8>>;
+}
+
+static BACKEND: SpinLock<Option<&'static dyn ProcBackend>> = SpinLock::new(None);
+
+/// Install the global procfs backend.
+///
+/// The kernel calls this once from `vfs::setup`; repeated calls replace the
+/// previous implementation. Tests use [`clear_backend`] to restore fallback
+/// behavior.
+pub fn set_backend(backend: &'static dyn ProcBackend) {
+    *BACKEND.lock() = Some(backend);
+}
+/// Remove the global backend and fall back to the static tree.
+pub fn clear_backend() {
+    *BACKEND.lock() = None;
+}
+/// Copy the backend pointer out of the lock.
+fn backend() -> Option<&'static dyn ProcBackend> {
+    *BACKEND.lock()
+}
+/// Static files present at the `/proc` root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticFile {
+    Uptime,
+    Meminfo,
+    Version,
+    Cmdline,
+    Filesystems,
+    Mounts,
+}
+
+impl StaticFile {
+    const ALL: [Self; 6] = [
+        Self::Uptime,
+        Self::Meminfo,
+        Self::Version,
+        Self::Cmdline,
+        Self::Filesystems,
+        Self::Mounts,
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "uptime" => Some(Self::Uptime),
+            "meminfo" => Some(Self::Meminfo),
+            "version" => Some(Self::Version),
+            "cmdline" => Some(Self::Cmdline),
+            "filesystems" => Some(Self::Filesystems),
+            "mounts" => Some(Self::Mounts),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Uptime => "uptime",
+            Self::Meminfo => "meminfo",
+            Self::Version => "version",
+            Self::Cmdline => "cmdline",
+            Self::Filesystems => "filesystems",
+            Self::Mounts => "mounts",
+        }
+    }
+    fn index(self) -> u64 {
+        Self::ALL
+            .iter()
+            .position(|file| *file == self)
+            .map_or(0, |index| index as u64)
+    }
+    fn ino(self) -> u64 {
+        STATIC_INO_BASE + self.index()
+    }
+    fn fallback(self) -> &'static [u8] {
+        match self {
+            Self::Uptime => UPTIME,
+            Self::Meminfo => MEMINFO,
+            Self::Version => VERSION,
+            Self::Cmdline => CMDLINE,
+            Self::Filesystems => FILESYSTEMS,
+            Self::Mounts => MOUNTS,
+        }
+    }
+    fn content(self) -> Vec<u8> {
+        let Some(backend) = backend() else {
+            return self.fallback().to_vec();
+        };
+        match self {
+            Self::Uptime => uptime_text(backend.uptime_ticks(), backend.ticks_per_second()),
+            Self::Meminfo => backend.meminfo(),
+            Self::Version => backend.version(),
+            Self::Cmdline => backend.cmdline(),
+            Self::Filesystems => backend.filesystems(),
+            Self::Mounts => backend.mounts(),
+        }
+    }
+}
+/// Per-process files served under `/proc/<pid>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessFile {
+    Stat,
+    Status,
+    Cmdline,
+    Maps,
+}
+
+impl ProcessFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stat => "stat",
+            Self::Status => "status",
+            Self::Cmdline => "cmdline",
+            Self::Maps => "maps",
+        }
+    }
+    fn offset(self) -> u64 {
+        match self {
+            Self::Stat => 1,
+            Self::Status => 2,
+            Self::Cmdline => 3,
+            Self::Maps => 4,
+        }
+    }
+}
+/// PID reference that is resolved against the backend on every operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcPid {
+    SelfRef,
+    Fixed(u64),
+}
+
+impl ProcPid {
+    fn resolve(self) -> Option<u64> {
+        match self {
+            Self::Fixed(pid) => Some(pid),
+            Self::SelfRef => backend().map(|backend| backend.self_pid()),
+        }
+    }
+    fn fallback(self) -> u64 {
+        self.resolve().unwrap_or(FALLBACK_PID)
+    }
+}
+/// One node of the synthetic tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    Root,
+    StaticFile(StaticFile),
+    Process(ProcPid),
+    ProcessFile { pid: ProcPid, file: ProcessFile },
+    FdDir(ProcPid),
+    FdLink { pid: ProcPid, fd: u64 },
+    ExeLink(ProcPid),
+}
+
+impl Node {
+    fn ino(self) -> u64 {
+        match self {
+            Self::Root => ROOT_INO,
+            Self::StaticFile(file) => file.ino(),
+            Self::Process(pid) => pid_ino(pid.fallback()),
+            Self::ProcessFile { pid, file } => pid_ino(pid.fallback()).wrapping_add(file.offset()),
+            Self::FdDir(pid) => pid_ino(pid.fallback()).wrapping_add(8),
+            Self::FdLink { pid, fd } => pid_ino(pid.fallback()).wrapping_add(64 + fd),
+            Self::ExeLink(pid) => pid_ino(pid.fallback()).wrapping_add(48),
+        }
+    }
+    fn mode(self) -> Mode {
+        match self {
+            Self::Root | Self::Process(_) | Self::FdDir(_) => Mode::new(ROOT_MODE),
+            Self::StaticFile(_) | Self::ProcessFile { .. } => Mode::new(FILE_MODE),
+            Self::FdLink { .. } | Self::ExeLink(_) => Mode::new(LINK_MODE),
+        }
+    }
+    fn size(self) -> u64 {
+        match self {
+            Self::Root | Self::Process(_) | Self::FdDir(_) => 0,
+            Self::StaticFile(file) => file.content().len() as u64,
+            Self::ProcessFile { pid, file } => process_content(pid, file)
+                .map_or(0, |data| u64::try_from(data.len()).unwrap_or(u64::MAX)),
+            Self::FdLink { pid, fd } => {
+                let name = format!("fd/{fd}");
+                link_content(pid, &name).map_or(0, |data| u64::try_from(data.len()).unwrap_or(0))
+            }
+            Self::ExeLink(pid) => {
+                link_content(pid, "exe").map_or(0, |data| u64::try_from(data.len()).unwrap_or(0))
+            }
+        }
+    }
+    fn lookup(self, name: &str) -> KernelResult<InodeRef> {
+        match self {
+            Self::Root => root_lookup(name),
+            Self::Process(pid) => process_lookup(pid, name),
+            Self::FdDir(pid) => fd_lookup(pid, name),
+            Self::StaticFile(_)
+            | Self::ProcessFile { .. }
+            | Self::FdLink { .. }
+            | Self::ExeLink(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
+        }
+    }
+    fn readdir(self) -> KernelResult<Vec<DirEntry>> {
+        match self {
+            Self::Root => Ok(root_entries()),
+            Self::Process(pid) => process_entries(pid),
+            Self::FdDir(pid) => fd_entries(pid),
+            Self::StaticFile(_)
+            | Self::ProcessFile { .. }
+            | Self::FdLink { .. }
+            | Self::ExeLink(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
+        }
+    }
+    fn read(self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
+        let data = match self {
+            Self::StaticFile(file) => file.content(),
+            Self::ProcessFile { pid, file } => {
+                process_content(pid, file).ok_or(KernelError::NotFound)?
+            }
+            Self::FdLink { pid, fd } => {
+                let name = format!("fd/{fd}");
+                link_content(pid, &name).ok_or(KernelError::NotFound)?
+            }
+            Self::ExeLink(pid) => link_content(pid, "exe").ok_or(KernelError::NotFound)?,
+            Self::Root | Self::Process(_) | Self::FdDir(_) => {
+                return Err(KernelError::Abi(Errno::EISDIR));
+            }
+        };
+        Ok(copy_out(&data, offset, buf))
+    }
+}
 /// procfs driver.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcFs;
@@ -77,239 +376,408 @@ impl FileSystem for ProcFs {
     fn name(&self) -> &'static str {
         "proc"
     }
-
     fn mount(&self, _source: &str, _flags: MountFlags) -> KernelResult<InodeRef> {
-        build_tree()
+        Ok(Arc::new(ProcNode { node: Node::Root }))
     }
 }
-
-/// Read-only wrapper over one tmpfs inode.
+/// Read-only inode wrapper over one synthetic node.
 struct ProcNode {
-    inner: InodeRef,
-    mode: Option<Mode>,
-}
-
-impl ProcNode {
-    /// Wrap a child inode, keeping its mode.
-    fn wrap(inner: InodeRef) -> InodeRef {
-        Arc::new(Self { inner, mode: None })
-    }
+    node: Node,
 }
 
 impl Inode for ProcNode {
     fn ino(&self) -> Ino {
-        self.inner.ino()
+        Ino::new(self.node.ino())
     }
-
     fn mode(&self) -> Mode {
-        match self.mode {
-            Some(mode) => mode,
-            None => self.inner.mode(),
-        }
+        self.node.mode()
     }
-
     fn size(&self) -> u64 {
-        self.inner.size()
+        self.node.size()
     }
-
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
-        self.inner.lookup(name).map(Self::wrap)
+        self.node.lookup(name)
     }
-
     fn readdir(&self) -> KernelResult<Vec<DirEntry>> {
-        self.inner.readdir()
+        self.node.readdir()
     }
-
     fn create(&self, _name: &str, _mode: Mode) -> KernelResult<InodeRef> {
         Err(KernelError::Abi(Errno::EROFS))
     }
-
     fn mkdir(&self, _name: &str, _mode: Mode) -> KernelResult<InodeRef> {
         Err(KernelError::Abi(Errno::EROFS))
     }
-
     fn unlink(&self, _name: &str) -> KernelResult<()> {
         Err(KernelError::Abi(Errno::EROFS))
     }
-
     fn rmdir(&self, _name: &str) -> KernelResult<()> {
         Err(KernelError::Abi(Errno::EROFS))
     }
-
     fn read(&self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
-        self.inner.read(offset, buf)
+        self.node.read(offset, buf)
     }
-
     fn write(&self, _offset: u64, _data: &[u8]) -> KernelResult<usize> {
         Err(KernelError::Abi(Errno::EROFS))
     }
-
     fn truncate(&self, _size: u64) -> KernelResult<()> {
         Err(KernelError::Abi(Errno::EROFS))
     }
 }
-
-/// Build a fresh static proc tree and return its read-only root.
-fn build_tree() -> KernelResult<InodeRef> {
-    let tmpfs = Tmpfs::new();
-    let inner = tmpfs.root();
-    for (name, contents) in ROOT_FILES {
-        write_file(&inner, name, contents)?;
+fn root_lookup(name: &str) -> KernelResult<InodeRef> {
+    if name.is_empty() {
+        return Err(KernelError::InvalidArgument);
     }
-    for dir_name in PROCESS_DIRS {
-        let dir = inner.mkdir(dir_name, Mode::new(DIR_MODE))?;
-        for (name, contents) in PROCESS_FILES {
-            write_file(&dir, name, contents)?;
+    if name == "self" {
+        return Ok(wrap(Node::Process(ProcPid::SelfRef)));
+    }
+    if let Some(file) = StaticFile::from_name(name) {
+        return Ok(wrap(Node::StaticFile(file)));
+    }
+    let Ok(pid) = name.parse::<u64>() else {
+        return Err(KernelError::NotFound);
+    };
+    if process_exists(pid) {
+        Ok(wrap(Node::Process(ProcPid::Fixed(pid))))
+    } else {
+        Err(KernelError::NotFound)
+    }
+}
+fn root_entries() -> Vec<DirEntry> {
+    let mut entries = Vec::new();
+    push_dots(&mut entries, ROOT_INO, ROOT_INO);
+    for file in StaticFile::ALL {
+        entries.push(DirEntry::new(
+            String::from(file.name()),
+            Ino::new(file.ino()),
+            FileType::File,
+        ));
+    }
+    let self_ino = match backend() {
+        Some(backend) => pid_ino(backend.self_pid()),
+        None => pid_ino(FALLBACK_PID),
+    };
+    entries.push(DirEntry::new(
+        String::from("self"),
+        Ino::new(self_ino),
+        FileType::Dir,
+    ));
+    match backend() {
+        Some(backend) => {
+            let mut shown = Vec::new();
+            for pid in backend.process_ids() {
+                if shown.contains(&pid) {
+                    continue;
+                }
+                shown.push(pid);
+                entries.push(DirEntry::new(
+                    format!("{pid}"),
+                    Ino::new(pid_ino(pid)),
+                    FileType::Dir,
+                ));
+            }
+        }
+        None => entries.push(DirEntry::new(
+            format!("{FALLBACK_PID}"),
+            Ino::new(pid_ino(FALLBACK_PID)),
+            FileType::Dir,
+        )),
+    }
+    entries
+}
+fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
+    if name.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    match backend() {
+        Some(_) => {
+            let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
+            if !process_exists(resolved) {
+                return Err(KernelError::NotFound);
+            }
+            let node = match name {
+                "stat" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::Stat,
+                },
+                "status" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::Status,
+                },
+                "cmdline" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::Cmdline,
+                },
+                "maps" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::Maps,
+                },
+                "exe" => Node::ExeLink(pid),
+                "fd" => Node::FdDir(pid),
+                _ => return Err(KernelError::NotFound),
+            };
+            Ok(wrap(node))
+        }
+        None => {
+            if pid.fallback() != FALLBACK_PID {
+                return Err(KernelError::NotFound);
+            }
+            let file = match name {
+                "status" => ProcessFile::Status,
+                "cmdline" => ProcessFile::Cmdline,
+                _ => return Err(KernelError::NotFound),
+            };
+            Ok(wrap(Node::ProcessFile { pid, file }))
         }
     }
-    Ok(Arc::new(ProcNode {
-        inner,
-        mode: Some(Mode::new(ROOT_MODE)),
-    }))
 }
+fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
+    let has_backend = backend().is_some();
+    let resolved = pid.resolve().unwrap_or(FALLBACK_PID);
+    if has_backend && !process_exists(resolved) {
+        return Err(KernelError::NotFound);
+    }
+    if !has_backend && resolved != FALLBACK_PID {
+        return Err(KernelError::NotFound);
+    }
 
-/// Create `name` under `parent` and fill it with `contents`.
-fn write_file(parent: &InodeRef, name: &str, contents: &[u8]) -> KernelResult<()> {
-    let file = parent.create(name, Mode::new(FILE_MODE))?;
-    file.write(0, contents)?;
-    Ok(())
+    let dir_ino = pid_ino(resolved);
+    let mut entries = Vec::new();
+    push_dots(&mut entries, dir_ino, ROOT_INO);
+    let files: &[ProcessFile] = if has_backend {
+        &[
+            ProcessFile::Stat,
+            ProcessFile::Status,
+            ProcessFile::Cmdline,
+            ProcessFile::Maps,
+        ]
+    } else {
+        &[ProcessFile::Status, ProcessFile::Cmdline]
+    };
+    for file in files {
+        entries.push(DirEntry::new(
+            String::from(file.name()),
+            Ino::new(dir_ino.wrapping_add(file.offset())),
+            FileType::File,
+        ));
+    }
+    if has_backend {
+        entries.push(DirEntry::new(
+            String::from("exe"),
+            Ino::new(dir_ino.wrapping_add(48)),
+            FileType::Symlink,
+        ));
+        entries.push(DirEntry::new(
+            String::from("fd"),
+            Ino::new(dir_ino.wrapping_add(8)),
+            FileType::Dir,
+        ));
+    }
+    Ok(entries)
+}
+fn fd_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
+    if name.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let backend = backend().ok_or(KernelError::NotFound)?;
+    let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
+    let fd = name.parse::<u64>().map_err(|_| KernelError::NotFound)?;
+    if !backend.process_fds(resolved).contains(&fd) {
+        return Err(KernelError::NotFound);
+    }
+    Ok(wrap(Node::FdLink { pid, fd }))
+}
+fn fd_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
+    let backend = backend().ok_or(KernelError::NotFound)?;
+    let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
+    if !process_exists(resolved) {
+        return Err(KernelError::NotFound);
+    }
+    let dir_ino = pid_ino(resolved);
+    let mut entries = Vec::new();
+    push_dots(&mut entries, dir_ino.wrapping_add(8), dir_ino);
+    let mut fds = Vec::new();
+    for fd in backend.process_fds(resolved) {
+        if fds.contains(&fd) {
+            continue;
+        }
+        fds.push(fd);
+        entries.push(DirEntry::new(
+            format!("{fd}"),
+            Ino::new(dir_ino.wrapping_add(64 + fd)),
+            FileType::Symlink,
+        ));
+    }
+    Ok(entries)
+}
+fn process_exists(pid: u64) -> bool {
+    match backend() {
+        Some(backend) => backend.process_ids().contains(&pid),
+        None => pid == FALLBACK_PID,
+    }
+}
+fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
+    let Some(backend) = backend() else {
+        return match file {
+            ProcessFile::Status => Some(STATUS.to_vec()),
+            ProcessFile::Cmdline => Some(CMDLINE.to_vec()),
+            ProcessFile::Stat | ProcessFile::Maps => None,
+        };
+    };
+    let pid = pid.resolve()?;
+    let process = backend.process(pid)?;
+    Some(match file {
+        ProcessFile::Stat => stat_text(&process),
+        ProcessFile::Status => status_text(&process),
+        ProcessFile::Cmdline => process.cmdline,
+        ProcessFile::Maps => process.maps,
+    })
+}
+fn link_content(pid: ProcPid, name: &str) -> Option<Vec<u8>> {
+    let backend = backend()?;
+    let pid = pid.resolve()?;
+    backend.readlink(pid, name)
+}
+fn pid_ino(pid: u64) -> u64 {
+    PID_INO_BASE.wrapping_add(pid.wrapping_mul(PID_INO_STRIDE))
+}
+fn push_dots(entries: &mut Vec<DirEntry>, ino: u64, parent: u64) {
+    entries.push(DirEntry::new(
+        String::from("."),
+        Ino::new(ino),
+        FileType::Dir,
+    ));
+    entries.push(DirEntry::new(
+        String::from(".."),
+        Ino::new(parent),
+        FileType::Dir,
+    ));
+}
+fn wrap(node: Node) -> InodeRef {
+    Arc::new(ProcNode { node })
+}
+fn copy_out(data: &[u8], offset: u64, buf: &mut [u8]) -> usize {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    if start >= data.len() || buf.is_empty() {
+        return 0;
+    }
+    let count = buf.len().min(data.len() - start);
+    buf[..count].copy_from_slice(&data[start..start + count]);
+    count
+}
+fn uptime_text(ticks: u64, ticks_per_second: u64) -> Vec<u8> {
+    let hz = ticks_per_second.max(1);
+    let seconds = ticks / hz;
+    let centiseconds = (ticks % hz).saturating_mul(100) / hz;
+    // Idle time is not accounted yet; the second field stays zero.
+    format!("{seconds}.{centiseconds:02} 0.00\n").into_bytes()
+}
+fn stat_text(process: &ProcProcess) -> Vec<u8> {
+    let mut fields = Vec::with_capacity(52);
+    fields.push(format!("{}", process.pid));
+    fields.push(format!("({})", comm(process)));
+    fields.push(char::from(state_letter(process.state)).to_string());
+    fields.push(process.ppid.to_string());
+    fields.push(process.pgid.to_string());
+    fields.push(process.sid.to_string());
+    for _ in 7..=9 {
+        fields.push(String::from("0"));
+    }
+    for _ in 10..=17 {
+        fields.push(String::from("0"));
+    }
+    fields.push(String::from("0"));
+    fields.push(String::from("0"));
+    fields.push(String::from("1"));
+    fields.push(String::from("0"));
+    fields.push(process.start_ticks.to_string());
+    fields.push(process.vm_size.to_string());
+    fields.push(process.rss_pages.unwrap_or(0).to_string());
+    for _ in 25..=52 {
+        fields.push(String::from("0"));
+    }
+
+    let mut text = String::new();
+    for (index, field) in fields.iter().enumerate() {
+        if index != 0 {
+            text.push(' ');
+        }
+        text.push_str(field);
+    }
+    text.push('\n');
+    text.into_bytes()
+}
+fn status_text(process: &ProcProcess) -> Vec<u8> {
+    let letter = state_letter(process.state);
+    let vm_kb = process.vm_size / 1024;
+    let mut text = format!(
+        "Name:\t{}\n\
+State:\t{} ({})\n\
+Tgid:\t{}\n\
+Pid:\t{}\n\
+PPid:\t{}\n\
+Pgrp:\t{}\n\
+Session:\t{}\n\
+Uid:\t0\t0\t0\t0\n\
+Gid:\t0\t0\t0\t0\n\
+VmSize:\t{} kB\n",
+        comm(process),
+        char::from(letter),
+        state_word(letter),
+        process.pid,
+        process.pid,
+        process.ppid,
+        process.pgid,
+        process.sid,
+        vm_kb,
+    );
+    if let Some(rss_pages) = process.rss_pages {
+        text.push_str(&format!("VmRSS:\t{} kB\n", rss_pages.saturating_mul(4)));
+    }
+    text.push_str("Threads:\t1\n");
+    text.into_bytes()
+}
+fn state_letter(state: u8) -> u8 {
+    match state {
+        b'R' | b'S' | b'D' | b'Z' | b'X' | b'T' => state,
+        _ => b'?',
+    }
+}
+fn state_word(letter: u8) -> &'static str {
+    match letter {
+        b'R' => "running",
+        b'S' => "sleeping",
+        b'D' => "disk sleep",
+        b'Z' => "zombie",
+        b'X' => "dead",
+        b'T' => "stopped",
+        _ => "unknown",
+    }
+}
+/// Extract a printable command name from `argv[0]`, then from `exe`.
+fn comm(process: &ProcProcess) -> String {
+    let arg = process
+        .cmdline
+        .split(|byte| *byte == 0)
+        .find(|arg| !arg.is_empty());
+    let source = match arg {
+        Some(arg) => arg,
+        None => process
+            .exe
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .unwrap_or(process.exe.as_slice()),
+    };
+    let mut name = String::new();
+    for byte in source.iter().take(64) {
+        if byte.is_ascii_graphic() && *byte != b'(' && *byte != b')' {
+            name.push(char::from(*byte));
+        }
+    }
+    if name.is_empty() {
+        name.push_str("kernel");
+    }
+    name
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::vfs::{File, FileType, Vfs};
-    use kernel_abi::flags::OpenFlags;
-
-    fn mount_ro() -> InodeRef {
-        ProcFs::new()
-            .mount("proc", MountFlags::RDONLY)
-            .expect("proc mount")
-    }
-
-    fn read_all(node: &InodeRef) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut offset = 0;
-        loop {
-            let mut chunk = [0u8; 64];
-            let read = node.read(offset, &mut chunk).unwrap();
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..read]);
-            offset += read as u64;
-        }
-        bytes
-    }
-
-    #[test]
-    fn root_directory_is_read_only_and_lists_static_entries() {
-        let root = mount_ro();
-        assert_eq!(root.file_type(), FileType::Dir);
-        assert_eq!(root.mode(), Mode::new(S_IFDIR | 0o555));
-
-        let entries = root.readdir().unwrap();
-        for name in [
-            "self",
-            "1",
-            "uptime",
-            "version",
-            "meminfo",
-            "cmdline",
-            "filesystems",
-            "mounts",
-        ] {
-            assert!(
-                entries.iter().any(|entry| entry.name == name),
-                "missing {name}"
-            );
-        }
-        let version = root.lookup("version").unwrap();
-        assert_eq!(version.file_type(), FileType::File);
-        assert_eq!(version.mode(), Mode::new(0o100000 | 0o444));
-    }
-
-    #[test]
-    fn static_files_have_the_expected_contents() {
-        let root = mount_ro();
-        assert_eq!(read_all(&root.lookup("version").unwrap()), VERSION);
-        assert_eq!(read_all(&root.lookup("uptime").unwrap()), UPTIME);
-        assert_eq!(read_all(&root.lookup("cmdline").unwrap()), CMDLINE);
-        assert_eq!(read_all(&root.lookup("filesystems").unwrap()), FILESYSTEMS);
-        assert_eq!(read_all(&root.lookup("mounts").unwrap()), MOUNTS);
-        let meminfo = read_all(&root.lookup("meminfo").unwrap());
-        for key in [
-            b"MemTotal:".as_slice(),
-            b"MemFree:",
-            b"MemAvailable:",
-            b"Buffers:",
-            b"Cached:",
-        ] {
-            assert!(
-                meminfo.windows(key.len()).any(|window| window == key),
-                "missing meminfo key"
-            );
-        }
-    }
-
-    #[test]
-    fn process_directories_share_the_static_status() {
-        let root = mount_ro();
-        for name in PROCESS_DIRS {
-            let dir = root.lookup(name).unwrap();
-            assert_eq!(dir.file_type(), FileType::Dir);
-            assert_eq!(dir.mode(), Mode::new(S_IFDIR | 0o555));
-            assert_eq!(read_all(&dir.lookup("status").unwrap()), STATUS);
-            assert_eq!(read_all(&dir.lookup("cmdline").unwrap()), CMDLINE);
-        }
-    }
-
-    #[test]
-    fn mutations_fail_with_erofs() {
-        let root = mount_ro();
-        let version = root.lookup("version").unwrap();
-        assert_eq!(
-            version.write(0, b"x").unwrap_err(),
-            KernelError::Abi(Errno::EROFS)
-        );
-        assert_eq!(
-            version.truncate(0).unwrap_err(),
-            KernelError::Abi(Errno::EROFS)
-        );
-        assert_eq!(
-            root.create("new", Mode::new(0o644)).err().unwrap(),
-            KernelError::Abi(Errno::EROFS)
-        );
-        assert_eq!(
-            root.mkdir("new", Mode::new(0o755)).err().unwrap(),
-            KernelError::Abi(Errno::EROFS)
-        );
-        assert_eq!(
-            root.unlink("version").unwrap_err(),
-            KernelError::Abi(Errno::EROFS)
-        );
-        assert_eq!(
-            root.rmdir("self").unwrap_err(),
-            KernelError::Abi(Errno::EROFS)
-        );
-    }
-
-    #[test]
-    fn vfs_mount_is_read_only_for_writers() {
-        let fs = ProcFs::new();
-        let mut vfs = Vfs::new();
-        vfs.mount_fs("/proc", &fs, "proc", MountFlags::RDONLY)
-            .unwrap();
-
-        assert_eq!(read_all(&vfs.resolve("/proc/version").unwrap()), VERSION);
-        assert_eq!(
-            vfs.open("/proc/version", OpenFlags::RDWR).err().unwrap(),
-            KernelError::Abi(Errno::EROFS)
-        );
-        let mut reader = vfs.open("/proc/version", OpenFlags::RDONLY).unwrap();
-        assert_eq!(
-            reader.write(b"x").unwrap_err(),
-            KernelError::Abi(Errno::EBADF)
-        );
-    }
-}
+mod tests;

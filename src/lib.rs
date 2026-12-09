@@ -8,6 +8,7 @@
 //! - path normalization and relative resolution ([`path`]);
 //! - VFS traits and mount registry ([`vfs`], [`mount`]);
 //! - a working in-memory tmpfs ([`tmpfs`]);
+//! - a read-only view over the boot cpio archive ([`cpio_fs`]);
 //! - a static devtmpfs with character devices and console callbacks
 //!   ([`devfs`]);
 //! - a read-only ext4 mount over any [`block::BlockDevice`] ([`ext4_fs`]);
@@ -23,6 +24,7 @@ extern crate alloc;
 
 pub mod block;
 pub mod btrfs;
+pub mod cpio_fs;
 pub mod devfs;
 pub mod ext4;
 pub mod ext4_fs;
@@ -36,6 +38,7 @@ pub mod vfs;
 
 pub use block::BlockDevice;
 pub use btrfs::Btrfs;
+pub use cpio_fs::{CpioEntrySpec, CpioFs};
 pub use devfs::DevFs;
 pub use ext4::Ext4;
 pub use ext4_fs::{Ext4Device, Ext4Fs};
@@ -45,5 +48,6 @@ pub use procfs::ProcFs;
 pub use sysfs::SysFs;
 pub use tmpfs::Tmpfs;
 pub use vfs::{
-    DirEntry, File, FileSystem, FileType, Inode, InodeFile, InodeRef, Mount, StatFs, Vfs,
+    CacheId, DirEntry, File, FileSystem, FileType, Inode, InodeFile, InodeRef, ModifyHook, Mount,
+    StatFs, Vfs, next_fs_id, set_modify_hook,
 };

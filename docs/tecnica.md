@@ -1,8 +1,9 @@
 # kernel-fs — documentación técnica
 
-**Versión:** 0.4 · **Fecha:** 2026-12-08 · **Estado:** VFS, paths, montajes,
-tmpfs, procfs, devtmpfs, ext4 read-only y overlay read/write implementados;
-btrfs en sonda; 61 tests de host
+**Versión:** 0.5 · **Fecha:** 2026-12-08 · **Estado:** VFS, paths, montajes,
+tmpfs, CpioFs, procfs, devtmpfs, ext4 read-only y overlay read/write
+implementados; btrfs en sonda; identidad de caché y hook de invalidación;
+78 tests de host
 
 ---
 
@@ -19,6 +20,7 @@ kernel
 Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
    │
    ├── Tmpfs
+   ├── CpioFs (initramfs read-only por prefijo)
    ├── ProcFs (árbol estático sobre Tmpfs)
    ├── DevFs (devtmpfs estático con nodos char)
    ├── Ext4Fs (ext4 read-only sobre BlockDevice)
@@ -41,13 +43,35 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
 | `mount` | Flags y punto de montaje |
 | `block` | Trait `BlockDevice` y `BLOCK_SIZE` |
 | `tmpfs` | Driver en RAM completo para el subconjunto actual |
+| `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
 | `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
 | `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device`, inodos |
 | `btrfs` | Superbloque, `probe`/`mount_ro` |
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up y `OverlayConfig` |
-| `procfs` | FS sintético estático read-only sobre un `Tmpfs` privado |
+| `procfs` | procfs read-only con backend dinámico (`ProcBackend`) y fallback estático |
 | `sysfs` | Esqueleto del FS de dispositivos |
 | `devfs` | devtmpfs estático con nodos de carácter y callbacks de consola |
+
+## 2.1 Identidad de caché e invalidación
+
+`Inode::cache_id()` devuelve `Option<(fs_id, ino)>`. Cada instancia de
+`Tmpfs`, `Ext4Fs` y `CpioFs` recibe un `fs_id` único de `next_fs_id()`, de modo
+que el page cache del kernel indexa por `(fs_id, ino, página)` sin colisiones
+entre montajes. `devfs`, `procfs`, `sysfs` y overlay devuelven `None`.
+
+`set_modify_hook(hook)` instala un callback global que se invoca tras
+`write`/`truncate` de tmpfs y antes de eliminar un hijo con `unlink`/`rmdir`.
+El kernel lo usa para invalidar las páginas cacheadas; el hook se copia fuera
+del lock y se llama sin mantenerlo.
+
+## 2.2 CpioFs
+
+`CpioFs::new(prefix, entries)` recibe `CpioEntrySpec { name, mode, data }` ya
+parseadas (el parser newc vive en `kernel-libs` y lo usa `kernel`). Indexa solo
+el subárbol bajo `prefix`, sintetiza directorios padre, asigna inos
+deterministas sobre rutas ordenadas (root 1), conserva los datos como slices
+`&'static [u8]`, incluye `.`/`..` en `readdir` y expone `cache_id`. Las
+mutaciones quedan como `NotSupported`/`EROFS`.
 
 ## 3. Resolución de paths
 
@@ -102,26 +126,22 @@ Errores principales: `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EEXIST`, `ENOENT`,
 
 ## 5.1 procfs
 
-`ProcFs::mount` construye un `Tmpfs::new()` privado en cada montaje y lo
-puebla con un árbol fijo:
+`ProcFs` expone un árbol read-only con contenido resuelto bajo demanda. El
+crate `kernel` registra un `ProcBackend` object-safe (`set_backend`) que
+suministra uptime, meminfo, mounts, ids de proceso, `ProcProcess` (estado,
+cmdline, maps, exe, fds), `self_pid` y `readlink`. Los inodos dinámicos
+consultan el backend en `read`/`readdir`/`lookup`, mientras que
+`/proc/self` es un directorio alias resuelto al pid actual.
 
-- raíz modo 0555;
-- ficheros 0444 `uptime` (`0.00 0.00\n`), `meminfo` (líneas `MemTotal`,
-  `MemFree`, `MemAvailable`, `Buffers`, `Cached`), `version`
-  (`Linux version 0.1.0 (kavrion) #1\n`), `cmdline` (`init\n`),
-  `filesystems` (`nodev\tproc\nnodev\ttmpfs\n`) y `mounts`
-  (`proc /proc proc ro 0 0\n`);
-- directorios 0555 `self` y `1`, ambos con `status`
-  (`Name:\tbusybox\nPid:\t1\nUid:\t0\nGid:\t0\n`) y `cmdline`.
+Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
+`mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N}` y
+`/proc/self/...`. Si no hay backend, se mantiene un árbol estático de fallback
+con el contenido anterior para no romper el boot ni los tests.
 
-Cada inodo se envuelve en un `ProcNode` privado que delega `ino`, `mode`,
-`size`, `lookup`, `readdir` y `read`, y devuelve `EROFS` en `write`,
-`truncate`, `create`, `mkdir`, `unlink` y `rmdir`. Así el árbol es read-only
-aunque el llamador no pase `MountFlags::RDONLY`; el helper de montaje del
-crate `kernel` fuerza igualmente el flag para `proc`.
-
-El contenido **no es dinámico**: no hay contadores reales, ni tabla de montajes
-real, ni `/proc/<pid>` por proceso. `self/` y `1/` comparten los mismos bytes.
+Limitaciones: `MemTotal` es una cota inferior del allocator, `PageTables` y
+`Buffers` quedan a 0, `starttime` es 0, un hijo sin `execve` muestra cmdline
+vacía, `fd/N` de fichero usa `file:[N]` y `mounts` usa el nombre del driver como
+source.
 
 ## 5.2 devtmpfs
 
@@ -287,7 +307,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 |---|---:|---|
 | `path::tests::*` | 5 | normalización, join, límites, split |
 | `tmpfs::tests::*` | 7 | crear/leer/escribir, sparse, truncate, readdir, errores |
-| `procfs::tests::*` | 5 | montaje, readdir, contenido estático, `EROFS`, VFS `ro` |
+| `procfs::tests::*` | 9 | backend dinámico, `self`, readlink, fallback, `EROFS`, VFS `ro` |
 | `devfs::tests::*` | 6 | árbol y modos de nodos, null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones |
 | `vfs::tests::*` | 5 | resolución, montaje anidado, `ro`, umount |
 | `mount::tests::*` | 3 | flags y cobertura de prefijos |
@@ -296,7 +316,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
 | `overlay::tests::*` | 12 | lower RO, upper RW, whiteouts, copy-up, merge, directorios, errores y `RDONLY` |
 | `sysfs` | 1 | nombre y `NotSupported` |
-| **Total** | **61** | |
+| **Total** | **78** | |
 
 ## 10. Limitaciones y próximos pasos
 
@@ -311,8 +331,9 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   xattrs/ACL, opaque dirs, redirect_dir ni copy-up recursivo de metadata.
 - Sin hook de `poll` en el VFS: la readiness de ficheros y pipes la calcula
   `kernel` sobre los objetos de fd. Sin locks POSIX ni ioctl.
-- procfs es estático: sin `uptime`/`meminfo`/`mounts` dinámicos, sin
-  `/proc/<pid>` real y sin estado por proceso.
+- procfs depende del backend del kernel para los datos vivos; sin él cae al
+  árbol estático. No hay `siginfo`, RSS exacto ni contadores completos.
 - devtmpfs es estático: sin hotplug, sin modelo de dispositivos, sin nodos de
-  bloque y sin permisos reales; `random`/`urandom` no son criptográficos.
+  bloque y sin permisos reales; `random`/`urandom` no son criptográficos. Los
+  PTY reales viven en `kernel` (`pty`), no en este driver.
 - `sysfs` devuelve `NotSupported` por diseño.

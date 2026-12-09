@@ -1,6 +1,7 @@
 //! Static devtmpfs with real character device nodes.
 //!
-//! Every [`DevFs::mount`] builds a fresh, fixed tree with seven nodes:
+//! Every [`DevFs::mount`] builds a fresh, fixed tree with the usual nodes plus
+//! the PTY entry points:
 //!
 //! | Node | Read | Write |
 //! |---|---|---|
@@ -9,6 +10,8 @@
 //! | `full` | fills with zeros | `ENOSPC` |
 //! | `random`, `urandom` | xorshift64* bytes | discards, returns `len` |
 //! | `console`, `tty` | console callback | console callback |
+//! | `ptmx` | `ENXIO` (opened through the descriptor layer) | `ENXIO` |
+//! | `pts/` | directory; slaves are resolved by the descriptor layer | - |
 //!
 //! There is no driver model and no hotplug: the tree never changes while it is
 //! mounted, and block devices are not represented. The two random nodes are
@@ -16,7 +19,8 @@
 //! and tty delegate to function pointers installed by the kernel through
 //! [`set_console_io`]; without them both operations fail with `ENXIO`. Reads
 //! may block until the first byte because the kernel callback wraps the
-//! polling UART read.
+//! polling UART read. `ptmx` and the dynamic `pts/N` opens are intercepted by
+//! the kernel before the VFS, so this driver only exposes their metadata.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -74,10 +78,11 @@ pub fn set_console_io(write: ConsoleWrite, read: ConsoleRead) -> KernelResult<()
 }
 
 /// Fixed node table: name, kind and POSIX permissions.
-const NODES: [(&str, DevKind, u32); 7] = [
+const NODES: [(&str, DevKind, u32); 8] = [
     ("console", DevKind::Console, CONSOLE_PERMISSIONS),
     ("full", DevKind::Full, DEVICE_PERMISSIONS),
     ("null", DevKind::Null, DEVICE_PERMISSIONS),
+    ("ptmx", DevKind::Ptmx, DEVICE_PERMISSIONS),
     ("random", DevKind::Random, DEVICE_PERMISSIONS),
     ("tty", DevKind::Console, CONSOLE_PERMISSIONS),
     ("urandom", DevKind::Random, DEVICE_PERMISSIONS),
@@ -92,6 +97,8 @@ enum DevKind {
     Full,
     Random,
     Console,
+    /// `/dev/ptmx`; real opens are intercepted by the descriptor layer.
+    Ptmx,
 }
 
 /// One character device inode.
@@ -183,6 +190,7 @@ impl Inode for DevInode {
                 Ok(buffer.len())
             }
             DevKind::Console => Self::read_console(buffer),
+            DevKind::Ptmx => Err(KernelError::Abi(Errno::ENXIO)),
         }
     }
 
@@ -191,6 +199,7 @@ impl Inode for DevInode {
             DevKind::Full => Err(KernelError::Abi(Errno::ENOSPC)),
             DevKind::Console => Self::write_console(data),
             DevKind::Null | DevKind::Zero | DevKind::Random => Ok(data.len()),
+            DevKind::Ptmx => Err(KernelError::Abi(Errno::ENXIO)),
         }
     }
 }
@@ -231,11 +240,7 @@ impl Inode for DevDirectory {
         // The devtmpfs root is its own parent.
         entries.push(DirEntry::new(String::from(".."), self.ino, FileType::Dir));
         for (name, node) in &self.children {
-            entries.push(DirEntry::new(
-                name.clone(),
-                node.ino(),
-                FileType::CharDevice,
-            ));
+            entries.push(DirEntry::new(name.clone(), node.ino(), node.file_type()));
         }
         Ok(entries)
     }
@@ -260,6 +265,17 @@ impl DevFs {
                 Arc::new(DevInode::new(ino, *kind, *permissions)) as InodeRef,
             );
         }
+        // `/dev/pts` is an empty static directory: the descriptor layer resolves
+        // `/dev/pts/N` before walking the VFS, so no dynamic nodes are needed.
+        let pts_ino = Ino::new(FIRST_NODE_INO + NODES.len() as u64);
+        children.insert(
+            String::from("pts"),
+            Arc::new(DevDirectory {
+                ino: pts_ino,
+                mode: Mode::new(S_IFDIR | 0o755),
+                children: BTreeMap::new(),
+            }) as InodeRef,
+        );
         Arc::new(DevDirectory {
             ino: Ino::new(ROOT_INO),
             mode: Mode::new(S_IFDIR | 0o755),
@@ -318,12 +334,12 @@ mod tests {
             .collect();
         names.sort();
         let expected = [
-            ".", "..", "console", "full", "null", "random", "tty", "urandom", "zero",
+            ".", "..", "console", "full", "null", "ptmx", "pts", "random", "tty", "urandom", "zero",
         ];
         assert_eq!(names, expected);
 
         let entries = root.readdir().unwrap();
-        assert_eq!(entries.len(), 9);
+        assert_eq!(entries.len(), 11);
         assert!(
             entries
                 .iter()
@@ -349,7 +365,7 @@ mod tests {
     #[test]
     fn nodes_are_character_devices() {
         let root = mounted();
-        for name in ["null", "zero", "full", "random", "urandom"] {
+        for name in ["null", "zero", "full", "random", "urandom", "ptmx"] {
             let node = root.lookup(name).unwrap();
             assert_eq!(node.file_type(), FileType::CharDevice);
             assert_eq!(node.mode().get() & S_IFMT, S_IFCHR);
@@ -361,6 +377,10 @@ mod tests {
             assert_eq!(node.file_type(), FileType::CharDevice);
             assert_eq!(node.mode().get(), S_IFCHR | 0o600);
         }
+        let pts = root.lookup("pts").unwrap();
+        assert_eq!(pts.file_type(), FileType::Dir);
+        assert_eq!(pts.mode().get(), S_IFDIR | 0o755);
+        assert_eq!(pts.readdir().unwrap().len(), 2);
         assert_ne!(root.mode().get() & S_IFMT, S_IFREG);
     }
 

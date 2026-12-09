@@ -8,10 +8,12 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_abi::Errno;
 use kernel_abi::flags::OpenFlags;
 use kernel_abi::types::{Ino, Mode, Off, seek};
+use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::mount::{MountFlags, MountPoint};
@@ -96,6 +98,45 @@ impl DirEntry {
 /// Reference-counted inode handle.
 pub type InodeRef = Arc<dyn Inode>;
 
+/// Stable filesystem-wide identity of one inode: `(fs_id, ino)`.
+///
+/// The pair keys the future page cache and file-backed mappings, so equal
+/// inode numbers from different mounts never collide.
+pub type CacheId = (u64, u64);
+
+/// Next filesystem instance identifier. Identifiers start at one and are
+/// never reused during a boot.
+static NEXT_FS_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Return a fresh filesystem instance identifier.
+pub fn next_fs_id() -> u64 {
+    NEXT_FS_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Callback invoked after a writable inode changes.
+pub type ModifyHook = fn(CacheId);
+
+static MODIFY_HOOK: SpinLock<Option<ModifyHook>> = SpinLock::new(None);
+
+/// Install the page-cache invalidation hook.
+///
+/// The kernel installs it once when the page cache is enabled. Tests replace
+/// it temporarily and restore it to `None` afterwards.
+pub fn set_modify_hook(hook: ModifyHook) {
+    *MODIFY_HOOK.lock() = Some(hook);
+}
+
+/// Notify the installed hook that `id` changed.
+///
+/// The hook is copied out of the lock before it is called, so the callback
+/// may take page-cache or VMA locks without inverting the lock order.
+pub(crate) fn notify_modified(id: CacheId) {
+    let hook = *MODIFY_HOOK.lock();
+    if let Some(hook) = hook {
+        hook(id);
+    }
+}
+
 /// Operations every filesystem object must provide.
 ///
 /// Mutating operations default to [`KernelError::NotSupported`] so read-only
@@ -107,6 +148,15 @@ pub trait Inode: Send + Sync {
 
     fn file_type(&self) -> FileType {
         FileType::from_mode(self.mode())
+    }
+
+    /// Stable identity of this inode for the page cache and file-backed
+    /// mappings.
+    ///
+    /// Returns `None` for nodes that must not be cached (for example device
+    /// nodes); mapping such a file is rejected with `EINVAL`.
+    fn cache_id(&self) -> Option<CacheId> {
+        None
     }
 
     fn lookup(&self, _name: &str) -> KernelResult<InodeRef> {
@@ -449,10 +499,33 @@ fn walk(mount: &MountPoint, path: &str) -> KernelResult<InodeRef> {
     Ok(node)
 }
 
+/// Serializes tests that install the process-wide modify hook.
+#[cfg(test)]
+pub(crate) static TEST_HOOK_LOCK: SpinLock<()> = SpinLock::new(());
+
+/// Restores the modify hook to `None` when a test ends, even on panic.
+#[cfg(test)]
+pub(crate) struct HookReset;
+
+#[cfg(test)]
+impl Drop for HookReset {
+    fn drop(&mut self) {
+        *MODIFY_HOOK.lock() = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tmpfs::Tmpfs;
+
+    static HOOK_FS_ID: AtomicU64 = AtomicU64::new(0);
+    static HOOK_INO: AtomicU64 = AtomicU64::new(0);
+
+    fn capture_hook(id: CacheId) {
+        HOOK_FS_ID.store(id.0, Ordering::Relaxed);
+        HOOK_INO.store(id.1, Ordering::Relaxed);
+    }
 
     #[test]
     fn type_bits_roundtrip() {
@@ -530,5 +603,37 @@ mod tests {
             .unwrap();
         assert_eq!(vfs.umount("/").err().unwrap(), KernelError::Busy);
         assert_eq!(vfs.umount("/nope").err().unwrap(), KernelError::NotFound);
+    }
+
+    #[test]
+    fn fs_ids_are_unique_and_monotonic() {
+        let first = next_fs_id();
+        let second = next_fs_id();
+        assert!(second > first);
+
+        let ids: Vec<u64> = (0..16).map(|_| next_fs_id()).collect();
+        for pair in ids.windows(2) {
+            assert!(pair[1] > pair[0]);
+        }
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+    }
+
+    #[test]
+    fn modify_hook_installs_and_fires() {
+        let _guard = TEST_HOOK_LOCK.lock();
+        let reset = HookReset;
+
+        set_modify_hook(capture_hook);
+        notify_modified((u64::MAX, 42));
+        assert_eq!(HOOK_FS_ID.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(HOOK_INO.load(Ordering::Relaxed), 42);
+
+        drop(reset);
+        notify_modified((7, 9));
+        assert_eq!(HOOK_FS_ID.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(HOOK_INO.load(Ordering::Relaxed), 42);
     }
 }

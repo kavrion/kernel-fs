@@ -20,7 +20,7 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::block::BlockDevice;
 use crate::mount::MountFlags;
-use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef, StatFs};
+use crate::vfs::{CacheId, DirEntry, FileSystem, FileType, Inode, InodeRef, StatFs, next_fs_id};
 use ext4_ro::{
     EXT4_ROOT_INO, Error as Ext4Error, Ext4 as Ext4Reader, FileType as Ext4FileType, MAX_NAME_LEN,
     MAX_PATH_LEN,
@@ -51,6 +51,7 @@ impl ext4_ro::BlockDevice for Ext4Device {
 
 /// A mounted read-only ext4 filesystem.
 pub struct Ext4Fs {
+    fs_id: u64,
     root: InodeRef,
     block_size: u32,
     blocks: u64,
@@ -65,6 +66,7 @@ impl Ext4Fs {
     /// the root inode is materialized. Images that need journal recovery or
     /// use unsupported features fail with a typed [`KernelError`].
     pub fn new(device: Arc<dyn BlockDevice>) -> KernelResult<Self> {
+        let fs_id = next_fs_id();
         let mut filesystem = Ext4Reader::mount(Ext4Device::new(device)).map_err(map_error)?;
         let root_inode = filesystem.inode(EXT4_ROOT_INO).map_err(map_error)?;
         if !root_inode.is_dir() {
@@ -77,10 +79,12 @@ impl Ext4Fs {
         let state = Arc::new(SpinLock::new(filesystem));
         let root = Arc::new(Ext4Inode::from_inode(
             Arc::clone(&state),
+            fs_id,
             String::from("/"),
             &root_inode,
         )) as InodeRef;
         Ok(Self {
+            fs_id,
             root,
             block_size,
             blocks,
@@ -92,6 +96,11 @@ impl Ext4Fs {
     /// Mounted root inode (`ino` 2).
     pub fn root(&self) -> InodeRef {
         Arc::clone(&self.root)
+    }
+
+    /// Filesystem instance identifier used in inode cache keys.
+    pub fn fs_id(&self) -> u64 {
+        self.fs_id
     }
 }
 
@@ -127,6 +136,7 @@ impl FileSystem for Ext4Fs {
 /// One VFS inode backed by an ext4 inode number and absolute path.
 struct Ext4Inode {
     state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
+    fs_id: u64,
     path: String,
     ino: u32,
     mode: u32,
@@ -137,6 +147,7 @@ struct Ext4Inode {
 impl Ext4Inode {
     fn from_inode(
         state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
+        fs_id: u64,
         path: String,
         inode: &ext4_ro::Inode,
     ) -> Self {
@@ -146,6 +157,7 @@ impl Ext4Inode {
             .unwrap_or(FileType::Unknown);
         Self {
             state,
+            fs_id,
             path,
             ino: inode.ino,
             mode: u32::from(inode.mode),
@@ -172,6 +184,10 @@ impl Inode for Ext4Inode {
         self.file_type
     }
 
+    fn cache_id(&self) -> Option<CacheId> {
+        Some((self.fs_id, u64::from(self.ino)))
+    }
+
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
         let child = self
             .state
@@ -181,6 +197,7 @@ impl Inode for Ext4Inode {
         let path = child_path(&self.path, name);
         Ok(Arc::new(Ext4Inode::from_inode(
             Arc::clone(&self.state),
+            self.fs_id,
             path,
             &child,
         )))

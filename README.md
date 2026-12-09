@@ -25,6 +25,11 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
 - `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...) y `MountPoint`.
 - `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, lectura,
   escritura, truncado, `lookup`, `readdir`, `unlink` y `rmdir`.
+- `cpio_fs`: `CpioFs` read-only sobre una lista de `CpioEntrySpec` ya parseadas
+  del initramfs; indexa un prefijo (`usr`, `lib`, `lib64`) y expone inodos con
+  `lookup`/`readdir`/`read` sin copiar los datos.
+- Identidad de caché: `Inode::cache_id() -> Option<(u64, u64)>`, `next_fs_id`
+  y `set_modify_hook`/`notify_modified` para invalidar el page cache de tmpfs.
 - `block`: trait `BlockDevice` (`block_size`, `read_blocks`) para dispositivos
   de bloques síncronos y de solo lectura; `BLOCK_SIZE = 512`.
 - `ext4`: estructuras on-disk (`Ext4Superblock`, `Ext4Inode`,
@@ -35,14 +40,15 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
   `InodeRef`, `lookup`/`readdir`/`read` reales y mutaciones `EROFS`.
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
-- `procfs`: `ProcFs`, procfs mínimo read-only construido sobre un `Tmpfs`
-  privado en cada `mount`; árbol estático (`uptime`, `meminfo`, `version`,
-  `cmdline`, `filesystems`, `mounts`, `self/` y `1/`) con nodos envueltos para
-  devolver `EROFS` en cualquier mutación.
+- `procfs`: `ProcFs` read-only con backend dinámico inyectable (`ProcBackend`):
+  `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
+  `/proc/<pid>/{stat,status,cmdline,maps,exe,fd}`, alias `/proc/self`; mantiene
+  un árbol estático de fallback si no hay backend.
 - `devfs`: `DevFs`, devtmpfs estático con nodos de carácter reales
-  (`null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`), directorio
-  raíz con `lookup`/`readdir`, `set_console_io` para conectar la consola del
-  kernel y `FileSystem::mount` que construye el árbol.
+  (`null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`) y el
+  directorio `pts/`; `set_console_io` conecta la consola y `FileSystem::mount`
+  construye el árbol. La apertura real de `/dev/ptmx` y `/dev/pts/N` la
+  intercepta `kernel` para crear pares PTY.
 - `overlay`: `OverlayFs::new(lower, upper, work)` monta un overlay read/write
   sobre dos `InodeRef` de directorio; `lookup`/`read` leen upper y caen a lower,
   `create`/`mkdir`/`write`/`truncate` escriben en upper con copy-up, `unlink`/
@@ -61,8 +67,8 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
 
 ## Estado
 
-- VFS, normalización de paths, montajes y tmpfs: implementados; la suite de
-  host suma 61 tests.
+- VFS, normalización de paths, montajes, tmpfs, `CpioFs` e identidad de caché:
+  implementados; la suite de host suma 74 tests.
 - procfs: árbol estático read-only con `mount` y `readdir` funcionales; no
   refleja estado real del kernel ni procesos, y `self/` y `1/` comparten el
   mismo contenido fijo.
