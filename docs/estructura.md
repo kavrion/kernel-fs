@@ -35,6 +35,7 @@ kernel-fs/
     ├── ext4.rs
     ├── ext4_fs.rs
     ├── btrfs.rs
+    ├── ninep.rs
     ├── overlay.rs
     ├── overlay/
     │   ├── copy.rs
@@ -46,13 +47,13 @@ kernel-fs/
 
 No hay carpeta `tests/` de integración: los tests de host viven dentro de cada
 módulo o en `<modulo>/tests.rs` cuando el archivo principal se acerca al límite
-de tamaño (`overlay` es el primer caso).
+de tamaño (`overlay` es el caso consolidado; `ninep` aún los lleva inline).
 
 ## 2. Responsabilidad por archivo
 
 | Archivo | Líneas | Responsabilidad | API principal |
 |---|---:|---|---|
-| `lib.rs` | 57 | Declara los módulos y re-exporta la API pública. No contiene lógica. | Re-exports de `Vfs`, `MountFlags`, `Tmpfs`, `ProcFs`, `DevFs`, `Ext4`, `Btrfs`, `OverlayFs`/`OverlayConfig`, `SysFs` y los traits del VFS. |
+| `lib.rs` | 60 | Declara los módulos y re-exporta la API pública. No contiene lógica. | Re-exports de `Vfs`, `MountFlags`, `Tmpfs`, `ProcFs`, `DevFs`, `Ext4`, `Btrfs`, `NinePFs`/`NinePInode`, `OverlayFs`/`OverlayConfig`, `SysFs` y los traits del VFS. |
 | `vfs.rs` | 764 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; identidad de caché, `cache_sharable`, hook de modificación y operaciones de nodo/metadatos/enlaces/xattrs con defaults. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`; getters `uid`/`gid`/`nlink`/`atime`/`mtime`/`ctime`, operaciones `mknod`/`symlink`/`hard_link`/`take_child`/`put_child`/`set_parent`/`materialize_upper`/`set_mode`/`set_owner`/`set_times` y `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`. |
 | `path.rs` | 211 | Normalización léxica de paths, join contra `cwd`, split padre/hijo y validación de nombres. | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`. |
 | `mount.rs` | 176 | Flags de montaje y punto de montaje que envuelve un inodo raíz. | `MountFlags`, `MountPoint`; `MountPoint::covers` marca si un path cae bajo el punto y `Vfs::find_mount` elige el prefijo más largo. |
@@ -61,10 +62,11 @@ de tamaño (`overlay` es el primer caso).
 | `tmpfs.rs` | 1106 | Filesystem en RAM con directorios, ficheros, symlinks y FIFOs; metadatos mutables, hard links, rename vía take/put, `mknod` y xattrs `user.*`; locks por nodo, `fs_id`, hook de modificación y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `fs_id`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET`. |
 | `cpio_fs.rs` | 575 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas, `cache_id` y `cache_sharable = true`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
 | `procfs.rs` | 700+ | procfs read-only con backend dinámico y fallback estático. | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/maps. |
-| `devfs.rs` | 477 | devtmpfs estático con nodos de carácter reales y callbacks de consola. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`. |
+| `devfs.rs` | 848 | devtmpfs con nodos de carácter reales, callbacks de consola y registro global de dispositivos de bloque. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx` y `S_IFBLK`. |
 | `ext4.rs` | 509 | Estructuras on-disk de ext4, validación de geometría y sonda de montaje. | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4`. |
 | `ext4_fs.rs` | 368 | Adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone inodos read-only, `cache_sharable = true` y mapea errores. | `Ext4Device`, `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` e `Inode` implementados. |
 | `btrfs.rs` | 336 | Superbloque btrfs, validación de geometría y sonda de montaje. | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs`. |
+| `ninep.rs` | 1402 | Cliente 9P2000.L de solo lectura: negociación, fids temporales, walk, read/readdir, getattr, clunk, parseo de mensajes y errores `Rlerror`. | `NinePFs`, `NinePInode`, `NinePChannel`, `Qid`, `MAX_MSIZE`; `FileSystem`/`Inode` implementados. |
 | `overlay.rs` | 767 | Overlay read/write sobre lower RO + upper RW: `OverlayInode`, `OverlayDir`, whiteouts, getters efectivos y coordinación del copy-up. | `OverlayConfig`, `OverlayFs::new(lower, upper, work)`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG`; `FileSystem`/`Inode` implementados. |
 | `overlay/copy.rs` | 139 | Copy-up de datos, symlinks, metadatos y xattrs del lower al upper, con rollback de la entrada parcial. | `copy_up`, `copy_owner_and_times`; usado por `links.rs` y por las mutaciones. |
 | `overlay/links.rs` | 142 | Hard links, `take_child`/`put_child` (rename) y `set_parent`: materialización del target, comprobación de `cache_id` y restauración de whiteouts. | `hard_link`, `take_child`, `put_child`, `set_parent`. |
@@ -88,6 +90,7 @@ lib
 ├── ext4 ────────> vfs, mount
 ├── ext4_fs ─────> vfs, mount, block, ext4-ro
 ├── btrfs ───────> vfs, mount
+├── ninep ───────> vfs, mount, path, kernel-core (sync)
 ├── overlay ─────> vfs, mount, path, kernel-core (sync)
 │   └── overlays internos: copy, links, xattr
 └── sysfs ───────> vfs, mount
@@ -133,6 +136,20 @@ el mapa solo detalla las dependencias estructurales.
    responsabilidad; no devuelvas esa lógica al archivo principal. Si un módulo
    nuevo crece, añade otro submódulo en `src/overlay/` y actualiza esta tabla.
 
+### Cambios en 9p
+
+1. El protocolo y los inodos viven en `ninep.rs`; el transporte es un
+   `NinePChannel` inyectable. No metas PCI, DMA ni polling en este crate: eso
+   pertenece a `kernel/src/virtio_9p.rs`.
+2. Cualquier mensaje nuevo debe validar longitudes y tipos antes de leer,
+   devolver `Corrupted` ante truncamientos y cerrar el fid temporal aunque la
+   operación falle. `msize` se acota a `MAX_MSIZE` (8192).
+3. El cliente es de solo lectura: para write/create/rename/xattrs hay que
+   añadir primero las operaciones `Twrite`/`Tcreate`/etc. y revisar los tests de
+   error; hoy devuelven `NotSupported`/`EOPNOTSUPP`.
+4. Los tests van en `ninep.rs` con un `MockChannel`; el smoke real es
+   `9p-smoke.py`.
+
 ### Nueva operación del VFS
 
 1. Añade el método al trait correspondiente en `vfs.rs` (`Inode`, `File`,
@@ -148,8 +165,14 @@ el mapa solo detalla las dependencias estructurales.
 
 ### Nuevo nodo especial
 
-- **devtmpfs**: añade la entrada a la tabla `NODES` de `devfs.rs`; si el
-  comportamiento es nuevo, amplía `DevKind` y los `match` de `read`/`write`.
+- **devtmpfs (carácter)**: añade la entrada a la tabla `NODES` de `devfs.rs`;
+  si el comportamiento es nuevo, amplía `DevKind` y los `match` de
+  `read`/`write`.
+- **devtmpfs (bloque)**: no toques `NODES`; usa
+  `register_block_device(name, Arc<dyn BlockDevice>, size_bytes, read_only)` y
+  `unregister_block_device`. Mantén la lectura alineada a 512 bytes, el modo
+  `S_IFBLK | 0o660`, el `readdir` dinámico y la validación de nombres. No hay
+  major/minor reales ni hotplug.
 - **procfs**: añade la constante de contenido y la entrada a `ROOT_FILES` o
   `PROCESS_FILES` en `procfs.rs`. Si el contenido deja de ser estático, crea un
   `Inode` propio en vez de escribir en el `Tmpfs` privado.
@@ -181,13 +204,14 @@ no los `MS_*` del ABI de userspace; la traducción desde `mount(2)` se hace en
 | `tmpfs` | 16 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `mknod` de ficheros/FIFOs y xattrs; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
 | `cpio_fs` | 8 | Índice por prefijo, inos deterministas, `cache_id` y `EROFS`. |
 | `procfs` | 9 | Backend dinámico, `self`, readlink, fallback, `EROFS` y VFS `ro`. |
-| `devfs` | 6 | Árbol, modos, null/zero/full, random, consola, `ENXIO` y mutaciones. |
+| `devfs` | 10 | Árbol, modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque, lectura por sectores, `EROFS` y validación de nombres. |
 | `ext4` | 7 | Magic, geometría, offsets, extents y `mount_ro`. |
 | `ext4_fs` | 3 | Adaptador de dispositivo, fallo de montaje tipado y mapeo de errores. |
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
+| `ninep` | 14 | Handshake, `msize`, attach, walk, read/readdir, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
 | `sysfs` | 1 | Nombre y `NotSupported`. |
-| **Total** | **130** | |
+| **Total** | **148** | |
 
 Comandos:
 
@@ -221,10 +245,12 @@ kernel-fs -> kernel-abi, kernel-core
 - Prohibido depender de `kernel`, `kernel-drivers`, `kernel-net`, `kernel-gfx`,
   `kernel-user` o `kernel-tools`.
 - Sin dependencias circulares entre crates; el grafo de `Cargo.toml` manda.
-- `tmpfs.rs` (1106), `vfs.rs` (764) y `overlay.rs` (767) superan el límite
-  blando de 600; `tmpfs.rs` está por encima del duro de 800 y debe dividirse
-  por responsabilidad (nodos/metadatos/enlaces/xattrs/FIFOs) al tocarlo. El
-  overlay ya separó `copy.rs`, `links.rs`, `xattr.rs` y `tests.rs`; mantén las
-  operaciones nuevas en el módulo correspondiente. `ext4_fs.rs` (368) se acerca
-  al límite blando: si crece (symlinks, readlink, cache) debe pasar a
-  `src/ext4/` con `mod.rs`, `device.rs`, `inode.rs` y `tests.rs`.
+- `ninep.rs` (1402), `tmpfs.rs` (1106), `devfs.rs` (848), `vfs.rs` (764) y
+  `overlay.rs` (767) superan el límite blando de 600; `ninep.rs`, `tmpfs.rs` y
+  `devfs.rs` están por encima del duro de 800 y deben dividirse por
+  responsabilidad al tocarlos: `ninep/{wire,client,inode}.rs`,
+  `tmpfs/{nodes,meta,links,xattr}.rs` y `devfs/{nodes,block}.rs`. El overlay ya
+  separó `copy.rs`, `links.rs`, `xattr.rs` y `tests.rs`; mantén las operaciones
+  nuevas en el módulo correspondiente. `ext4_fs.rs` (368) se acerca al límite
+  blando: si crece (symlinks, readlink, cache) debe pasar a `src/ext4/` con
+  `mod.rs`, `device.rs`, `inode.rs` y `tests.rs`.

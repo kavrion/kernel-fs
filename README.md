@@ -58,15 +58,25 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
   `InodeRef`, `lookup`/`readdir`/`read` reales y mutaciones `EROFS`.
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
+- `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L de solo lectura
+  sobre un `NinePChannel` inyectable. Negocia `msize` hasta 8192, adjunta la
+  raíz con `Tattach` y resuelve `Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/
+  `Tclunk` con fids temporales; `readdir` usa offsets y los errores `Rlerror`
+  se mapean a errno. `write`/`truncate`/`create`/`rename`/xattrs devuelven
+  `NotSupported`/`EOPNOTSUPP`; `cache_id` es `None`.
 - `procfs`: `ProcFs` read-only con backend dinámico inyectable (`ProcBackend`):
   `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
   `/proc/<pid>/{stat,status,cmdline,maps,exe,fd}`, alias `/proc/self`; mantiene
   un árbol estático de fallback si no hay backend.
-- `devfs`: `DevFs`, devtmpfs estático con nodos de carácter reales
-  (`null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx`) y el
-  directorio `pts/`; `set_console_io` conecta la consola y `FileSystem::mount`
-  construye el árbol. La apertura real de `/dev/ptmx` y `/dev/pts/N` la
-  intercepta `kernel` para crear pares PTY.
+- `devfs`: `DevFs`, devtmpfs con nodos de carácter fijos (`null`, `zero`,
+  `full`, `random`, `urandom`, `console`, `tty`, `ptmx`) y el directorio
+  `pts/`; `set_console_io` conecta la consola y `FileSystem::mount` construye
+  ese árbol. Los dispositivos de bloque viven en un registro global
+  independiente del montaje: `register_block_device`, `unregister_block_device`,
+  `block_device`, `block_device_names` y `reset_block_devices` publican nodos
+  `S_IFBLK | 0o660` en `/dev` con lectura alineada a 512 bytes, `EROFS` en
+  escritura/truncado y `readdir` dinámico. La apertura real de `/dev/ptmx` y
+  `/dev/pts/N` la intercepta `kernel` para crear pares PTY.
 - `overlay`: `OverlayFs::new(lower, upper, work)` monta un overlay read/write
   sobre dos `InodeRef` de directorio; `lookup`/`read` leen upper y caen a lower,
   `create`/`mkdir`/`write`/`truncate` escriben en upper con copy-up, `unlink`/
@@ -92,7 +102,7 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
 ## Estado
 
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
-  política `cache_sharable`: implementados; la suite de host suma 130 tests.
+  política `cache_sharable`: implementados; la suite de host suma 148 tests.
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -106,14 +116,27 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
   `take_child`/`put_child` (rename de ficheros, `EXDEV` en directorios),
   `materialize_upper` y xattrs con copy-up. La apertura de una FIFO se resuelve
   en `kernel` (`fd/fifo.rs`), que comparte un `Pipe` por inodo.
+- F3.3-a: devtmpfs gana el registro global de dispositivos de bloque. Los
+  nodos son `S_IFBLK | 0o660`, con inodo estable desde 256, lectura alineada a
+  512 bytes sobre `BlockDevice`, `write` `EROFS` (o `EOPNOTSUPP` si el registro
+  es escribible), `truncate` `EROFS`, `readdir` dinámico y validación de
+  nombres. El kernel registra `vda` y `vdaN` desde MBR/GPT; no hay major/minor
+  reales ni eventos hotplug.
+- F3.3-b: cliente 9P2000.L de solo lectura (`NinePFs`, `NinePInode`, `Qid`,
+  `NinePChannel`). El transporte virtio-9p legacy vive en `kernel`; este crate
+  aporta el protocolo, los fids y el análisis de mensajes. El montaje es
+  inmutable: sin write/create/rename/xattrs, sin `cache_id` y con `msize`
+  máximo 8192.
 - procfs: árbol read-only con backend dinámico opcional (`ProcBackend`) y
   fallback estático; expone `uptime`, `meminfo`, `mounts`, `/proc/<pid>` y
   `/proc/self`, y sin backend mantiene el contenido fijo anterior.
-- devtmpfs: árbol estático de ocho nodos de carácter. No hay hotplug, modelo
-  de dispositivos ni block devices: el árbol se reconstruye en cada `mount` y
-  nunca cambia mientras está montado. `random`/`urandom` usan xorshift64*
-  (no son CSPRNG); `console`/`tty` dependen de callbacks instalados por el
-  kernel y devuelven `ENXIO` si faltan. `full` responde `ENOSPC` en escritura.
+- devtmpfs: árbol estático de nodos de carácter más los dispositivos de bloque
+  del registro global. No hay hotplug ni `uevent`, pero registrar o retirar un
+  bloque cambia `lookup`/`readdir` de inmediato; el árbol de caracteres se
+  reconstruye en cada `mount`. `random`/`urandom` usan xorshift64* (no son
+  CSPRNG); `console`/`tty` dependen de callbacks instalados por el kernel y
+  devuelven `ENXIO` si faltan. `full` responde `ENOSPC` en escritura. Los nodos
+  de bloque no tienen major/minor reales y solo permiten lectura.
 - ext4: recorrido read-only real mediante `libs/ext4-ro`; `Ext4Fs::new`
   valida superbloque/descriptores y expone raíz (`ino` 2), `lookup`,
   `readdir` y `read` sobre un `BlockDevice`. Montado por el kernel en `/mnt`
@@ -143,7 +166,8 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
   `dirfd`, `flock` y los locks POSIX se implementan en `kernel` sobre este
   contrato. `readlink` lo compone el kernel leyendo el payload del inodo. tmpfs
   aún no comparte páginas: invalidar un pin exigiría desmapear las VMAs que lo
-  usan.
+  usan. 9p tampoco comparte: `NinePInode` devuelve `cache_id = None` y
+  `cache_sharable = false`, así que cada lectura vuelve al share.
 
 ## Cómo probar
 
@@ -171,8 +195,13 @@ cargo check -p kernel-fs --offline
    hard links y rename de ficheros.
 7. procfs dinámico (`uptime`, `meminfo`, `mounts`, `/proc/<pid>` reales) y
    sysfs conectado al modelo de dispositivos.
-8. devtmpfs con hotplug real: registro de drivers, creación/eliminación de
-   nodos en caliente y dispositivos de bloque.
+8. devtmpfs con hotplug real: eventos, registro de drivers y
+   creación/eliminación de nodos en caliente; los nodos de bloque ya existen y
+   son de solo lectura.
+9. ext4 RW con journal replay y 9p RW (write/create/rename/xattrs); hoy ext4 es
+   RO y el cliente 9P solo implementa lectura.
+10. Integración `xpm`/`xpm-aur` sobre la escritura real y, más adelante,
+    virtio-fs como alternativa a 9p.
 
 ## Documentación
 
@@ -182,7 +211,8 @@ cargo check -p kernel-fs --offline
 - [`docs/tecnica/01-arquitectura-y-vfs.md`](docs/tecnica/01-arquitectura-y-vfs.md):
   arquitectura, caché, CpioFs, paths y montajes.
 - [`docs/tecnica/02-filesystems.md`](docs/tecnica/02-filesystems.md): tmpfs,
-  procfs, devtmpfs, overlay, ext4 y btrfs.
+  procfs, devtmpfs (incluido el registro de bloque), overlay, ext4, btrfs y 9p
+  RO.
 - [`docs/tecnica/03-errores-tests-limites.md`](docs/tecnica/03-errores-tests-limites.md):
   errores, tests, limitaciones y próximos pasos.
 - [`docs/estructura.md`](docs/estructura.md): árbol de `src/`, responsabilidades,

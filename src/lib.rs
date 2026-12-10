@@ -18,6 +18,7 @@
 //!   checks ([`ext4`], [`btrfs`]);
 //! - a static read-only procfs ([`procfs`]);
 //! - a read/write overlay with whiteouts and copy-up ([`overlay`]);
+//! - a read-only 9P2000.L client over [`ninep::NinePChannel`] ([`ninep`]);
 //! - a sysfs placeholder ([`sysfs`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -31,6 +32,7 @@ pub mod devfs;
 pub mod ext4;
 pub mod ext4_fs;
 pub mod mount;
+pub mod ninep;
 pub mod overlay;
 pub mod partition;
 pub mod path;
@@ -46,6 +48,7 @@ pub use devfs::DevFs;
 pub use ext4::Ext4;
 pub use ext4_fs::{Ext4Device, Ext4Fs};
 pub use mount::{MountFlags, MountPoint};
+pub use ninep::{NinePChannel, NinePFs, NinePInode, Qid};
 pub use overlay::{OverlayConfig, OverlayFs};
 pub use partition::{Partition, PartitionKind, read_partitions, read_partitions_with_capacity};
 pub use procfs::ProcFs;

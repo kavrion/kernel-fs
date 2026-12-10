@@ -111,7 +111,9 @@ source.
 ## 3. devtmpfs
 
 `DevFs::mount` reconstruye en cada llamada un árbol fijo de ocho nodos de
-carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1):
+carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1). Los
+dispositivos de bloque no están en ese árbol: se resuelven desde un registro
+global independiente del montaje.
 
 | Nodo | Modo | `read` | `write` |
 |---|---|---|---|
@@ -141,7 +143,43 @@ durante una lectura bloqueante.
 El directorio raíz solo implementa `lookup` y `readdir` (`.`/`..` más los
 nodos en orden de `BTreeMap`); `create`, `mkdir`, `unlink`, `rmdir`, `truncate`
 y las operaciones de lectura/escritura sobre directorios devuelven
-`NotSupported`. No hay hotplug ni modelo de dispositivos.
+`NotSupported`.
+
+### Registro de dispositivos de bloque
+
+`devfs.rs` mantiene `BLOCK_DEVICES: SpinLock<BTreeMap<String, BlockEntry>>` y un
+contador de inodos desde 256. El registro es global y no depende del montaje:
+registrar antes o después de `DevFs::mount` produce el mismo nodo, y retirar la
+entrada oculta el nodo de inmediato porque `lookup`/`readdir` consultan el mapa
+vivo. La API pública es:
+
+| Función | Contrato |
+|---|---|
+| `register_block_device(name, device, size_bytes, read_only)` | valida el nombre (`InvalidArgument`) y rechaza duplicados o nombres de nodo fijo (`AlreadyExists`); crea la entrada |
+| `unregister_block_device(name)` | retira la entrada; nombre ausente `NotFound` |
+| `block_device(name)` | clona el `Arc<dyn BlockDevice>` para que la E/S no corra bajo el candado del registro; ausente `NotFound` |
+| `block_device_names()` | devuelve los nombres ordenados |
+| `reset_block_devices()` | vacía el registro y reinicia el contador (tests/limpieza) |
+
+`BlockInode` publica `S_IFBLK | 0o660`, `size()` igual a `size_bytes` y
+`file_type = BlockDevice`. `read(offset, buffer)`:
+
+- devuelve 0 para un buffer vacío;
+- en caso contrario exige `offset` y `length` múltiplos de 512 y no vacíos
+  (`InvalidArgument`);
+- comprueba que `offset + length` no desborde ni supere `size_bytes` si es
+  distinto de cero;
+- reenvía a `crate::block::read_sectors`, que tolera dispositivos con bloque
+  lógico mayor.
+
+`write` devuelve `EROFS` cuando `read_only` es verdadero y `EOPNOTSUPP` cuando el
+registro es escribible; `truncate` devuelve `EROFS` en ambos casos. El nombre
+debe ser no vacío, de un solo componente (`/` y NUL prohibidos), distinto de `.`
+y `..`, de como mucho 255 bytes (`NAME_MAX`) y no puede coincidir con `pts` ni
+con los nodos fijos (`null`, `zero`, `full`, `random`, `urandom`, `console`,
+`tty`, `ptmx`). No hay major/minor reales (`rdev` no se modela), ni eventos
+hotplug/`uevent`, ni un modelo de dispositivos: el kernel publica `vda` y
+`vdaN` y el registro permanece de solo lectura.
 
 ## 4. overlay
 
@@ -294,3 +332,64 @@ offset 64. `probe(image)` lo lee en el offset `0x10000`. `validate` exige
 magic válido, `total_bytes > 0`, `num_devices > 0`, `sectorsize` potencia de
 dos y al menos 4096, y `nodesize` potencia de dos, `>= sectorsize` y
 `<= 65536`. Un superbloque válido termina en `NotSupported`; nunca se escribe.
+
+## 7. 9P2000.L de solo lectura
+
+### Modelo
+
+`NinePFs::new(channel, tag)` recibe un `Arc<dyn NinePChannel>` y el nombre del
+share (el mount tag de QEMU, por ejemplo `host0`). Negocia `Tversion`:
+
+- envía `msize = 8192` y la versión `9P2000.L`;
+- acepta el `msize` del servidor acotado a `MAX_MSIZE` (8192) y exige un
+  mínimo de 512;
+- si la versión no es `9P2000.L`, devuelve `NotSupported`;
+- respuestas truncadas, con `size` incoherente o con un tipo inesperado son
+  `Corrupted`.
+
+Después adjunta la raíz con `Tattach` (fid 0, `afid = NOFID`, `uname = "root"`,
+`aname = tag`, `n_uname = 0`) y lee sus metadatos con `Tgetattr`
+(`P9_GETATTR_BASIC`). `NinePFs` guarda el canal, `msize`, un contador
+`AtomicU32` de fids y el tag; `root()` devuelve la raíz ya construida y
+`FileSystem::mount` la reutiliza.
+
+`NinePInode` guarda `Arc<NinePState>`, la ruta relativa bajo la raíz (vacía en
+la raíz), el `Qid` y `mode`/`size` capturados. `ino()` es `qid.path` y
+`file_type()` se deriva de `mode`; `cache_id()` devuelve `None` y
+`cache_sharable()` es `false`. No hay ciclos `NinePFs` ↔ raíz: el estado se
+comparte por `Arc` y el filesystem puede soltarse tras el montaje.
+
+### Operaciones
+
+Cada operación abre un fid temporal desde la raíz con `Twalk`, hace su
+petición y lo cierra con `Tclunk`; `TempFid` implementa `Drop` para garantizar
+el clunk incluso en error. `Twalk` acepta hasta 16 componentes por mensaje
+(`MAX_WALK`) y `walk_path` trocea rutas más profundas; un walk parcial devuelve
+`ENOENT` y un fid no vacío se libera igualmente.
+
+| Operación | Implementación |
+|---|---|
+| `lookup(name)` | valida el nombre con `path::validate_name`, camina desde la ruta actual, lee `Tgetattr` y construye el hijo |
+| `readdir()` | abre el directorio con `Tlopen(O_RDONLY)`, llama a `Treaddir` con offsets crecientes y parsea los `dirent` de 9P2000.L; tipos 1/2/4/6/8/10/12 se mapean a FIFO/char/dir/block/file/symlink/socket |
+| `read(offset, buf)` | rechaza directorios (`EISDIR`), abre el fichero y trocea la lectura en chunks de `msize - 11`; un `Rread` con `count` mayor que el payload es `Corrupted` |
+| `write`/`truncate` | `NotSupported` (el cliente no envía `Twrite`) |
+| `create`/`mkdir`/`unlink`/`rmdir`/`symlink`/`hard_link`/`take_child`/`put_child`/`set_*` | default `NotSupported` |
+| `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr` | `NotSupported` |
+| `statfs` | `block_size = 4096`, `name_len = MAX_NAME_LEN`; el resto queda en 0 porque 9P no aporta capacidad portable en este cliente |
+
+Los errores `Rlerror` se decodifican como errno y se envuelven con
+`KernelError::Abi`; un código desconocido se convierte en `Io`. Cualquier
+respuesta malformada (longitud, tipo, `qid`, `dirent` con nombre inválido,
+offset que no avanza) devuelve `Corrupted`. La ruta se valida con
+`MAX_PATH_LEN`/`MAX_DEPTH` y no se sigue ningún symlink: el path walk es
+léxico.
+
+### Límites
+
+- Solo lectura: sin `Twrite`, create, rename, enlaces ni xattrs.
+- `msize` máximo 8192, `Twalk` de 16 componentes y sin caché de fids entre
+  operaciones; cada `lookup`/`read` vuelve a caminar desde la raíz.
+- Sin page cache (`cache_id = None`), `flock` ni números de dispositivo.
+- El transporte debe implementar `NinePChannel`; el kernel aporta el virtio-9p
+  legacy, con una petición en vuelo y polling. No hay virtio-fs.
+- `statfs` es nominal; no hay capacidad real del share.
