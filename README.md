@@ -21,8 +21,10 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
   `rmdir`, `parent`), `walk_mount`; `DirEntry`, `FileType`, `StatFs` y
   constantes `S_IF*`. `Inode` expone getters `uid`/`gid`/`nlink`/`atime`/
   `mtime`/`ctime`, operaciones `mknod`, `symlink`, `hard_link`, `take_child`,
-  `put_child`, `set_parent`, `materialize_upper`, `add_link`, `drop_link`,
-  `set_mode`, `set_owner` y `set_times`, y xattrs
+  `put_child`, `set_parent`, `rename` (default take/put; 9p usa `Trenameat`),
+  `materialize_upper`, `add_link`, `drop_link`, `set_mode`, `set_owner` y
+  `set_times`, identidad `cache_id`/`cache_sharable`/`filesystem_id`/
+  `relative_path`, y xattrs
   `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`, todos con defaults
   seguros para drivers read-only (`NotSupported` o `EOPNOTSUPP`).
 - `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name` y límites
@@ -41,10 +43,12 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
 - Identidad de caché: `Inode::cache_id() -> Option<(u64, u64)>`,
   `Inode::cache_sharable() -> bool` (por defecto `false`), `next_fs_id` y
   `set_modify_hook`/`notify_modified` para invalidar el page cache de tmpfs.
-  Solo `CpioInode` y `Ext4Inode` devuelven `true`; tmpfs, overlay, devfs y
-  procfs conservan copias privadas. La política es compartir únicamente inodos
-  inmutables: tmpfs tendría que invalidar y desmapear pins de forma atómica y
-  queda para más adelante.
+  `Inode::filesystem_id()` identifica el montaje sin caché (9p lo expone) y
+  `Inode::relative_path()` permite a los drivers nativos resolver el destino de
+  `rename`/`hard_link`. Solo `CpioInode` y `Ext4Inode` devuelven `true`; tmpfs,
+  overlay, devfs, procfs y 9p conservan copias privadas. La política es compartir
+  únicamente inodos inmutables: tmpfs tendría que invalidar y desmapear pins de
+  forma atómica y queda para más adelante.
 - `block`: trait `BlockDevice` (`block_size`, `read_blocks`) para dispositivos
   de bloques síncronos y de solo lectura; `BLOCK_SIZE = 512` y
   `PartitionDevice` (vista read-only de una partición).
@@ -58,12 +62,17 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
   `InodeRef`, `lookup`/`readdir`/`read` reales y mutaciones `EROFS`.
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
-- `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L de solo lectura
-  sobre un `NinePChannel` inyectable. Negocia `msize` hasta 8192, adjunta la
-  raíz con `Tattach` y resuelve `Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/
-  `Tclunk` con fids temporales; `readdir` usa offsets y los errores `Rlerror`
-  se mapean a errno. `write`/`truncate`/`create`/`rename`/xattrs devuelven
-  `NotSupported`/`EOPNOTSUPP`; `cache_id` es `None`.
+- `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L read-write
+  sobre un `NinePChannel` inyectable, dividido en `ninep.rs` (fachada),
+  `ninep/proto.rs` (mensajes, reader/writer y fids temporales) y
+  `ninep/inode.rs`. Negocia `msize` hasta 8192, adjunta la raíz con `Tattach`
+  y resuelve `Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/`Tclunk` además de
+  `Tlcreate`, `Tsymlink`, `Tmknod`, `Treadlink`, `Tsetattr`, `Tfsync`, `Tlink`,
+  `Tmkdir`, `Trenameat`, `Tunlinkat` y `Twrite` (troceado a `msize - 23`);
+  `readdir` usa offsets y los errores `Rlerror` se mapean a errno. `NinePInode`
+  implementa create/mkdir/mknod (REG/FIFO)/unlink/rmdir/symlink/hard_link/
+  rename/write/truncate/set_mode/set_owner/set_times; los xattrs devuelven
+  `NotSupported` y `cache_id` sigue siendo `None`.
 - `procfs`: `ProcFs` read-only con backend dinámico inyectable (`ProcBackend`):
   `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
   `/proc/<pid>/{stat,status,cmdline,maps,exe,fd}`, alias `/proc/self`; mantiene
@@ -102,7 +111,7 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
 ## Estado
 
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
-  política `cache_sharable`: implementados; la suite de host suma 148 tests.
+  política `cache_sharable`: implementados; la suite de host suma 156 tests.
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -122,11 +131,15 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
   es escribible), `truncate` `EROFS`, `readdir` dinámico y validación de
   nombres. El kernel registra `vda` y `vdaN` desde MBR/GPT; no hay major/minor
   reales ni eventos hotplug.
-- F3.3-b: cliente 9P2000.L de solo lectura (`NinePFs`, `NinePInode`, `Qid`,
-  `NinePChannel`). El transporte virtio-9p legacy vive en `kernel`; este crate
-  aporta el protocolo, los fids y el análisis de mensajes. El montaje es
-  inmutable: sin write/create/rename/xattrs, sin `cache_id` y con `msize`
-  máximo 8192.
+- F3.3-b y F3.3-c: cliente 9P2000.L read-write (`NinePFs`, `NinePInode`, `Qid`,
+  `NinePChannel`), dividido en `ninep.rs`, `ninep/proto.rs`, `ninep/inode.rs` y
+  `ninep/tests.rs`. El transporte virtio-9p legacy vive en `kernel`; este crate
+  aporta el protocolo, los fids y el análisis de mensajes. Cubre create, mkdir,
+  mknod (solo REG/FIFO), unlink/rmdir, symlink/readlink, hard links, rename
+  (`Trenameat` con `EXDEV` por `fs_id`), write, truncate, `set_mode`/`set_owner`/
+  `set_times` y `Tfsync` en `NinePFs::sync`; los xattrs siguen en
+  `NotSupported`. `cache_id` es `None`, `filesystem_id` es el `fs_id` del
+  cliente y `msize` máximo 8192.
 - procfs: árbol read-only con backend dinámico opcional (`ProcBackend`) y
   fallback estático; expone `uptime`, `meminfo`, `mounts`, `/proc/<pid>` y
   `/proc/self`, y sin backend mantiene el contenido fijo anterior.
@@ -167,7 +180,9 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
   contrato. `readlink` lo compone el kernel leyendo el payload del inodo. tmpfs
   aún no comparte páginas: invalidar un pin exigiría desmapear las VMAs que lo
   usan. 9p tampoco comparte: `NinePInode` devuelve `cache_id = None` y
-  `cache_sharable = false`, así que cada lectura vuelve al share.
+  `cache_sharable = false`, así que cada lectura/escritura vuelve al share; cada
+  operación abre un fid temporal y los wrappers anteriores a un rename quedan
+  obsoletos.
 
 ## Cómo probar
 
@@ -198,10 +213,11 @@ cargo check -p kernel-fs --offline
 8. devtmpfs con hotplug real: eventos, registro de drivers y
    creación/eliminación de nodos en caliente; los nodos de bloque ya existen y
    son de solo lectura.
-9. ext4 RW con journal replay y 9p RW (write/create/rename/xattrs); hoy ext4 es
-   RO y el cliente 9P solo implementa lectura.
+9. ext4 RW con journal replay; hoy ext4 es RO. 9p ya es read-write (F3.3-c),
+   pero siguen faltando sus xattrs y `mknod` de char/block/socket.
 10. Integración `xpm`/`xpm-aur` sobre la escritura real y, más adelante,
-    virtio-fs como alternativa a 9p.
+    virtio-fs como alternativa a 9p; la deuda de servidor TCP y red externa
+    queda en `kernel-tests`.
 
 ## Documentación
 
@@ -212,7 +228,7 @@ cargo check -p kernel-fs --offline
   arquitectura, caché, CpioFs, paths y montajes.
 - [`docs/tecnica/02-filesystems.md`](docs/tecnica/02-filesystems.md): tmpfs,
   procfs, devtmpfs (incluido el registro de bloque), overlay, ext4, btrfs y 9p
-  RO.
+  RW.
 - [`docs/tecnica/03-errores-tests-limites.md`](docs/tecnica/03-errores-tests-limites.md):
   errores, tests, limitaciones y próximos pasos.
 - [`docs/estructura.md`](docs/estructura.md): árbol de `src/`, responsabilidades,

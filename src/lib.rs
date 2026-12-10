@@ -18,7 +18,7 @@
 //!   checks ([`ext4`], [`btrfs`]);
 //! - a static read-only procfs ([`procfs`]);
 //! - a read/write overlay with whiteouts and copy-up ([`overlay`]);
-//! - a read-only 9P2000.L client over [`ninep::NinePChannel`] ([`ninep`]);
+//! - a read-write 9P2000.L client over [`ninep::NinePChannel`] ([`ninep`]);
 //! - a sysfs placeholder ([`sysfs`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]

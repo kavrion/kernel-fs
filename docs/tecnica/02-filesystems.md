@@ -333,12 +333,15 @@ magic válido, `total_bytes > 0`, `num_devices > 0`, `sectorsize` potencia de
 dos y al menos 4096, y `nodesize` potencia de dos, `>= sectorsize` y
 `<= 65536`. Un superbloque válido termina en `NotSupported`; nunca se escribe.
 
-## 7. 9P2000.L de solo lectura
+## 7. 9P2000.L read-write
 
 ### Modelo
 
 `NinePFs::new(channel, tag)` recibe un `Arc<dyn NinePChannel>` y el nombre del
-share (el mount tag de QEMU, por ejemplo `host0`). Negocia `Tversion`:
+share (el mount tag de QEMU, por ejemplo `host0`). La implementación se reparte
+en `ninep.rs` (fachada), `ninep/proto.rs` (protocolo y fids) y
+`ninep/inode.rs` (inodos); `ninep/tests.rs` contiene los tests host. Negocia
+`Tversion`:
 
 - envía `msize = 8192` y la versión `9P2000.L`;
 - acepta el `msize` del servidor acotado a `MAX_MSIZE` (8192) y exige un
@@ -349,15 +352,20 @@ share (el mount tag de QEMU, por ejemplo `host0`). Negocia `Tversion`:
 
 Después adjunta la raíz con `Tattach` (fid 0, `afid = NOFID`, `uname = "root"`,
 `aname = tag`, `n_uname = 0`) y lee sus metadatos con `Tgetattr`
-(`P9_GETATTR_BASIC`). `NinePFs` guarda el canal, `msize`, un contador
+(`P9_GETATTR_BASIC`). `NinePFs` guarda el canal, `fs_id`, `msize`, un contador
 `AtomicU32` de fids y el tag; `root()` devuelve la raíz ya construida y
-`FileSystem::mount` la reutiliza.
+`FileSystem::mount` la reutiliza. `sync()` envía `Tfsync` sobre la raíz, pero el
+VFS no llama a este método (no hay `fsync`/`fdatasync` en la superficie de
+syscalls).
 
 `NinePInode` guarda `Arc<NinePState>`, la ruta relativa bajo la raíz (vacía en
-la raíz), el `Qid` y `mode`/`size` capturados. `ino()` es `qid.path` y
-`file_type()` se deriva de `mode`; `cache_id()` devuelve `None` y
-`cache_sharable()` es `false`. No hay ciclos `NinePFs` ↔ raíz: el estado se
-comparte por `Arc` y el filesystem puede soltarse tras el montaje.
+la raíz), el `Qid` y un `Meta` mutable con `mode`, `size`, `uid`, `gid`,
+`nlink`, `atime`, `mtime` y `ctime` leídos con `Tgetattr`. `ino()` es
+`qid.path` y `file_type()` se deriva de `mode`. `cache_id()` devuelve `None` y
+`cache_sharable()` es `false`, pero `filesystem_id()` devuelve `Some(fs_id)` y
+`relative_path()` la ruta relativa, que el VFS usa para `link`/`rename`. No hay
+ciclos `NinePFs` ↔ raíz: el estado se comparte por `Arc` y el filesystem puede
+soltarse tras el montaje.
 
 ### Operaciones
 
@@ -365,17 +373,34 @@ Cada operación abre un fid temporal desde la raíz con `Twalk`, hace su
 petición y lo cierra con `Tclunk`; `TempFid` implementa `Drop` para garantizar
 el clunk incluso en error. `Twalk` acepta hasta 16 componentes por mensaje
 (`MAX_WALK`) y `walk_path` trocea rutas más profundas; un walk parcial devuelve
-`ENOENT` y un fid no vacío se libera igualmente.
+`ENOENT` y un fid no vacío se libera igualmente. No hay caché de fids: una
+operación nueva vuelve a caminar desde la raíz.
 
 | Operación | Implementación |
 |---|---|
 | `lookup(name)` | valida el nombre con `path::validate_name`, camina desde la ruta actual, lee `Tgetattr` y construye el hijo |
 | `readdir()` | abre el directorio con `Tlopen(O_RDONLY)`, llama a `Treaddir` con offsets crecientes y parsea los `dirent` de 9P2000.L; tipos 1/2/4/6/8/10/12 se mapean a FIFO/char/dir/block/file/symlink/socket |
-| `read(offset, buf)` | rechaza directorios (`EISDIR`), abre el fichero y trocea la lectura en chunks de `msize - 11`; un `Rread` con `count` mayor que el payload es `Corrupted` |
-| `write`/`truncate` | `NotSupported` (el cliente no envía `Twrite`) |
-| `create`/`mkdir`/`unlink`/`rmdir`/`symlink`/`hard_link`/`take_child`/`put_child`/`set_*` | default `NotSupported` |
+| `read(offset, buf)` | rechaza directorios (`EISDIR`); un symlink se lee con `Treadlink`; el resto se abre con `Tlopen(O_RDONLY)` y se trocea en chunks de `msize - 11`; un `Rread` con `count` mayor que el payload es `Corrupted` |
+| `write(offset, buf)` | rechaza directorios (`EISDIR`) y symlinks (`EINVAL`), abre con `Tlopen(O_WRONLY)` y envía `Twrite` en chunks de `msize - 23`; actualiza el `size` local y corta si el servidor acepta 0 bytes |
+| `truncate(size)` | solo ficheros regulares; `Tsetattr` con `SETATTR_SIZE` |
+| `create(name, mode)` | `Tlcreate` con `O_WRONLY|O_CREAT`; el modo conserva el tipo regular y los permisos |
+| `mkdir(name, mode)` | `Tmkdir` con `S_IFDIR` y los permisos |
+| `mknod(name, mode, dev)` | solo `S_IFREG` y `S_IFIFO`; el resto `EOPNOTSUPP`; `dev` no se usa y `Tmknod` envía major/minor 0 |
+| `unlink`/`rmdir` | `Tunlinkat` con flags 0 o `AT_REMOVEDIR` |
+| `symlink`/`readlink` | `Tsymlink` valida el target (no vacío, sin NUL y <= `MAX_PATH_LEN`); `Treadlink` lee el payload y lo acota |
+| `hard_link(name, target)` | exige `relative_path` y el mismo `fs_id`; directorios `EPERM`; usa `Tlink` |
+| `rename(old, new_parent, new)` | exige dos directorios y el mismo `fs_id`; usa un único `Trenameat` y devuelve `EXDEV` fuera del montaje |
+| `set_mode` | `Tsetattr` con `SETATTR_MODE`; conserva los bits de tipo |
+| `set_owner` | `Tsetattr` con `SETATTR_UID|SETATTR_GID` |
+| `set_times` | `Tsetattr` con `SETATTR_ATIME`/`SETATTR_MTIME`; añade `ATIME_SET`/`MTIME_SET` solo para un tiempo explícito y omite el campo `None` |
 | `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr` | `NotSupported` |
 | `statfs` | `block_size = 4096`, `name_len = MAX_NAME_LEN`; el resto queda en 0 porque 9P no aporta capacidad portable en este cliente |
+
+`rename` no reescribe los handles creados antes de la llamada: un
+`NinePInode` guarda la ruta con la que se construyó y su siguiente operación
+falla con `ENOENT` (o actúa sobre el nombre nuevo si el servidor lo reutiliza).
+No hay dentry cache, así que un `lookup` nuevo resuelve el nombre actual. Esta
+semántica es la documentada en `ninep.rs` y la que asume el VFS.
 
 Los errores `Rlerror` se decodifican como errno y se envuelven con
 `KernelError::Abi`; un código desconocido se convierte en `Io`. Cualquier
@@ -386,10 +411,16 @@ léxico.
 
 ### Límites
 
-- Solo lectura: sin `Twrite`, create, rename, enlaces ni xattrs.
-- `msize` máximo 8192, `Twalk` de 16 componentes y sin caché de fids entre
-  operaciones; cada `lookup`/`read` vuelve a caminar desde la raíz.
+- Sin xattrs; `mknod` solo REG/FIFO y los nodos char/block/socket devuelven
+  `EOPNOTSUPP`.
+- `msize` máximo 8192, `Twalk` de 16 componentes y un fid temporal por
+  operación; no hay caché de fids entre llamadas.
+- `UTIME_NOW` fija la época porque el VFS lo traduce a `{0,0}` antes de llamar
+  a `set_times`; los tiempos explícitos sí llegan al share.
+- No hay `fsync`/`fdatasync` desde el VFS: `NinePFs::sync` existe, pero no está
+  conectado a ninguna syscall. Cada `Twrite` es síncrono respecto al servidor.
 - Sin page cache (`cache_id = None`), `flock` ni números de dispositivo.
+- Los wrappers creados antes de un rename quedan obsoletos.
 - El transporte debe implementar `NinePChannel`; el kernel aporta el virtio-9p
   legacy, con una petición en vuelo y polling. No hay virtio-fs.
 - `statfs` es nominal; no hay capacidad real del share.

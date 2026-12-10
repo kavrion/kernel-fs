@@ -17,7 +17,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `cpio_fs::tests::*` | 8 | índice por prefijo, inos deterministas, `cache_id`, symlinks, `EROFS` |
 | `procfs::tests::*` | 9 | backend dinámico, `self`, readlink, fallback, `EROFS`, VFS `ro` |
 | `devfs::tests::*` | 10 | árbol y modos de nodos, null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque, lectura por sectores, `EROFS`, `readdir` dinámico y validación de nombres |
-| `ninep::tests::*` | 14 | handshake, `msize` acotado, attach, walk anidado, read/readdir, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
+| `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
 | `vfs::tests::*` | 7 | resolución, montaje anidado, `ro`, umount, identidad de caché |
 | `mount::tests::*` | 3 | flags y cobertura de prefijos |
 | `ext4::tests::*` | 7 | magic, geometría, offsets, extents, `mount_ro` |
@@ -27,7 +27,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `sysfs` | 1 | nombre y `NotSupported` |
 | `block::tests::*` | 6 | CRC32, lectura de sectores, PartitionDevice y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
-| **Total** | **148** | |
+| **Total** | **156** | |
 
 ## 3. Limitaciones y próximos pasos
 
@@ -72,10 +72,15 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   bloque del registro global se publican y retiran de inmediato, pero sin
   major/minor reales y siempre de solo lectura. `random`/`urandom` no son
   criptográficos. Los PTY reales viven en `kernel` (`pty`), no en este driver.
-- 9p es solo lectura: sin write/create/rename/xattrs, `msize` máximo 8192,
+- 9p es read-write desde F3.3-c: cubre create/mkdir/mknod (REG/FIFO),
+  unlink/rmdir, symlink/readlink, hard links, rename (`Trenameat`), write,
+  truncate, metadatos y `Tfsync`. Siguen sin soporte los xattrs, `mknod` de
+  char/block/socket y `fsync` desde el VFS; `UTIME_NOW` fija la época y los
+  wrappers creados antes de un rename quedan obsoletos. `msize` máximo 8192,
   `Twalk` de 16 componentes, `cache_id = None` y sin page cache. El transporte
   virtio-9p legacy vive en `kernel`; no hay virtio-fs. El montaje se hace en
   `/host` al arrancar, no desde `mount(2)`.
-- Próximos pasos: ext4 RW con journal replay, 9p RW, integración `xpm`/`xpm-aur`
-  y virtio-fs. F3.3-a/b ya cerraron los nodos de bloque y el 9p RO.
+- Próximos pasos: ext4 RW con journal replay, integración `xpm`/`xpm-aur` y
+  virtio-fs. F3.3-a/b/c ya cerraron los nodos de bloque, el 9p RO y el 9p RW;
+  queda la deuda de servidor TCP y red externa en `kernel-tests`.
 - `sysfs` devuelve `NotSupported` por diseño.

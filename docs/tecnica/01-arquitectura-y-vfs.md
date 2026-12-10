@@ -19,7 +19,7 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
    ├── ProcFs (backend dinámico con fallback estático)
    ├── DevFs (devtmpfs con nodos char y registro de bloque)
    ├── Ext4Fs (ext4 read-only sobre BlockDevice)
-   ├── NinePFs (9P2000.L read-only sobre NinePChannel)
+   ├── NinePFs (9P2000.L read-write sobre NinePChannel)
    ├── OverlayFs (lower RO + upper RW con whiteouts y copy-up)
    ├── Ext4 (probe)
    ├── Btrfs (probe)
@@ -43,7 +43,7 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
 | `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
 | `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
 | `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device`, inodos |
-| `ninep` | Cliente 9P2000.L read-only: `NinePFs`, `NinePInode`, `NinePChannel`, fids y mensajes |
+| `ninep` | Cliente 9P2000.L read-write: `NinePFs`, `NinePInode`, `NinePChannel`, fids y mensajes (`ninep/proto.rs`, `ninep/inode.rs`) |
 | `btrfs` | Superbloque, `probe`/`mount_ro` |
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
 | `procfs` | procfs read-only con backend dinámico (`ProcBackend`) y fallback estático |
@@ -69,20 +69,23 @@ El trait `Inode` expone tres capas:
   sí los soporta devuelve `ENODATA`.
 
 `tmpfs` implementa las mutaciones (incluido `mknod` de `S_IFREG`/`S_IFIFO`),
-los getters y los xattrs (`user.*`); `cpio`, `ext4` y `ninep` conservan los
-defaults read-only; `overlay` implementa los getters, `materialize_upper`,
-`symlink`, `hard_link`, `take_child`/`put_child` y
-`set_mode`/`set_owner`/`set_times`/xattrs con copy-up, pero el rename de
-directorios devuelve `EXDEV`. El kernel traduce `NotSupported` a `ENOSYS` y
-corta antes con `EROFS` cuando la ruta cae en un montaje `RDONLY`. `NinePInode`
-implementa `lookup`, `readdir` y `read`; write/truncate, mutaciones y xattrs
-devuelven `NotSupported`/`EOPNOTSUPP`.
+los getters y los xattrs (`user.*`); `cpio` y `ext4` conservan los defaults
+read-only; `overlay` implementa los getters, `materialize_upper`, `symlink`,
+`hard_link`, `take_child`/`put_child` y `set_mode`/`set_owner`/`set_times`/
+xattrs con copy-up, pero el rename de directorios devuelve `EXDEV`. El kernel
+traduce `NotSupported` a `ENOSYS` y corta antes con `EROFS` cuando la ruta cae
+en un montaje `RDONLY`. `NinePInode` implementa `lookup`, `readdir`, `read`,
+`create`, `mkdir`, `mknod` (REG/FIFO), `unlink`, `rmdir`, `symlink`/`readlink`,
+`hard_link`, `rename`, `write`, `truncate` y `set_mode`/`set_owner`/`set_times`;
+los xattrs devuelven `NotSupported`.
 
-`Vfs` no implementa `rename` ni `link` de alto nivel: el kernel resuelve el
-padre y compone `take_child`/`put_child`/`set_parent`. Es responsabilidad del
-driver mantener la coherencia de `nlink` (`add_link`/`drop_link`). `link` en
-overlay exige materializar el target lower con copy-up; los alias lower que
-nunca se copiaron no se unifican.
+`Inode::rename` es la operación que usa el kernel: el default compone
+`take_child`/`put_child`/`set_parent` y los drivers con transacción nativa la
+sobrescriben (9p usa `Trenameat`). Es responsabilidad del driver mantener la
+coherencia de `nlink` (`add_link`/`drop_link`). `link` en overlay exige
+materializar el target lower con copy-up; los alias lower que nunca se copiaron
+no se unifican. `filesystem_id` permite rechazar `link`/`rename` fuera del
+montaje y `relative_path` da al driver nativo la ruta de destino.
 
 ## 3. Identidad de caché e invalidación
 
@@ -99,7 +102,7 @@ frame del page cache o necesita una copia privada:
 | `CpioFs` (`CpioInode`) | `true` | initramfs inmutable; los datos son `&'static [u8]` |
 | `Ext4Fs` (`Ext4Inode`) | `true` | montaje siempre read-only |
 | `tmpfs` (`TmpInode`) | `false` (default) | mutable; invalidar exigiría desmapear pins atómicamente |
-| `ninep` (`NinePInode`) | `false` | `cache_id = None`; cada lectura vuelve al share |
+| `ninep` (`NinePInode`) | `false` | `cache_id = None`; cada lectura/escritura vuelve al share |
 | `overlay`, `devfs`, `procfs`, `sysfs` | `false` (default) | contenido mutable o sin identidad de caché |
 
 La política es compartir solo inodos inmutables. Un fallo de `cache_sharable`
@@ -167,9 +170,11 @@ resolviendo bajo lock porque solo se usan con tmpfs.
   `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times` y
   `setxattr`/`removexattr` de ruta; `unlink`/`rmdir` dependen del driver.
 - `NinePFs::mount` devuelve la raíz ya adjunta; el tag del share lo fija
-  `NinePFs::new(channel, tag)` y el kernel monta en `/host` con `RDONLY`. El
-  montaje 9p no se elige desde `mount(2)`; lo compone el arranque.
+  `NinePFs::new(channel, tag)` y el kernel monta en `/host` con
+  `MountFlags::empty`, de modo que las mutaciones llegan al share. El montaje 9p
+  no se elige desde `mount(2)`; lo compone el arranque.
 - No hay namespaces de montaje ni propagación todavía. Rename/link se limitan
-  al mismo filesystem: el kernel compara `cache_id` y devuelve `EXDEV`, y el
-  driver puede rechazarlo con `NotSupported`. 9p no expone `cache_id`, así que
-  no participa en rename/link y sus operaciones de escritura no existen.
+  al mismo filesystem: el kernel compara `filesystem_id` y devuelve `EXDEV`, y
+  el driver puede rechazarlo con `NotSupported`. 9p expone `filesystem_id` y
+  `relative_path`, así que participa en `link`/`rename` nativos aunque su
+  `cache_id` siga siendo `None`.

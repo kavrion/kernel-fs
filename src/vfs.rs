@@ -169,6 +169,23 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Stable filesystem instance identifier, independent of [`Self::cache_id`].
+    ///
+    /// Used to reject hard links and renames across mounts. Drivers that do
+    /// not cache pages may still implement it.
+    fn filesystem_id(&self) -> Option<u64> {
+        self.cache_id().map(|(fs_id, _)| fs_id)
+    }
+
+    /// Path of this inode relative to its mount root.
+    ///
+    /// Network and host-backed filesystems that address objects by path
+    /// expose it so native rename/link implementations can resolve the
+    /// destination directory. Drivers with in-memory names return `None`.
+    fn relative_path(&self) -> Option<&str> {
+        None
+    }
+
     /// Owner user ID reported by `stat`.
     fn uid(&self) -> u32 {
         0
@@ -252,6 +269,53 @@ pub trait Inode: Send + Sync {
     /// Insert an existing inode under `name` without adjusting its link count.
     fn put_child(&self, _name: &str, _inode: InodeRef) -> KernelResult<()> {
         Err(KernelError::NotSupported)
+    }
+
+    /// Rename `old_name` in this directory to `new_name` in `new_parent`.
+    ///
+    /// The default composes [`Self::take_child`] and [`Self::put_child`] so
+    /// in-memory filesystems keep their current behavior. Filesystems with a
+    /// native rename (for example 9P `Trenameat`) override it.
+    fn rename(&self, old_name: &str, new_parent: &InodeRef, new_name: &str) -> KernelResult<()> {
+        let source = self.take_child(old_name)?;
+        let source_fs = source.filesystem_id();
+        let parent_fs = new_parent.filesystem_id();
+        if let (Some(source_fs), Some(parent_fs)) = (source_fs, parent_fs)
+            && source_fs != parent_fs
+        {
+            let _ = self.put_child(old_name, source);
+            return Err(KernelError::Abi(Errno::EXDEV));
+        }
+        match new_parent.lookup(new_name) {
+            Ok(existing) => {
+                if Arc::ptr_eq(&existing, &source) {
+                    // Renaming one hard link onto another link of the same
+                    // inode is a successful no-op; keep both names.
+                    self.put_child(old_name, source)?;
+                    return Ok(());
+                }
+                let result = if existing.file_type().is_dir() {
+                    new_parent.rmdir(new_name)
+                } else {
+                    new_parent.unlink(new_name)
+                };
+                if let Err(error) = result {
+                    let _ = self.put_child(old_name, Arc::clone(&source));
+                    return Err(error);
+                }
+            }
+            Err(KernelError::NotFound) => {}
+            Err(error) => {
+                let _ = self.put_child(old_name, Arc::clone(&source));
+                return Err(error);
+            }
+        }
+        if let Err(error) = new_parent.put_child(new_name, Arc::clone(&source)) {
+            let _ = self.put_child(old_name, source);
+            return Err(error);
+        }
+        source.set_parent(new_parent.ino())?;
+        Ok(())
     }
 
     /// Update the cached parent inode number of a directory or link.
