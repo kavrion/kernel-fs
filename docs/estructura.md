@@ -68,7 +68,7 @@ de tamaño (`overlay` y `ninep` son los casos consolidados).
 | `procfs.rs` | 700+ | procfs read-only con backend dinámico y fallback estático. | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/maps. |
 | `devfs.rs` | 848 | devtmpfs con nodos de carácter reales, callbacks de consola y registro global de dispositivos de bloque. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx` y `S_IFBLK`. |
 | `ext4.rs` | 509 | Estructuras on-disk de ext4, validación de geometría y sonda de montaje. | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4`. |
-| `ext4_fs.rs` | 368 | Adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone inodos read-only, `cache_sharable = true` y mapea errores. | `Ext4Device`, `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` e `Inode` implementados. |
+| `ext4_fs.rs` | 578 | Adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone lectura y escritura RW (create/mkdir/rename/unlink/rmdir/truncate/enlaces), `cache_sharable` solo RO y mapea errores. Tests en `ext4_fs/tests.rs` (135). | `Ext4Device`, `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` e `Inode` implementados. |
 | `btrfs.rs` | 336 | Superbloque btrfs, validación de geometría y sonda de montaje. | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs`. |
 | `ninep.rs` | 126 | Fachada del cliente 9P2000.L read-write: `NinePFs`, el canal inyectable y el `FileSystem` (`mount`, `statfs` y `sync`). Re-exporta `NinePInode`, `Qid` y `MAX_MSIZE`. | `NinePFs::new`, `root`, `fs_id`, `msize`, `tag`; `NinePChannel`; `FileSystem` implementado. |
 | `ninep/proto.rs` | 847 | Protocolo 9P2000.L: negociación, reader/writer, `TempFid`, `Tgetattr`/`Tsetattr`, `Twalk`/`Tlopen`/`Tread`/`Treaddir`, `Tlcreate`/`Tmkdir`/`Tmknod`/`Tsymlink`/`Treadlink`, `Tlink`/`Trenameat`/`Tunlinkat`, `Twrite` (troceado a `msize - 23`), `Tfsync`, clunk y mapeo de `Rlerror`. | `MAX_MSIZE`, `Qid`; `NinePState`; `Attr`; usado por `inode.rs`. |
@@ -226,7 +226,7 @@ no los `MS_*` del ABI de userspace; la traducción desde `mount(2)` se hace en
 | `ninep` | 22 | Handshake, `msize`, attach, walk, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
 | `sysfs` | 1 | Nombre y `NotSupported`. |
-| **Total** | **156** | |
+| **Total** | **163** | |
 
 Comandos:
 
@@ -269,6 +269,6 @@ kernel-fs -> kernel-abi, kernel-core
   `ninep/tests.rs` (1510) es un archivo de tests y sigue el mismo criterio que
   `overlay/tests.rs`. El overlay ya separó `copy.rs`, `links.rs`, `xattr.rs` y
   `tests.rs`; mantén las operaciones nuevas en el módulo correspondiente.
-  `ext4_fs.rs` (368) se acerca al límite blando: si crece (symlinks, readlink,
-  cache) debe pasar a `src/ext4/` con `mod.rs`, `device.rs`, `inode.rs` y
-  `tests.rs`.
+  `ext4_fs.rs` (578) ya separó sus tests en `ext4_fs/tests.rs` (135) y queda
+  por debajo del blando; si crece con caché o escrituras por bloque, debe pasar
+  a `src/ext4_fs/` con `device.rs`, `inode.rs` y `tests.rs`.

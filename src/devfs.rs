@@ -22,6 +22,16 @@
 //! el truncado fallan con `EROFS` (o `EOPNOTSUPP` si el registro es escribible).
 //! Todavía no existe un modelo de eventos hotplug.
 //!
+//! Los dispositivos de caracteres dinámicos viven en
+//! [`crate::char`] y se publican con [`register_char_device`]. Aceptan nombres
+//! anidados (`dri/card0`): los directorios intermedios aparecen en el árbol
+//! montado y desaparecen al retirar el último nodo, de modo que
+//! `/dev/dri/card0` sólo existe mientras el driver DRM lo registra. Los nodos
+//! dinámicos usan permisos `0o600` (sólo root) y exponen su
+//! [`crate::char::CharDevice`] mediante [`crate::vfs::Inode::char_device`],
+//! que la capa de descriptores usa para `read`, `write`, `ioctl`, `poll` y
+//! `mmap`.
+//!
 //! The two random nodes are **not** a CSPRNG; they only provide non-repeating
 //! boot-time data. Console and tty delegate to function pointers installed by
 //! the kernel through [`set_console_io`]; without them both operations fail
@@ -43,6 +53,7 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::block::{BlockDevice, SECTOR_SIZE};
+use crate::char::{self, CharDevice, CharDeviceEntry};
 use crate::mount::MountFlags;
 use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFBLK, S_IFCHR, S_IFDIR};
 
@@ -56,6 +67,8 @@ const DEVICE_PERMISSIONS: u32 = 0o666;
 const CONSOLE_PERMISSIONS: u32 = 0o600;
 /// Permissions of dynamically registered block devices.
 const BLOCK_PERMISSIONS: u32 = 0o660;
+/// Permissions of dynamically registered character devices (root only).
+const CHAR_PERMISSIONS: u32 = 0o600;
 /// First inode number handed out to a block device.
 ///
 /// Static nodes use `2..=10`, so starting at 256 leaves room for future fixed
@@ -126,7 +139,7 @@ pub fn register_block_device(
     if !valid_block_name(name) {
         return Err(KernelError::InvalidArgument);
     }
-    if fixed_node_name(name) {
+    if fixed_node_name(name) || char::has_name(name) {
         return Err(KernelError::AlreadyExists);
     }
     let mut registry = BLOCK_DEVICES.lock();
@@ -185,6 +198,64 @@ pub fn reset_block_devices() {
     let mut registry = BLOCK_DEVICES.lock();
     registry.clear();
     NEXT_BLOCK_INO.store(FIRST_BLOCK_INO, Ordering::Relaxed);
+}
+
+/// Publica `device` como `/dev/<name>`.
+///
+/// A diferencia de los nodos de bloque, `name` puede anidarse
+/// (`dri/card0`): los directorios intermedios se crean al registrar y se
+/// retiran al desaparecer el último hijo. El nodo se resuelve desde el
+/// registro vivo, así que los montajes de [`DevFs`] anteriores a la llamada
+/// también lo ven. Los nodos dinámicos son de caracteres con permisos
+/// `0o600` (sólo root). Un nombre inválido devuelve
+/// [`KernelError::InvalidArgument`]; un duplicado, una colisión con un nodo
+/// fijo (`null`, `pts`, ...) o con un nombre de bloque devuelve
+/// [`KernelError::AlreadyExists`].
+pub fn register_char_device(
+    name: &str,
+    major: u32,
+    minor: u32,
+    device: Arc<dyn CharDevice>,
+) -> KernelResult<()> {
+    if let Some(first) = name.split('/').next()
+        && fixed_node_name(first)
+    {
+        return Err(KernelError::AlreadyExists);
+    }
+    if block_device_exists(name) {
+        return Err(KernelError::AlreadyExists);
+    }
+    char::register(name, major, minor, device)
+}
+
+/// Retira el nodo de caracteres registrado como `name`.
+pub fn unregister_char_device(name: &str) -> KernelResult<()> {
+    char::unregister(name)
+}
+
+/// Busca un nodo de caracteres registrado por su ruta relativa a `/dev`.
+///
+/// Un nombre ausente devuelve [`KernelError::NotFound`].
+pub fn char_device(name: &str) -> KernelResult<Arc<dyn CharDevice>> {
+    char::device(name)
+}
+
+/// Nombres de todos los nodos de caracteres dinámicos, ordenados.
+pub fn char_device_names() -> Vec<String> {
+    char::names()
+}
+
+/// Vacía el registro de caracteres dinámicos.
+///
+/// Pensado para tests host; un [`DevFs`] montado deja de exponer los nodos de
+/// inmediato porque las búsquedas consultan el registro vivo.
+pub fn reset_char_devices() {
+    char::reset();
+}
+
+/// Verdadero si `name` ya pertenece al registro de bloque.
+fn block_device_exists(name: &str) -> bool {
+    BLOCK_DEVICES.lock().contains_key(name)
 }
 
 /// Valida un nombre de dispositivo: no vacío, un solo componente y acotado.
@@ -268,6 +339,47 @@ impl Inode for BlockInode {
 
     fn truncate(&self, _size: u64) -> KernelResult<()> {
         Err(KernelError::Abi(Errno::EROFS))
+    }
+}
+
+/// Nodo de caracteres publicado por el registro dinámico.
+struct CharInode {
+    entry: CharDeviceEntry,
+}
+
+impl CharInode {
+    fn new(entry: CharDeviceEntry) -> Self {
+        Self { entry }
+    }
+}
+
+impl Inode for CharInode {
+    fn ino(&self) -> Ino {
+        self.entry.ino
+    }
+
+    fn mode(&self) -> Mode {
+        Mode::new(S_IFCHR | CHAR_PERMISSIONS)
+    }
+
+    fn size(&self) -> u64 {
+        0
+    }
+
+    fn file_type(&self) -> FileType {
+        FileType::CharDevice
+    }
+
+    fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
+        self.entry.device.read(offset, buffer)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> KernelResult<usize> {
+        self.entry.device.write(offset, data)
+    }
+
+    fn char_device(&self) -> Option<Arc<dyn CharDevice>> {
+        Some(Arc::clone(&self.entry.device))
     }
 }
 
@@ -398,15 +510,41 @@ impl Inode for DevInode {
     }
 }
 
-/// Directorio raíz de solo lectura del árbol devtmpfs.
+/// Directorio de solo lectura del árbol devtmpfs.
 ///
-/// `children` contiene los nodos fijos; los nodos de bloque se resuelven desde
-/// el registro vivo, así que un registro posterior al montaje es visible de
-/// inmediato.
+/// `children` contiene los nodos fijos; los nodos de bloque y de caracteres
+/// dinámicos se resuelven desde sus registros vivos, así que un registro
+/// posterior al montaje es visible de inmediato. `prefix` es la ruta relativa
+/// del directorio dentro del registro de caracteres (`""` para la raíz,
+/// `dri` para `/dev/dri`).
 struct DevDirectory {
     ino: Ino,
     mode: Mode,
     children: BTreeMap<String, InodeRef>,
+    prefix: String,
+}
+
+impl DevDirectory {
+    /// Full registry name of a child component.
+    fn char_name(&self, name: &str) -> String {
+        let mut full = String::from(self.prefix.as_str());
+        if !full.is_empty() {
+            full.push('/');
+        }
+        full.push_str(name);
+        full
+    }
+
+    /// Parent inode reported by `..`.
+    fn parent_ino(&self) -> Ino {
+        if self.prefix.is_empty() {
+            return self.ino;
+        }
+        match self.prefix.rfind('/') {
+            Some(offset) => char::directory(&self.prefix[..offset]).unwrap_or(Ino::new(ROOT_INO)),
+            None => Ino::new(ROOT_INO),
+        }
+    }
 }
 
 impl Inode for DevDirectory {
@@ -429,26 +567,50 @@ impl Inode for DevDirectory {
         if let Some(node) = self.children.get(name) {
             return Ok(Arc::clone(node));
         }
-        let entry = BLOCK_DEVICES.lock().get(name).cloned();
-        entry
-            .map(|entry| Arc::new(BlockInode::new(entry)) as InodeRef)
-            .ok_or(KernelError::NotFound)
+        let full = self.char_name(name);
+        if let Some(entry) = char::entry(&full) {
+            return Ok(Arc::new(CharInode::new(entry)) as InodeRef);
+        }
+        if let Some(ino) = char::directory(&full) {
+            return Ok(Arc::new(DevDirectory {
+                ino,
+                mode: Mode::new(S_IFDIR | 0o755),
+                children: BTreeMap::new(),
+                prefix: full,
+            }) as InodeRef);
+        }
+        if self.prefix.is_empty() {
+            let entry = BLOCK_DEVICES.lock().get(name).cloned();
+            return entry
+                .map(|entry| Arc::new(BlockInode::new(entry)) as InodeRef)
+                .ok_or(KernelError::NotFound);
+        }
+        Err(KernelError::NotFound)
     }
 
     fn readdir(&self) -> KernelResult<Vec<DirEntry>> {
         let mut entries = Vec::with_capacity(self.children.len() + 2);
         entries.push(DirEntry::new(String::from("."), self.ino, FileType::Dir));
-        // The devtmpfs root is its own parent.
-        entries.push(DirEntry::new(String::from(".."), self.ino, FileType::Dir));
+        entries.push(DirEntry::new(
+            String::from(".."),
+            self.parent_ino(),
+            FileType::Dir,
+        ));
         for (name, node) in &self.children {
             entries.push(DirEntry::new(name.clone(), node.ino(), node.file_type()));
         }
-        for (name, entry) in BLOCK_DEVICES.lock().iter() {
-            entries.push(DirEntry::new(
-                name.clone(),
-                entry.ino,
-                FileType::BlockDevice,
-            ));
+        for entry in char::dir_entries(self.prefix.as_str()) {
+            let file_type = entry.file_type();
+            entries.push(DirEntry::new(entry.name, entry.ino, file_type));
+        }
+        if self.prefix.is_empty() {
+            for (name, entry) in BLOCK_DEVICES.lock().iter() {
+                entries.push(DirEntry::new(
+                    name.clone(),
+                    entry.ino,
+                    FileType::BlockDevice,
+                ));
+            }
         }
         Ok(entries)
     }
@@ -482,12 +644,14 @@ impl DevFs {
                 ino: pts_ino,
                 mode: Mode::new(S_IFDIR | 0o755),
                 children: BTreeMap::new(),
+                prefix: String::from("pts"),
             }) as InodeRef,
         );
         Arc::new(DevDirectory {
             ino: Ino::new(ROOT_INO),
             mode: Mode::new(S_IFDIR | 0o755),
             children,
+            prefix: String::new(),
         })
     }
 }
@@ -503,346 +667,4 @@ impl FileSystem for DevFs {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::block::test_support::VecBlockDevice;
-    use crate::vfs::{S_IFMT, S_IFREG};
-    use alloc::vec;
-    use core::sync::atomic::AtomicUsize;
-
-    static TEST_LOCK: SpinLock<()> = SpinLock::new(());
-    static CONSOLE_BYTES: AtomicUsize = AtomicUsize::new(0);
-    static CONSOLE_INPUT: AtomicU64 = AtomicU64::new(0);
-
-    fn test_write(data: &[u8]) {
-        CONSOLE_BYTES.fetch_add(data.len(), Ordering::Relaxed);
-    }
-
-    fn test_read(buffer: &mut [u8]) -> usize {
-        if buffer.is_empty() {
-            return 0;
-        }
-        buffer[0] = CONSOLE_INPUT.load(Ordering::Relaxed) as u8;
-        1
-    }
-
-    fn mounted() -> InodeRef {
-        DevFs::new().mount("devtmpfs", MountFlags::empty()).unwrap()
-    }
-
-    fn pattern_device(sectors: usize) -> Arc<dyn BlockDevice> {
-        let mut data = vec![0u8; sectors * SECTOR_SIZE as usize];
-        for (index, chunk) in data.chunks_mut(SECTOR_SIZE as usize).enumerate() {
-            chunk.fill(index as u8);
-        }
-        Arc::new(VecBlockDevice::from_bytes(SECTOR_SIZE as u32, data))
-    }
-
-    #[test]
-    fn mount_builds_the_expected_tree() {
-        let _guard = TEST_LOCK.lock();
-        reset_block_devices();
-        let root = mounted();
-        assert_eq!(root.file_type(), FileType::Dir);
-        assert_eq!(root.ino(), Ino::new(ROOT_INO));
-
-        let mut names: Vec<String> = root
-            .readdir()
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect();
-        names.sort();
-        let expected = [
-            ".", "..", "console", "full", "null", "ptmx", "pts", "random", "tty", "urandom", "zero",
-        ];
-        assert_eq!(names, expected);
-
-        let entries = root.readdir().unwrap();
-        assert_eq!(entries.len(), 11);
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.name == "." && entry.ino == root.ino())
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.name == ".." && entry.ino == root.ino())
-        );
-
-        assert_eq!(
-            root.lookup("null").unwrap().file_type(),
-            FileType::CharDevice
-        );
-        assert_eq!(root.lookup("missing").err().unwrap(), KernelError::NotFound);
-        assert_eq!(
-            root.lookup("..").err().unwrap(),
-            KernelError::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn nodes_are_character_devices() {
-        let root = mounted();
-        for name in ["null", "zero", "full", "random", "urandom", "ptmx"] {
-            let node = root.lookup(name).unwrap();
-            assert_eq!(node.file_type(), FileType::CharDevice);
-            assert_eq!(node.mode().get() & S_IFMT, S_IFCHR);
-            assert_eq!(node.mode().get(), S_IFCHR | 0o666);
-            assert_eq!(node.size(), 0);
-        }
-        for name in ["console", "tty"] {
-            let node = root.lookup(name).unwrap();
-            assert_eq!(node.file_type(), FileType::CharDevice);
-            assert_eq!(node.mode().get(), S_IFCHR | 0o600);
-        }
-        let pts = root.lookup("pts").unwrap();
-        assert_eq!(pts.file_type(), FileType::Dir);
-        assert_eq!(pts.mode().get(), S_IFDIR | 0o755);
-        assert_eq!(pts.readdir().unwrap().len(), 2);
-        assert_ne!(root.mode().get() & S_IFMT, S_IFREG);
-    }
-
-    #[test]
-    fn null_zero_and_full_behave() {
-        let root = mounted();
-        let null = root.lookup("null").unwrap();
-        let mut untouched = [0xaau8; 8];
-        assert_eq!(null.read(0, &mut untouched).unwrap(), 0);
-        assert_eq!(untouched, [0xaau8; 8]);
-        assert_eq!(null.write(0, b"discard").unwrap(), 7);
-
-        let zero = root.lookup("zero").unwrap();
-        let mut zeros = [0xffu8; 16];
-        assert_eq!(zero.read(123, &mut zeros).unwrap(), 16);
-        assert_eq!(zeros, [0u8; 16]);
-        assert_eq!(zero.write(0, b"ignored").unwrap(), 7);
-
-        let full = root.lookup("full").unwrap();
-        let mut full_buffer = [0xffu8; 4];
-        assert_eq!(full.read(0, &mut full_buffer).unwrap(), 4);
-        assert_eq!(full_buffer, [0u8; 4]);
-        assert_eq!(
-            full.write(0, b"x").err().unwrap(),
-            KernelError::Abi(Errno::ENOSPC)
-        );
-    }
-
-    #[test]
-    fn random_is_seeded_per_node() {
-        let root = mounted();
-        let random = root.lookup("random").unwrap();
-        let urandom = root.lookup("urandom").unwrap();
-
-        let mut first = [0u8; 64];
-        assert_eq!(random.read(0, &mut first).unwrap(), 64);
-        assert!(first.iter().any(|byte| *byte != 0));
-
-        let mut second = [0u8; 64];
-        assert_eq!(random.read(0, &mut second).unwrap(), 64);
-        assert_ne!(first, second);
-
-        let mut other = [0u8; 64];
-        assert_eq!(urandom.read(0, &mut other).unwrap(), 64);
-        assert_ne!(first, other);
-
-        assert_eq!(random.write(0, b"seed").unwrap(), 4);
-        assert_eq!(urandom.write(0, b"seed").unwrap(), 4);
-    }
-
-    #[test]
-    fn console_uses_installed_callbacks() {
-        let _guard = TEST_LOCK.lock();
-        *CONSOLE_IO.lock() = None;
-        CONSOLE_BYTES.store(0, Ordering::Relaxed);
-        CONSOLE_INPUT.store(b'Z' as u64, Ordering::Relaxed);
-
-        let root = mounted();
-        for name in ["console", "tty"] {
-            let node = root.lookup(name).unwrap();
-            assert_eq!(
-                node.read(0, &mut [0u8; 4]).err().unwrap(),
-                KernelError::Abi(Errno::ENXIO)
-            );
-            assert_eq!(
-                node.write(0, b"x").err().unwrap(),
-                KernelError::Abi(Errno::ENXIO)
-            );
-        }
-
-        set_console_io(test_write, test_read).unwrap();
-        assert_eq!(
-            set_console_io(test_write, test_read).err().unwrap(),
-            KernelError::AlreadyExists
-        );
-
-        let console = root.lookup("console").unwrap();
-        assert_eq!(console.write(0, b"hello").unwrap(), 5);
-        assert_eq!(CONSOLE_BYTES.load(Ordering::Relaxed), 5);
-
-        let mut input = [0u8; 4];
-        assert_eq!(console.read(0, &mut input).unwrap(), 1);
-        assert_eq!(input[0], b'Z');
-
-        *CONSOLE_IO.lock() = None;
-        assert_eq!(
-            console.read(0, &mut input).err().unwrap(),
-            KernelError::Abi(Errno::ENXIO)
-        );
-    }
-
-    #[test]
-    fn mutations_are_not_supported() {
-        let root = mounted();
-        let null = root.lookup("null").unwrap();
-        assert_eq!(
-            root.create("new", Mode::new(0o644)).err().unwrap(),
-            KernelError::NotSupported
-        );
-        assert_eq!(
-            root.mkdir("dir", Mode::new(0o755)).err().unwrap(),
-            KernelError::NotSupported
-        );
-        assert_eq!(
-            root.unlink("null").err().unwrap(),
-            KernelError::NotSupported
-        );
-        assert_eq!(null.truncate(0).err().unwrap(), KernelError::NotSupported);
-        assert_eq!(
-            root.read(0, &mut [0u8; 1]).err().unwrap(),
-            KernelError::NotSupported
-        );
-    }
-
-    #[test]
-    fn block_devices_register_after_mount_and_read_by_sectors() {
-        let _guard = TEST_LOCK.lock();
-        reset_block_devices();
-        let root = mounted();
-
-        register_block_device("vda1", pattern_device(4), 4 * SECTOR_SIZE, true).unwrap();
-        let node = root.lookup("vda1").unwrap();
-        assert_eq!(node.file_type(), FileType::BlockDevice);
-        assert_eq!(node.mode().get(), S_IFBLK | BLOCK_PERMISSIONS);
-        assert_eq!(node.size(), 4 * SECTOR_SIZE);
-        assert_eq!(node.cache_id(), None);
-        assert_eq!(node.ino(), root.lookup("vda1").unwrap().ino());
-
-        let mut buffer = [0u8; 1024];
-        assert_eq!(node.read(0, &mut buffer).unwrap(), 1024);
-        assert_eq!(&buffer[..SECTOR_SIZE as usize], &[0u8; 512]);
-        assert_eq!(&buffer[SECTOR_SIZE as usize..], &[1u8; 512]);
-
-        let mut second = [0u8; 512];
-        assert_eq!(node.read(SECTOR_SIZE, &mut second).unwrap(), 512);
-        assert_eq!(second, [1u8; 512]);
-
-        assert_eq!(node.read(1, &mut second), Err(KernelError::InvalidArgument));
-        assert_eq!(
-            node.read(0, &mut [0u8; 513]),
-            Err(KernelError::InvalidArgument)
-        );
-        assert_eq!(
-            node.read(4 * SECTOR_SIZE, &mut second),
-            Err(KernelError::InvalidArgument)
-        );
-        assert_eq!(
-            node.write(0, b"x").err().unwrap(),
-            KernelError::Abi(Errno::EROFS)
-        );
-        assert_eq!(
-            node.truncate(0).err().unwrap(),
-            KernelError::Abi(Errno::EROFS)
-        );
-
-        assert!(block_device("vda1").is_ok());
-        assert_eq!(block_device_names(), vec![String::from("vda1")]);
-        unregister_block_device("vda1").unwrap();
-        assert_eq!(root.lookup("vda1").err().unwrap(), KernelError::NotFound);
-        assert_eq!(block_device("vda1").err(), Some(KernelError::NotFound));
-        assert!(
-            root.readdir()
-                .unwrap()
-                .iter()
-                .all(|entry| entry.name != "vda1")
-        );
-    }
-
-    #[test]
-    fn block_devices_registered_before_mount_are_sorted() {
-        let _guard = TEST_LOCK.lock();
-        reset_block_devices();
-        register_block_device("vdb", pattern_device(2), 2 * SECTOR_SIZE, true).unwrap();
-        register_block_device("vda", pattern_device(2), 2 * SECTOR_SIZE, true).unwrap();
-
-        let root = mounted();
-        let names: Vec<String> = root
-            .readdir()
-            .unwrap()
-            .into_iter()
-            .filter(|entry| entry.file_type == FileType::BlockDevice)
-            .map(|entry| entry.name)
-            .collect();
-        assert_eq!(names, vec![String::from("vda"), String::from("vdb")]);
-
-        let first = root.lookup("vda").unwrap();
-        let second = root.lookup("vda").unwrap();
-        assert_eq!(first.ino(), second.ino());
-        assert_eq!(first.mode().get(), S_IFBLK | 0o660);
-
-        reset_block_devices();
-        assert_eq!(root.lookup("vda").err().unwrap(), KernelError::NotFound);
-        assert!(block_device_names().is_empty());
-    }
-
-    #[test]
-    fn block_device_names_are_validated() {
-        let _guard = TEST_LOCK.lock();
-        reset_block_devices();
-
-        for name in ["", ".", "..", "a/b"] {
-            assert_eq!(
-                register_block_device(name, pattern_device(1), SECTOR_SIZE, true).err(),
-                Some(KernelError::InvalidArgument)
-            );
-        }
-        for name in ["null", "console", "pts"] {
-            assert_eq!(
-                register_block_device(name, pattern_device(1), SECTOR_SIZE, true).err(),
-                Some(KernelError::AlreadyExists)
-            );
-        }
-
-        let long = "a".repeat(MAX_BLOCK_NAME_LEN + 1);
-        assert_eq!(
-            register_block_device(&long, pattern_device(1), SECTOR_SIZE, true).err(),
-            Some(KernelError::InvalidArgument)
-        );
-
-        register_block_device("vda", pattern_device(1), SECTOR_SIZE, true).unwrap();
-        assert_eq!(
-            register_block_device("vda", pattern_device(1), SECTOR_SIZE, true).err(),
-            Some(KernelError::AlreadyExists)
-        );
-        assert_eq!(
-            unregister_block_device("missing").err(),
-            Some(KernelError::NotFound)
-        );
-        reset_block_devices();
-    }
-
-    #[test]
-    fn writable_registration_reports_eopnotsupp() {
-        let _guard = TEST_LOCK.lock();
-        reset_block_devices();
-        let root = mounted();
-        register_block_device("vdz", pattern_device(1), SECTOR_SIZE, false).unwrap();
-        let node = root.lookup("vdz").unwrap();
-        assert_eq!(
-            node.write(0, b"x").err().unwrap(),
-            KernelError::Abi(Errno::EOPNOTSUPP)
-        );
-        reset_block_devices();
-    }
-}
+mod tests;

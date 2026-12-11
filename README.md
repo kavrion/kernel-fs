@@ -5,7 +5,7 @@
 `kernel-fs` implementa la capa de ficheros del kernel: objetos del VFS,
 resolución de paths, tabla de montajes y drivers de filesystem. Es la base real
 y testeable sobre la que `kernel` monta `/`, `/dev`, `/proc`, `/mnt` y
-`/overlay`, y la que integra la lectura de ext4 read-only de `libs/ext4-ro`.
+`/overlay`, y la que integra ext4 RO/RW de `libs/ext4-ro`.
 
 ## Capa
 
@@ -49,17 +49,21 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
   overlay, devfs, procfs y 9p conservan copias privadas. La política es compartir
   únicamente inodos inmutables: tmpfs tendría que invalidar y desmapear pins de
   forma atómica y queda para más adelante.
-- `block`: trait `BlockDevice` (`block_size`, `read_blocks`) para dispositivos
-  de bloques síncronos y de solo lectura; `BLOCK_SIZE = 512` y
-  `PartitionDevice` (vista read-only de una partición).
+- `block`: trait `BlockDevice` (`block_size`, `read_blocks` y, opcional,
+  `write_blocks`/`is_writable`/`flush`) para dispositivos de bloques
+  síncronos; `BLOCK_SIZE = 512` y `PartitionDevice` (vista de una partición,
+  con escritura reenviada si el dispositivo la soporta).
 - `partition`: parser MBR/GPT (`read_partitions`, `read_partitions_with_capacity`),
   CRC32 IEEE, protective MBR y `Partition { index, start_lba, sectors, kind }`.
 - `ext4`: estructuras on-disk (`Ext4Superblock`, `Ext4Inode`,
   `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`) y sonda `probe`/
   `mount_ro` (valida magic y devuelve `NotSupported`).
 - `ext4_fs`: `Ext4Fs` (monta `ext4_ro::Ext4` sobre un `Arc<dyn BlockDevice>`)
-  y `Ext4Device` (adaptador al trait de `ext4-ro`). Expone la raíz como
-  `InodeRef`, `lookup`/`readdir`/`read` reales y mutaciones `EROFS`.
+  y `Ext4Device` (adaptador al trait de `ext4-ro`, incluido
+  `WritableBlockDevice`). Expone la raíz como `InodeRef`, `lookup`/`readdir`/
+  `read` y, si el bloque es escribible, `write/create/mkdir/unlink/rmdir/
+  rename/symlink/link/truncate`. El montaje de arranque sigue siendo RO; el RW
+  es explícito. Sin journal ni htree (ADR-0019).
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
 - `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L read-write
@@ -77,6 +81,15 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
   `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
   `/proc/<pid>/{stat,status,cmdline,maps,exe,fd}`, alias `/proc/self`; mantiene
   un árbol estático de fallback si no hay backend.
+- `char`: contrato mínimo y object-safe `CharDevice`
+  (`read`/`write`/`ioctl`/`poll`/`mmap`/`open`/`is_tty`) y `DeviceMapping`
+  (`len`, `page_physical`, `retain`, `release`) para memoria de dispositivo
+  compartida con VMAs. El registro global acepta nombres anidados
+  (`dri/card0`), crea y retira directorios intermedios y asigna inodos
+  estables; los tokens de `register_device_mapping`/`retain_device_mapping`/
+  `release_device_mapping` cuentan páginas por VMA y por copia de `fork`.
+  También expone `CharDirEntry` para `readdir`. `Inode::char_device()` es el
+  enlace entre devtmpfs y la capa de descriptores.
 - `devfs`: `DevFs`, devtmpfs con nodos de carácter fijos (`null`, `zero`,
   `full`, `random`, `urandom`, `console`, `tty`, `ptmx`) y el directorio
   `pts/`; `set_console_io` conecta la consola y `FileSystem::mount` construye
@@ -84,8 +97,13 @@ Segunda capa de servicios. Depende de `kernel-abi` (tipos y errno),
   independiente del montaje: `register_block_device`, `unregister_block_device`,
   `block_device`, `block_device_names` y `reset_block_devices` publican nodos
   `S_IFBLK | 0o660` en `/dev` con lectura alineada a 512 bytes, `EROFS` en
-  escritura/truncado y `readdir` dinámico. La apertura real de `/dev/ptmx` y
-  `/dev/pts/N` la intercepta `kernel` para crear pares PTY.
+  escritura/truncado y `readdir` dinámico. Los nodos de carácter dinámicos
+  (`register_char_device`, `unregister_char_device`, `char_device`,
+  `char_device_names`, `reset_char_devices`) son `S_IFCHR | 0o600`, admiten
+  nombres con `/` y aparecen/desaparecen en caliente en `lookup` y `readdir`.
+  La apertura real de `/dev/ptmx` y `/dev/pts/N` la intercepta `kernel` para
+  crear pares PTY; `/dev/dri/card0` también la intercepta para crear el
+  `DrmFile` por descriptor.
 - `overlay`: `OverlayFs::new(lower, upper, work)` monta un overlay read/write
   sobre dos `InodeRef` de directorio; `lookup`/`read` leen upper y caen a lower,
   `create`/`mkdir`/`write`/`truncate` escriben en upper con copy-up, `unlink`/
@@ -111,7 +129,7 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
 ## Estado
 
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
-  política `cache_sharable`: implementados; la suite de host suma 156 tests.
+  política `cache_sharable`: implementados; la suite de host suma 163 tests.
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -131,6 +149,12 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
   es escribible), `truncate` `EROFS`, `readdir` dinámico y validación de
   nombres. El kernel registra `vda` y `vdaN` desde MBR/GPT; no hay major/minor
   reales ni eventos hotplug.
+- F4.1: registro de caracteres dinámico en `char`/`devfs` y tokens de mapping
+  de dispositivo. `register_char_device("dri/card0", 226, 0, ...)` crea los
+  directorios `dri` y el nodo root-only; el kernel registra el backend DRM de
+  memoria al arrancar y expone `ioctl`, `poll` y `mmap` a través de
+  `Inode::char_device()`. Los nodos retirados dejan de verse de inmediato y
+  los tokens liberan sus páginas en `munmap`, `exec`, `exit` y `fork`.
 - F3.3-b y F3.3-c: cliente 9P2000.L read-write (`NinePFs`, `NinePInode`, `Qid`,
   `NinePChannel`), dividido en `ninep.rs`, `ninep/proto.rs`, `ninep/inode.rs` y
   `ninep/tests.rs`. El transporte virtio-9p legacy vive en `kernel`; este crate
@@ -144,22 +168,24 @@ Sin crates externos. `no_std` + `alloc` cuando no se compila en tests.
   fallback estático; expone `uptime`, `meminfo`, `mounts`, `/proc/<pid>` y
   `/proc/self`, y sin backend mantiene el contenido fijo anterior.
 - devtmpfs: árbol estático de nodos de carácter más los dispositivos de bloque
-  del registro global. No hay hotplug ni `uevent`, pero registrar o retirar un
-  bloque cambia `lookup`/`readdir` de inmediato; el árbol de caracteres se
-  reconstruye en cada `mount`. `random`/`urandom` usan xorshift64* (no son
+  y los nodos de carácter dinámicos de sus registros globales. No hay hotplug
+  ni `uevent`, pero registrar o retirar un bloque o un carácter cambia
+  `lookup`/`readdir` de inmediato; los nodos fijos se reconstruyen en cada
+  `mount` y los dinámicos se resuelven contra el registro vivo. Los nombres de
+  carácter admiten hasta cuatro componentes (`dri/card0`) y los intermedios se
+  crean/retiran con el último hijo. `random`/`urandom` usan xorshift64* (no son
   CSPRNG); `console`/`tty` dependen de callbacks instalados por el kernel y
   devuelven `ENXIO` si faltan. `full` responde `ENOSPC` en escritura. Los nodos
   de bloque no tienen major/minor reales y solo permiten lectura.
-- ext4: recorrido read-only real mediante `libs/ext4-ro`; `Ext4Fs::new`
+- ext4: recorrido y mutación reales mediante `libs/ext4-ro`; `Ext4Fs::new`
   valida superbloque/descriptores y expone raíz (`ino` 2), `lookup`,
-  `readdir` y `read` sobre un `BlockDevice`. Montado por el kernel en `/mnt`
-  (ver `kernel`), siempre `RDONLY`. Sin escritura, journal replay ni page
-  cache; un solo dispositivo por montaje. Las operaciones nuevas de `Inode`
-  (`mknod`, `symlink`, `hard_link`, `take_child`/`put_child`, `set_mode`,
-  `set_owner`, `set_times`) y los xattrs heredan el default
-  (`NotSupported`/`EOPNOTSUPP`); el kernel corta las rutas sobre un montaje
-  `RDONLY` con `EROFS`. El overlay es un driver aparte (`overlay.rs` y sus
-  módulos) que compone dos árboles ya resueltos, no una capa de ext4.
+  `readdir`, `read`, `write`, creación de ficheros/directorios/symlinks,
+  hardlinks, rename, unlink/rmdir y truncate. Montado por el kernel en `/mnt`
+  (ver `kernel`); el arranque usa `RDONLY` y el RW se pide explícitamente.
+  Sin journal/replay, htree, xattrs ni page cache; un solo dispositivo por
+  montaje. `flush` es no-op en el driver legacy. El overlay es un driver
+  aparte (`overlay.rs` y sus módulos) que compone dos árboles ya resueltos, no
+  una capa de ext4.
 - btrfs: superbloque y sonda; árboles chunk/root/extent pendientes.
 - overlay: funcional read/write sobre dos `InodeRef` (lower RO + upper RW) con
   whiteouts `.wh.<name>` y copy-up de ficheros; crea los directorios upper que
@@ -213,8 +239,9 @@ cargo check -p kernel-fs --offline
 8. devtmpfs con hotplug real: eventos, registro de drivers y
    creación/eliminación de nodos en caliente; los nodos de bloque ya existen y
    son de solo lectura.
-9. ext4 RW con journal replay; hoy ext4 es RO. 9p ya es read-write (F3.3-c),
-   pero siguen faltando sus xattrs y `mknod` de char/block/socket.
+9. ext4 RW sin journal ya existe (ADR-0019); faltan journal/replay,
+   consistencia ante power-cut y htree. 9p ya es read-write (F3.3-c), pero
+   siguen faltando sus xattrs y `mknod` de char/block/socket.
 10. Integración `xpm`/`xpm-aur` sobre la escritura real y, más adelante,
     virtio-fs como alternativa a 9p; la deuda de servidor TCP y red externa
     queda en `kernel-tests`.

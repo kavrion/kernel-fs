@@ -4,16 +4,20 @@
 //! [`BlockDevice`] behind an `Arc`; the kernel implements it on top of
 //! virtio-blk and host tests use in-memory or file-backed devices.
 //!
-//! Devices expose fixed-size logical blocks. Reads are synchronous and
-//! read-only: `buf.len()` must be a non-zero multiple of [`BlockDevice::block_size`].
-//! Implementations validate the range and never write to the device.
+//! Devices expose fixed-size logical blocks and are synchronous. Read support
+//! is mandatory. Write support is optional: [`BlockDevice::is_writable`]
+//! defaults to `false` and [`BlockDevice::write_blocks`] defaults to
+//! `EROFS`, so every existing read-only implementation keeps compiling and
+//! fails closed if a writable filesystem reaches it.
 //!
-//! This module also provides [`PartitionDevice`], a read-only view that turns a
-//! byte range of another device into an independent [`BlockDevice`].
+//! This module also provides [`PartitionDevice`], a view that turns a byte
+//! range of another device into an independent [`BlockDevice`] and forwards
+//! writes when the underlying device supports them.
 
 use alloc::sync::Arc;
 use alloc::vec;
 
+use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
 
 /// Logical block size used by the supported devices (512-byte sectors).
@@ -22,7 +26,7 @@ pub const BLOCK_SIZE: u32 = 512;
 /// Size of a partition-table sector (LBA unit) in bytes.
 pub const SECTOR_SIZE: u64 = 512;
 
-/// A synchronous read-only block device.
+/// A synchronous block device with optional write support.
 pub trait BlockDevice: Send + Sync {
     /// Logical block size in bytes.
     fn block_size(&self) -> u32;
@@ -33,15 +37,41 @@ pub trait BlockDevice: Send + Sync {
     /// empty, is not a multiple of [`BlockDevice::block_size`], or when the
     /// requested range overflows.
     fn read_blocks(&self, first: u64, buf: &mut [u8]) -> KernelResult<()>;
+
+    /// Whether [`Self::write_blocks`] can succeed.
+    ///
+    /// Read-only drivers keep the default `false`; writable drivers override
+    /// it and implement [`Self::write_blocks`].
+    fn is_writable(&self) -> bool {
+        false
+    }
+
+    /// Write whole blocks starting at block `first` from `buf`.
+    ///
+    /// `buf.len()` must be a non-zero multiple of [`Self::block_size`] and
+    /// the range must fit the device. The default returns `EROFS` so a
+    /// read-only driver can never be written through accidentally.
+    fn write_blocks(&self, _first: u64, _buf: &[u8]) -> KernelResult<()> {
+        Err(KernelError::Abi(Errno::EROFS))
+    }
+
+    /// Flush previously written blocks to stable storage.
+    ///
+    /// Devices without a write cache keep the default no-op.
+    fn flush(&self) -> KernelResult<()> {
+        Ok(())
+    }
 }
 
-/// Read-only view of one partition as its own [`BlockDevice`].
+/// View of one partition as its own [`BlockDevice`].
 ///
 /// `start_lba` and `sectors` use 512-byte units, matching MBR/GPT fields. The
 /// underlying device may use larger logical blocks, but its block size must be
 /// a multiple of [`SECTOR_SIZE`] and the partition must be aligned to one
 /// underlying block; otherwise [`PartitionDevice::new`] returns
-/// [`KernelError::NotSupported`] or [`KernelError::InvalidArgument`].
+/// [`KernelError::NotSupported`] or [`KernelError::InvalidArgument`]. Reads
+/// and writes are translated to the parent device; writes fail with `EROFS`
+/// when the parent is read-only.
 pub struct PartitionDevice {
     device: Arc<dyn BlockDevice>,
     start_block: u64,
@@ -90,26 +120,45 @@ impl BlockDevice for PartitionDevice {
     }
 
     fn read_blocks(&self, first: u64, buf: &mut [u8]) -> KernelResult<()> {
+        let absolute = self.translate(first, buf.len())?;
+        self.device.read_blocks(absolute, buf)
+    }
+
+    fn is_writable(&self) -> bool {
+        self.device.is_writable()
+    }
+
+    fn write_blocks(&self, first: u64, buf: &[u8]) -> KernelResult<()> {
+        let absolute = self.translate(first, buf.len())?;
+        self.device.write_blocks(absolute, buf)
+    }
+
+    fn flush(&self) -> KernelResult<()> {
+        self.device.flush()
+    }
+}
+
+impl PartitionDevice {
+    /// Translate a partition-relative block range to an absolute block range.
+    fn translate(&self, first: u64, len: usize) -> KernelResult<u64> {
         let block_size = self.device.block_size();
         if block_size < BLOCK_SIZE || !block_size.is_multiple_of(BLOCK_SIZE) {
             return Err(KernelError::NotSupported);
         }
         let block_size = block_size as usize;
-        if buf.is_empty() || !buf.len().is_multiple_of(block_size) {
+        if len == 0 || !len.is_multiple_of(block_size) {
             return Err(KernelError::InvalidArgument);
         }
-        let blocks = (buf.len() / block_size) as u64;
+        let blocks = (len / block_size) as u64;
         let end = first
             .checked_add(blocks)
             .ok_or(KernelError::InvalidArgument)?;
         if end > self.blocks {
             return Err(KernelError::InvalidArgument);
         }
-        let absolute = self
-            .start_block
+        self.start_block
             .checked_add(first)
-            .ok_or(KernelError::InvalidArgument)?;
-        self.device.read_blocks(absolute, buf)
+            .ok_or(KernelError::InvalidArgument)
     }
 }
 
@@ -176,13 +225,14 @@ pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
 pub(crate) mod test_support {
     use alloc::vec::Vec;
 
+    use kernel_core::sync::SpinLock;
     use kernel_core::{KernelError, KernelResult};
 
     use super::BlockDevice;
 
-    /// In-memory block device used by host tests.
+    /// In-memory read-write block device used by host tests.
     pub(crate) struct VecBlockDevice {
-        data: Vec<u8>,
+        data: SpinLock<Vec<u8>>,
         block_size: u32,
     }
 
@@ -190,7 +240,33 @@ pub(crate) mod test_support {
         pub(crate) fn from_bytes(block_size: u32, data: Vec<u8>) -> Self {
             assert!(block_size > 0);
             assert!(data.len().is_multiple_of(block_size as usize));
-            Self { data, block_size }
+            Self {
+                data: SpinLock::new(data),
+                block_size,
+            }
+        }
+
+        /// Copy out one byte range for assertions.
+        pub(crate) fn snapshot(&self, offset: usize, len: usize) -> Vec<u8> {
+            self.data.lock()[offset..offset + len].to_vec()
+        }
+
+        fn range(&self, first: u64, len: usize) -> KernelResult<(usize, usize)> {
+            let block_size = self.block_size as usize;
+            if len == 0 || !len.is_multiple_of(block_size) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let offset = usize::try_from(first)
+                .ok()
+                .and_then(|block| block.checked_mul(block_size))
+                .ok_or(KernelError::InvalidArgument)?;
+            let end = offset
+                .checked_add(len)
+                .ok_or(KernelError::InvalidArgument)?;
+            if end > self.data.lock().len() {
+                return Err(KernelError::Io);
+            }
+            Ok((offset, end))
         }
     }
 
@@ -200,21 +276,18 @@ pub(crate) mod test_support {
         }
 
         fn read_blocks(&self, first: u64, buf: &mut [u8]) -> KernelResult<()> {
-            let block_size = self.block_size as usize;
-            if buf.is_empty() || !buf.len().is_multiple_of(block_size) {
-                return Err(KernelError::InvalidArgument);
-            }
-            let offset = usize::try_from(first)
-                .ok()
-                .and_then(|block| block.checked_mul(block_size))
-                .ok_or(KernelError::InvalidArgument)?;
-            let end = offset
-                .checked_add(buf.len())
-                .ok_or(KernelError::InvalidArgument)?;
-            if end > self.data.len() {
-                return Err(KernelError::Io);
-            }
-            buf.copy_from_slice(&self.data[offset..end]);
+            let (offset, end) = self.range(first, buf.len())?;
+            buf.copy_from_slice(&self.data.lock()[offset..end]);
+            Ok(())
+        }
+
+        fn is_writable(&self) -> bool {
+            true
+        }
+
+        fn write_blocks(&self, first: u64, buf: &[u8]) -> KernelResult<()> {
+            let (offset, end) = self.range(first, buf.len())?;
+            self.data.lock()[offset..end].copy_from_slice(buf);
             Ok(())
         }
     }
@@ -224,6 +297,7 @@ pub(crate) mod test_support {
 mod tests {
     use alloc::sync::Arc;
 
+    use kernel_abi::Errno;
     use kernel_core::KernelError;
 
     use super::test_support::VecBlockDevice;
@@ -261,6 +335,52 @@ mod tests {
         );
         assert_eq!(
             read_sectors(&device, 0, &mut [0u8; 511]),
+            Err(KernelError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn read_only_devices_fail_closed_on_writes() {
+        struct ReadOnly;
+
+        impl BlockDevice for ReadOnly {
+            fn block_size(&self) -> u32 {
+                BLOCK_SIZE
+            }
+
+            fn read_blocks(&self, _first: u64, buf: &mut [u8]) -> KernelResult<()> {
+                buf.fill(0);
+                Ok(())
+            }
+        }
+
+        let device = ReadOnly;
+        assert!(!device.is_writable());
+        assert_eq!(device.flush(), Ok(()));
+        assert_eq!(
+            device.write_blocks(0, &[0u8; 512]),
+            Err(KernelError::Abi(Errno::EROFS))
+        );
+    }
+
+    #[test]
+    fn partition_device_forwards_writes_to_the_parent() {
+        let inner = Arc::new(patterned(512, 16));
+        let device: Arc<dyn BlockDevice> = inner.clone();
+        let partition = PartitionDevice::new(device, 4, 8).unwrap();
+        assert!(partition.is_writable());
+
+        let payload = [0xa5u8; 1024];
+        partition.write_blocks(2, &payload).unwrap();
+        assert_eq!(inner.snapshot(6 * 512, 1024), payload);
+        assert_eq!(partition.flush(), Ok(()));
+
+        assert_eq!(
+            partition.write_blocks(8, &payload),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            partition.write_blocks(0, &[0u8; 513]),
             Err(KernelError::InvalidArgument)
         );
     }

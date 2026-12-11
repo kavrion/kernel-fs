@@ -66,7 +66,8 @@ ignora: no hay números de dispositivo en el VFS. Un nombre existente devuelve
 FIFO devuelve `ENXIO` (lectura/escritura) o `EINVAL` (truncado): el kernel
 intercepta la apertura en `fd/fifo.rs` y comparte un `Pipe` por inodo, como se
 describe en la documentación de `kernel`. Overlay hereda `NotSupported` para
-`mknod` y ext4 queda cortado por el montaje `RDONLY`; solo tmpfs lo implementa.
+`mknod`; ext4 lo hereda también, pero create/mkdir/unlink/rmdir/rename/truncate
+funcionan sobre un montaje read-write. Solo tmpfs implementa `mknod`.
 
 ### Xattrs
 
@@ -275,54 +276,68 @@ los extent headers validan magic, contadores y profundidad.
 `mount_ro(source, superbloque)` parsea, valida y devuelve `NotSupported`.
 `probe(image)` lee el superbloque en el offset 1024. El journal no se reproduce.
 
-### 5.2 Montaje read-only (`ext4_fs.rs`)
+### 5.2 Montaje ext4 (`ext4_fs.rs`)
 
-`kernel-fs` depende de `libs/ext4-ro` por path. El adaptador tiene dos piezas:
+`kernel-fs` depende de `libs/ext4-ro` por path. El adaptador tiene estas piezas:
 
-- `block::BlockDevice`: `block_size() -> u32` y
-  `read_blocks(first, buf) -> KernelResult<()>`; lecturas síncronas, buffer no
-  vacío y múltiplo del tamaño de bloque.
-- `Ext4Device`: envuelve `Arc<dyn BlockDevice>` e implementa el trait
-  homónimo de `ext4-ro`; traduce cualquier error del dispositivo a
-  `ext4_ro::Error::Io`.
+- `block::BlockDevice`: `block_size() -> u32`, `read_blocks(first, buf)` y, de
+  forma opcional, `is_writable()`/`write_blocks()`/`flush()`. Los métodos de
+  escritura tienen default `false`/`EROFS`/no-op, así que los drivers de solo
+  lectura siguen compilando y fallan cerrados.
+- `PartitionDevice` traduce el rango de la partición y reenvía lectura y
+  escritura al dispositivo padre cuando este es escribible.
+- `Ext4Device` envuelve `Arc<dyn BlockDevice>` e implementa `BlockDevice` y
+  `WritableBlockDevice` de `ext4-ro`; cualquier error del bloque se traduce a
+  `ext4_ro::Error::Io` (salvo `NoMemory`/`InvalidArgument`).
 - `Ext4Fs::new(device)`: llama `ext4_ro::Ext4::mount`, valida el inodo raíz
-  (`ino` 2) y guarda el parser y el dispositivo dentro de
-  `Arc<SpinLock<Ext4<Ext4Device>>>`. Copia `block_size`, número de bloques,
-  inodos y libres para `statfs`.
+  (`ino` 2), guarda el parser y el dispositivo dentro de
+  `Arc<SpinLock<Ext4<Ext4Device>>>` y recuerda si el dispositivo es escribible.
 
-`Ext4Inode` guarda el `Arc` del estado, la ruta absoluta, `ino`, `mode`
-(incluye bits de tipo), `size` y `FileType`. Las operaciones son:
+`Ext4Inode` guarda el `Arc` del estado, `writable`, la ruta absoluta dentro del
+sistema de ficheros (`/` es la raíz del montaje), `ino`, `mode` (incluye bits
+de tipo), `size` atómico y `FileType`. Las operaciones son:
 
 | Operación | Implementación |
 |---|---|
-| `ino`/`mode`/`size`/`file_type` | Metadatos capturados al crear el inodo. |
-| `lookup(name)` | `ext4.lookup(ino, name)` y ruta hija `parent/name`; no hay symlink resolution en el VFS. |
+| `ino`/`mode`/`size`/`file_type` | Metadatos capturados al crear el inodo; `size` se actualiza tras `write`/`truncate`. |
+| `lookup(name)` | `ext4.lookup(ino, name)` y ruta hija `parent/name`. |
 | `readdir()` | `ext4.readdir(path)` y mapeo de `DirEntry`/`FileType`. |
-| `read(offset, buf)` | `ext4.inode(ino)` y `ext4.read_at(inode, offset, buf)` bajo el lock del parser. |
-| `write`/`create`/`mkdir`/`unlink`/`rmdir`/`truncate` | `KernelError::Abi(Errno::EROFS)`. |
-| `symlink`/`hard_link`/`take_child`/`put_child`/`mknod`/`set_mode`/`set_owner`/`set_times` | heredan el default `NotSupported` (`ENOSYS`); `set_parent` es no-op. |
+| `read(offset, buf)` | `ext4.inode(ino)` y `ext4.read_at`; para symlinks, `ext4.readlink(path)`. |
+| `write(offset, data)` | Lee el contenido actual, hace splice (rellena huecos con cero) y reescribe con `set_len(0)` + `write_file_data`; O(size). |
+| `create`/`mkdir` | `create_file`/`mkdir` con `CreateOptions` (modo, uid/gid 0, timestamp real). |
+| `unlink`/`rmdir`/`rename` | `unlink`/`rmdir`/`rename` por ruta absoluta interna; `rename` valida `EXDEV` por `fs_id`. |
+| `symlink`/`hard_link` | `symlink` y `hardlink`; el hard link usa `relative_path()` del inodo destino. |
+| `truncate(size)` | `set_len(ino, size, time)` y actualización del tamaño. |
+| `cache_id`/`cache_sharable` | `(fs_id, ino)`; compartible solo en montajes de solo lectura. |
+| `mknod`/`take_child`/`put_child`/`set_mode`/`set_owner`/`set_times` | heredan el default `NotSupported` (`ENOSYS`). |
 | `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr` | heredan el default `EOPNOTSUPP`. |
 
 Los getters `uid`/`gid`/`nlink`/`atime`/`mtime`/`ctime` también heredan los
 defaults (`0/0/1/cero`), así que `stat`/`statx` sobre ext4 siguen mostrando esos
 valores hasta que el adaptador lea los metadatos on-disk. Las rutas de mutación
-nuevas sobre el montaje `RDONLY` se cortan en el kernel con `EROFS` antes de
-llegar al inodo.
+sobre un montaje `RDONLY` se cortan en el VFS con `EROFS` antes de llegar al
+inodo; además, `Ext4Inode` comprueba `writable` como segunda barrera.
 
 El lock del ext4 cubre dispositivo y parser y se toma durante el I/O; el VFS
 no se toca desde los inodos. `Ext4Fs` implementa `FileSystem` con nombre
-`ext4`, `mount` que exige `MountFlags::RDONLY` (si no, `EROFS`) y devuelve la
-raíz ya montada, y `statfs` con `blocks_free = blocks_available = 0`
-(montaje read-only).
+`ext4`; `mount` acepta lectura/escritura solo si el dispositivo es escribible
+(si no, `EROFS`) y devuelve la raíz ya montada; `statfs` lee los contadores
+libres actuales del superbloque (`blocks_free`, `blocks_available`,
+`files_free`).
 
 Los errores de `ext4-ro` se traducen a `KernelError`: `NotFound`,
 `ENOTDIR`, `EISDIR`, `ENAMETOOLONG`, `ELOOP`, `NoMemory`, `NotSupported` para
-features no soportadas y `Corrupted`/`Io` para el resto.
+features no soportadas y `Corrupted`/`Io` para el resto. Los errores de
+escritura añaden `ENOSPC`, `EEXIST`, `EFBIG`, `ENOTEMPTY`, `EMLINK` y `EINVAL`
+(rename inválido).
 
-Limitaciones: sin escritura, journal replay, page cache, xattrs ni ACLs; un
-solo dispositivo por montaje; cada lectura vuelve al disco (sin caché de
-inodos/extents). No implementa las nuevas operaciones de metadatos/enlaces y el
-path walk del VFS no resuelve los symlinks on-disk. El overlay es un driver
+Limitaciones: sin journal replay ni consistencia ante caídas (la librería no
+escribe el journal), sin page cache ni caché de inodos/extents, sin xattrs,
+ACLs ni `mknod`; los directorios htree se rechazan con `NotSupported`; un solo
+dispositivo por montaje; cada lectura vuelve al disco. Las escrituras offset
+son reescrituras completas. El `barrier` del bloque es no-op en virtio-blk
+legacy porque no se negocia `VIRTIO_BLK_F_FLUSH`. El path walk del VFS no
+resuelve los symlinks on-disk al recorrer componentes. El overlay es un driver
 independiente y no envuelve a ext4.
 
 ## 6. btrfs

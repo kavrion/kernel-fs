@@ -169,6 +169,16 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Dynamic character device backing this node, if any.
+    ///
+    /// devtmpfs returns the registered [`crate::char::CharDevice`] for a
+    /// dynamic node. The descriptor layer opens it through
+    /// [`crate::char::CharDevice::open`] so a driver can keep per-file state
+    /// and serve `ioctl`, `poll` and device `mmap` from the descriptor.
+    fn char_device(&self) -> Option<alloc::sync::Arc<dyn crate::char::CharDevice>> {
+        None
+    }
+
     /// Stable filesystem instance identifier, independent of [`Self::cache_id`].
     ///
     /// Used to reject hard links and renames across mounts. Drivers that do

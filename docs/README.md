@@ -56,9 +56,9 @@ Fuera de `docs/`, las referencias primarias son
 | Registrar un dispositivo de bloque o depurar `/dev/vda1` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §devtmpfs y [`03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §límites | `../src/devfs.rs` (`register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`); publicación en `kernel/src/virtio_blk.rs` | `devfs::tests`; `partition-smoke.py` |
 | Montar o escribir en un share 9P2000.L | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §9p | `../src/ninep.rs`, `../src/ninep/proto.rs` y `../src/ninep/inode.rs` (`NinePFs`, `NinePInode`, `NinePChannel`, `Qid`); transporte en `kernel/src/virtio_9p.rs` | `ninep::tests`; `9p-smoke.py` |
 | Exponer un dato nuevo en `/proc` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §procfs | `../src/procfs.rs` (`ProcBackend`, `ProcProcess`); `kernel/src/proc_backend.rs` | `procfs::tests`; `boot-smoke.sh` |
-| Montar un disco ext4 | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4 | `../src/ext4_fs.rs` (`Ext4Fs`); `kernel/src/virtio_blk.rs`, `kernel/src/vfs.rs` | `ext4_fs::tests`, `ext4-smoke.py`, `partition-smoke.py` |
+| Montar un disco ext4 (RO o RW) | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4 | `../src/ext4_fs.rs` (`Ext4Fs`, `Ext4Inode`); `../src/block.rs` (`write_blocks`); `kernel/src/virtio_blk.rs`, `kernel/src/vfs.rs` | `ext4_fs::tests`, `ext4-smoke.py`, `ext4-rw-smoke.py`, `partition-smoke.py` |
 | Parsear una tabla MBR o GPT | `estructura.md` §2; [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §módulos | `../src/partition.rs` (`read_partitions*`) | `partition::tests`; `partition-smoke.py` |
-| Leer una partición como dispositivo | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4; `estructura.md` §2 | `../src/block.rs` (`BlockDevice`, `PartitionDevice`) | `block::tests`; `partition-smoke.py` |
+| Leer o escribir una partición como dispositivo | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4; `estructura.md` §2 | `../src/block.rs` (`BlockDevice`, `write_blocks`, `PartitionDevice`) | `block::tests`; `partition-smoke.py`, `ext4-rw-smoke.py` |
 | Implementar copy-up, whiteouts, hard links, rename o xattrs de overlay | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §overlay | `../src/overlay.rs`, `../src/overlay/copy.rs`, `../src/overlay/links.rs`, `../src/overlay/xattr.rs`, `../src/overlay/tests.rs` | `overlay::tests`; `overlay-smoke.py` |
 | Crear symlinks, hard links, FIFOs, renombrar o cambiar metadatos | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §tmpfs y [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §contrato de Inode | `../src/tmpfs.rs` (`NodeData`, `FileMeta`), `../src/overlay.rs`, `../src/overlay/links.rs`, `../src/vfs.rs` (`Inode`) | `tmpfs::tests`, `overlay::tests`, `vfs::tests`; `fsmeta-smoke.py`, `mknod-smoke.py` y `overlay-smoke.py` |
 | Añadir o depurar xattrs | [`tecnica/02-filesystems.md#xattrs`](tecnica/02-filesystems.md#xattrs) | `../src/vfs.rs` (`get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`), `../src/tmpfs.rs`, `../src/overlay/xattr.rs` | `tmpfs::tests`, `overlay::tests`; `xattrflock-smoke.py` y `overlay-smoke.py` |
@@ -75,20 +75,20 @@ Fuera de `docs/`, las referencias primarias son
 | `vfs` | [`vfs.rs`](../src/vfs.rs) | Traits del VFS, `InodeFile`, registro de montajes, identidad de caché, `cache_sharable`, hook de modificación, getters de metadatos, operaciones de nodo/enlace/metadata y xattrs con defaults | `Inode`, `File`, `FileSystem`, `Mount`, `Vfs`, `InodeFile`, `DirEntry`, `StatFs`, `CacheId`, `next_fs_id`, `set_modify_hook` | 7 |
 | `path` | [`path.rs`](../src/path.rs) | Normalización léxica, join contra `cwd`, split padre/hijo y validación de nombres | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH` | 5 |
 | `mount` | [`mount.rs`](../src/mount.rs) | Flags internos de montaje y punto de montaje con inodo raíz | `MountFlags`, `MountPoint` | 3 |
-| `block` | [`block.rs`](../src/block.rs) | Contrato de dispositivo de bloques síncrono y de solo lectura; vista de partición | `BlockDevice`, `BLOCK_SIZE`, `SECTOR_SIZE`, `PartitionDevice` | 6 |
+| `block` | [`block.rs`](../src/block.rs) | Contrato de dispositivo de bloques síncrono con escritura opcional; vista de partición | `BlockDevice`, `BLOCK_SIZE`, `SECTOR_SIZE`, `PartitionDevice` | 6 |
 | `partition` | [`partition.rs`](../src/partition.rs) | Parser de tabla primaria MBR/GPT con CRC32 y protective MBR | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind` | 13 |
 | `tmpfs` | [`tmpfs.rs`](../src/tmpfs.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado y rename vía take/put | `Tmpfs`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 16 |
 | `cpio_fs` | [`cpio_fs.rs`](../src/cpio_fs.rs) | Vista read-only del initramfs indexada por prefijo; `cache_sharable` | `CpioFs`, `CpioEntrySpec` | 8 |
 | `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs read-only con backend dinámico y árbol estático de fallback | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 9 |
 | `devfs` | [`devfs.rs`](../src/devfs.rs) | devtmpfs con nodos de carácter, callbacks de consola y registro global de dispositivos de bloque | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices` | 10 |
 | `ext4` | [`ext4.rs`](../src/ext4.rs) | Estructuras on-disk de ext4, validación de geometría y sonda | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4` | 7 |
-| `ext4_fs` | [`ext4_fs.rs`](../src/ext4_fs.rs) | Adaptador VFS sobre `libs/ext4-ro`; inodos inmutables `cache_sharable` | `Ext4Fs`, `Ext4Device` | 3 |
+| `ext4_fs` | [`ext4_fs.rs`](../src/ext4_fs.rs) | Adaptador VFS sobre `libs/ext4-ro`: lectura, escritura RW cuando el bloque la soporta, namespace y `statfs` dinámico | `Ext4Fs`, `Ext4Device`, `Ext4Inode` (privado) | 3 |
 | `btrfs` | [`btrfs.rs`](../src/btrfs.rs) | Superbloque btrfs, validación y sonda | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs` | 7 |
 | `ninep` | [`ninep.rs`](../src/ninep.rs), [`ninep/proto.rs`](../src/ninep/proto.rs), [`ninep/inode.rs`](../src/ninep/inode.rs) | Cliente 9P2000.L read-write sobre `NinePChannel`: negociación, fids temporales, walk, read/readdir, getattr, clunk, create/mkdir/mknod/symlink/link/rename/unlink, write/truncate, setattr y mapeo de errores | `NinePFs`, `NinePInode`, `NinePChannel`, `Qid`, `MAX_MSIZE` | 22 |
 | `overlay` | [`overlay.rs`](../src/overlay.rs), [`overlay/copy.rs`](../src/overlay/copy.rs), [`overlay/links.rs`](../src/overlay/links.rs), [`overlay/xattr.rs`](../src/overlay/xattr.rs) | Overlay read/write sobre lower RO y upper RW con whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros | `OverlayFs`, `OverlayConfig`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG` | 39 |
 | `sysfs` | [`sysfs.rs`](../src/sysfs.rs) | Placeholder de sysfs | `SysFs` | 1 |
 
-Total actual: **156 tests de host** en `src/` (los tests de imagen real de
+Total actual: **163 tests de host** en `src/` (los tests de imagen real de
 `ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace).
 
 ## Contratos con el kernel y reglas de dependencia
@@ -107,9 +107,9 @@ Puntos de integración con `kernel`:
   `/mnt` (ext4), `/host` (9p), `/overlay` y las vistas del initramfs en `/usr`,
   `/lib` y `/lib64`; `mount` resuelve `ext4` por nombre con
   `block_device_from_source` y `mount_9p` compone `NinePFs`.
-- `kernel/src/virtio_blk.rs` implementa `BlockDevice` sobre virtio-blk y
-  registra `vda`/`vdaN` en devfs; el adaptador `Ext4Device` lo conecta con
-  `ext4-ro`.
+- `kernel/src/virtio_blk.rs` implementa `BlockDevice` sobre virtio-blk,
+  expone `is_writable`/`write_blocks` con el camino `REQ_OUT` y registra
+  `vda`/`vdaN` en devfs; el adaptador `Ext4Device` lo conecta con `ext4-ro`.
 - `kernel/src/virtio_9p.rs` implementa `NinePChannel` sobre virtio-9p legacy y
   pasa el mount tag a `NinePFs`; el montaje se hace en `/host` con
   `MountFlags::empty`, de modo que el VFS reenvía las mutaciones al share.
@@ -137,15 +137,16 @@ Contratos que no deben romperse:
   `lookup`/`readdir`/`read`, las mutaciones de namespace y datos
   (`create`/`mkdir`/`mknod` REG/FIFO/`unlink`/`rmdir`/`symlink`/`hard_link`/
   `rename`/`write`/`truncate`) y `set_mode`/`set_owner`/`set_times`, pero deja
-  los xattrs en `NotSupported`. cpio, ext4, devfs, procfs y sysfs heredan los
-  defaults salvo las operaciones que ya servían.
+  los xattrs en `NotSupported`. cpio, devfs, procfs y sysfs heredan los
+  defaults; ext4 sirve lectura y, en montajes RW, datos y namespace.
 - `FileSystem::mount(source, flags)` devuelve el inodo raíz de una instancia.
   `MountFlags` es interno del kernel; la traducción desde `MS_*` se hace en
   `kernel/src/vfs.rs`.
-- `BlockDevice`: lecturas síncronas, buffer no vacío y múltiplo del tamaño de
-  bloque; el dispositivo no se escribe. El registro de devfs publica cada
-  dispositivo como `S_IFBLK | 0o660`, exige lecturas alineadas a 512 bytes y
-  devuelve `EROFS`/`EOPNOTSUPP` en escritura.
+- `BlockDevice`: lecturas síncronas y escritura opcional (`is_writable`,
+  `write_blocks` con default `EROFS`, `flush` no-op); buffer no vacío y
+  múltiplo del tamaño de bloque. El registro de devfs publica cada dispositivo
+  como `S_IFBLK | 0o660`; el camino de fichero sobre `/dev` sigue siendo de
+  solo lectura y los filesystems usan la interfaz de bloque directamente.
 - `NinePChannel`: `request(&self, request, response) -> KernelResult<usize>`
   serializa un mensaje y devuelve la respuesta; `NinePFs::new` negocia
   `9P2000.L` y adjunta el `tag` como raíz. Los mensajes malformados se
@@ -154,8 +155,8 @@ Contratos que no deben romperse:
 - `Inode::cache_id`: solo tmpfs, ext4 y CpioFs exponen identidad de caché;
   devfs, procfs, sysfs, overlay y 9p devuelven `None`. Los hard links de tmpfs
   comparten el mismo `cache_id`; los cambios de metadata no invalidan páginas.
-  `Inode::filesystem_id` identifica el montaje aunque no haya caché (9p lo
-  expone) y `Inode::relative_path` permite a los drivers nativos resolver el
+  `Inode::filesystem_id` identifica el montaje aunque no haya caché (9p y
+  ext4 lo exponen) y `Inode::relative_path` permite a los drivers nativos resolver el
   destino de `rename`/`hard_link`.
 - Rename: el kernel delega en `Inode::rename`; el default compone
   `take_child`/`put_child` y `set_parent` sobre el mismo filesystem, y 9p lo
@@ -163,10 +164,10 @@ Contratos que no deben romperse:
   `filesystem_id` y devuelven `EXDEV` fuera del montaje. En overlay el rename de
   ficheros hace copy-up y deja whiteout del nombre anterior; el de directorios
   devuelve `EXDEV`.
-- `Inode::cache_sharable`: `false` por defecto. Solo `CpioInode` y `Ext4Inode`
-  devuelven `true` porque son inmutables. tmpfs, overlay, devfs y procfs no
-  comparten páginas: un tmpfs mutable tendría que invalidar y desmapear los
-  pins de forma atómica, y eso queda para más adelante.
+- `Inode::cache_sharable`: `false` por defecto. `CpioInode` y los `Ext4Inode`
+  de montajes read-only devuelven `true` porque son inmutables; un ext4 RW
+  devuelve `false` hasta que exista invalidación atómica de pins. tmpfs,
+  overlay, devfs y procfs tampoco comparten páginas.
 - `ProcBackend`: métodos baratos y sin bloqueo; cada consulta devuelve una
   instantánea propia.
 - `set_console_io`: instalación única; la segunda llamada devuelve
@@ -207,6 +208,7 @@ Smokes relevantes, desde la raíz del workspace:
 
 ```bash
 python3 repos/kernel-tests/qemu/ext4-smoke.py esp
+python3 repos/kernel-tests/qemu/ext4-rw-smoke.py esp
 python3 repos/kernel-tests/qemu/partition-smoke.py esp
 python3 repos/kernel-tests/qemu/overlay-smoke.py esp
 python3 repos/kernel-tests/qemu/fsmeta-smoke.py esp
@@ -222,6 +224,7 @@ bash repos/kernel-tests/qemu/matrix-smoke.sh
 | Smoke | Qué valida | Requisitos |
 |---|---|---|
 | `ext4-smoke.py` | Imagen ext4 real de 16 MiB, `ls /mnt` y `cat /mnt/hello.txt`; exige `kernel: ext4 mounted` | `mkfs.ext4` |
+| `ext4-rw-smoke.py` | Imagen ext4 real de 16 MiB, remount RW y fixture `ext4rw`: create/write/mkdir/rename/append/truncate/hard link/symlink/unlink/rmdir; el host verifica con `debugfs` y `e2fsck -fn` | `mkfs.ext4`; `debugfs`/`e2fsck` opcionales para los checks de host |
 | `partition-smoke.py` | MBR y GPT de 32 MiB, primera partición montada en `/mnt`; con busybox, `/dev/vda1` como block special file y montaje por fuente en `/mnt2` | `sfdisk`, `sgdisk`, `mkfs.ext4`; busybox opcional para los checks de bloque |
 | `9p-smoke.py` | Virtio-9p legacy y 9P2000.L RW en `/host`: lectura, create/mkdir/symlink/hard link/FIFO/rename/chmod/truncate y verificación del share en el host | QEMU con `virtio-9p-pci`; busybox (`bb` y `bb sh`) |
 | `overlay-smoke.py` | `/overlay`: lower, copy-up con `echo >`, `ln -s`/`readlink`, `chmod`/`chown`/`touch -d`, `setfattr`/`removexattr`, hard links/`nlink`, rename de ficheros y whiteout tras `rm` | `userland/build/busybox` |
@@ -232,8 +235,8 @@ bash repos/kernel-tests/qemu/matrix-smoke.sh
 | `filemap-smoke.py` | `mmap` file-backed sobre tmpfs y el `CpioFs` de `/usr`; pins compartidos con `/proc/meminfo` y `filemap: share ok` si hay `CpioFs` | Imagen con la closure dinámica |
 | `boot-smoke.sh` | Arranque, consola, `/proc` y montajes base | QEMU/OVMF y ESP preparada |
 
-`matrix-smoke.sh` ejecuta ext4 y particiones por defecto (`EXT4=1`,
-`PARTITION=1`), overlay si existe busybox (`OVERLAY=1`), 9p por defecto
+`matrix-smoke.sh` ejecuta ext4 RO/RW y particiones por defecto (`EXT4=1`,
+`EXT4RW=1`, `PARTITION=1`), overlay si existe busybox (`OVERLAY=1`), 9p por defecto
 (`NINEP=1`) y fsmeta, fsat, xattrflock y mknod por defecto (`FSMETA=1`,
 `FSAT=1`, `XATTRFLOCK=1`, `MKNOD=1`); el valor `0` omite cada uno. Los smokes
 viven en `repos/kernel-tests`, no en este repo; no se debe crear un `tests/`
@@ -243,9 +246,11 @@ local.
 
 Límites actuales:
 
-- ext4 es solo lectura: sin escritura, journal replay, xattrs, ACLs ni caché de
-  inodos/extents en el driver. El page cache read-through pertenece a `kernel`
-  y puede compartir sus páginas porque los inodos ext4 RO son inmutables.
+- ext4 ya escribe datos y namespace sobre dispositivos escribibles, pero no
+  reproduce el journal ni garantiza consistencia ante caídas, no soporta
+  xattrs/ACLs/`mknod`, rechaza directorios htree y no tiene caché de
+  inodos/extents. El page cache read-through pertenece a `kernel`; solo los
+  montajes ext4 RO siguen siendo `cache_sharable`.
 - El parser de particiones solo lee tablas primarias: MBR extendido devuelve
   `NotSupported`; GPT limita a 256 entradas de hasta 4096 bytes.
 - devtmpfs mantiene ocho nodos de carácter, `pts/` y el registro global de
@@ -277,8 +282,9 @@ Límites actuales:
 
 Deuda y próximos pasos coherentes con F3:
 
-1. ext4 read/write con journal replay y caché, manteniendo el camino read-only
-   actual y el montaje por fuente.
+1. ext4: journal replay, consistencia ante caídas, caché de inodos/extents,
+   xattrs/ACLs, htree y un primitivo de escritura por bloques que evite la
+   reescritura completa de cada write offset.
 2. 9p RW: ya cubre escritura, creación, enlaces, rename y metadatos (F3.3-c);
    faltan xattrs, `mknod` de char/block/socket y `fsync` desde el VFS. Después,
    virtio-fs. La deuda de servidor TCP y red externa se cubre en
@@ -300,7 +306,7 @@ Deuda y próximos pasos coherentes con F3:
    modelo de dispositivos.
 8. Integración de `xpm`/`xpkg` sobre la superficie local cerrada en F3.1-a,
    F3.1-b y F3.1-c y sobre la escritura real de 9p (F3.3-c), a la espera de
-   ext4 RW y de la deuda de servidor TCP para el transporte de paquetes.
+   la deuda de journal/caché de ext4 RW y de servidor TCP para el transporte de paquetes.
 
 ## Documentos relacionados y mantenimiento
 

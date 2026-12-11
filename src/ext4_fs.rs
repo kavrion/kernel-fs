@@ -1,17 +1,25 @@
-//! Read-only ext4 filesystem adapter for the VFS.
+//! ext4 filesystem adapter for the VFS.
 //!
 //! The on-disk parser lives in the `ext4-ro` library under `libs/ext4-ro`.
-//! This module only adapts a [`BlockDevice`] to the library trait and exposes
-//! the mounted tree as [`Inode`] objects.
+//! This module adapts a [`BlockDevice`] to the library traits and exposes the
+//! mounted tree as [`Inode`] objects. A mount is read-write only when the
+//! block device reports [`BlockDevice::is_writable`]; otherwise every mutating
+//! operation fails with `EROFS`.
 //!
-//! The mount is inherently read-only: every mutating operation returns
-//! `EROFS`. [`Ext4Fs`] guards the parser and its block device with one
-//! `SpinLock`; inode methods never take the global VFS lock, so ext4 I/O is
-//! not performed while the mount table is locked.
+//! [`Ext4Fs`] guards the parser and its block device with one `SpinLock`;
+//! inode methods never take the global VFS lock, so ext4 I/O is not performed
+//! while the mount table is locked.
+//!
+//! The library write API is path-based and owns file data via whole-file
+//! primitives. Offset writes therefore read the current contents, splice the
+//! new bytes and rewrite the file through `set_len(0)` plus
+//! `write_file_data`. This keeps the adapter small at the cost of O(size)
+//! rewrites; a block-mapped write primitive is the documented next step.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_abi::Errno;
 use kernel_abi::types::{Ino, Mode};
@@ -20,10 +28,12 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::block::BlockDevice;
 use crate::mount::MountFlags;
-use crate::vfs::{CacheId, DirEntry, FileSystem, FileType, Inode, InodeRef, StatFs, next_fs_id};
+use crate::vfs::{
+    CacheId, DirEntry, FileSystem, FileType, Inode, InodeRef, StatFs, next_fs_id, notify_modified,
+};
 use ext4_ro::{
-    EXT4_ROOT_INO, Error as Ext4Error, Ext4 as Ext4Reader, FileType as Ext4FileType, MAX_NAME_LEN,
-    MAX_PATH_LEN,
+    CreateOptions, EXT4_ROOT_INO, Error as Ext4Error, Ext4 as Ext4Reader, FileType as Ext4FileType,
+    MAX_NAME_LEN, MAX_PATH_LEN, WritableBlockDevice, WriteError,
 };
 
 /// Adapter that lets [`ext4_ro::Ext4`] read through a kernel block device.
@@ -49,14 +59,36 @@ impl ext4_ro::BlockDevice for Ext4Device {
     }
 }
 
-/// A mounted read-only ext4 filesystem.
+impl WritableBlockDevice for Ext4Device {
+    fn write_blocks(&mut self, first: u64, buf: &[u8]) -> Result<(), Ext4Error> {
+        self.inner
+            .write_blocks(first, buf)
+            .map_err(map_device_error)
+    }
+
+    fn barrier(&mut self) -> Result<(), Ext4Error> {
+        self.inner.flush().map_err(map_device_error)
+    }
+}
+
+/// Map a kernel block-layer error into the `ext4-ro` error vocabulary.
+fn map_device_error(error: KernelError) -> Ext4Error {
+    match error {
+        KernelError::NoMemory => Ext4Error::NoMemory,
+        KernelError::InvalidArgument => Ext4Error::InvalidArgument,
+        _ => Ext4Error::Io,
+    }
+}
+
+/// A mounted ext4 filesystem.
 pub struct Ext4Fs {
     fs_id: u64,
     root: InodeRef,
+    state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
     block_size: u32,
     blocks: u64,
     inodes: u64,
-    free_inodes: u64,
+    writable: bool,
 }
 
 impl Ext4Fs {
@@ -64,8 +96,11 @@ impl Ext4Fs {
     ///
     /// The superblock and group descriptors are validated by `ext4-ro` before
     /// the root inode is materialized. Images that need journal recovery or
-    /// use unsupported features fail with a typed [`KernelError`].
+    /// use unsupported features fail with a typed [`KernelError`]. Write
+    /// support is inherited from the block device and never changes after
+    /// mount.
     pub fn new(device: Arc<dyn BlockDevice>) -> KernelResult<Self> {
+        let writable = device.is_writable();
         let fs_id = next_fs_id();
         let mut filesystem = Ext4Reader::mount(Ext4Device::new(device)).map_err(map_error)?;
         let root_inode = filesystem.inode(EXT4_ROOT_INO).map_err(map_error)?;
@@ -75,21 +110,22 @@ impl Ext4Fs {
         let block_size = filesystem.block_size();
         let blocks = filesystem.superblock().blocks_count();
         let inodes = u64::from(filesystem.superblock().inodes_count);
-        let free_inodes = u64::from(filesystem.superblock().free_inodes_count);
         let state = Arc::new(SpinLock::new(filesystem));
         let root = Arc::new(Ext4Inode::from_inode(
             Arc::clone(&state),
             fs_id,
+            writable,
             String::from("/"),
             &root_inode,
         )) as InodeRef;
         Ok(Self {
             fs_id,
             root,
+            state,
             block_size,
             blocks,
             inodes,
-            free_inodes,
+            writable,
         })
     }
 
@@ -102,6 +138,19 @@ impl Ext4Fs {
     pub fn fs_id(&self) -> u64 {
         self.fs_id
     }
+
+    /// Whether the underlying block device accepts writes.
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+}
+
+/// Reject a read-write mount when the block device is read-only.
+fn check_mount_mode(flags: MountFlags, writable: bool) -> KernelResult<()> {
+    if !flags.contains(MountFlags::RDONLY) && !writable {
+        return Err(KernelError::Abi(Errno::EROFS));
+    }
+    Ok(())
 }
 
 impl FileSystem for Ext4Fs {
@@ -109,38 +158,45 @@ impl FileSystem for Ext4Fs {
         "ext4"
     }
 
-    /// Return the already-mounted root. The driver only accepts a read-only
-    /// mount; the caller still stores [`MountFlags::RDONLY`] in the mount
-    /// point so `Vfs::open` rejects write access before reaching the inode.
+    /// Return the already-mounted root.
+    ///
+    /// A read-write request succeeds only when the block device reports write
+    /// support; the resulting mount flags decide whether the VFS forwards
+    /// mutations. Read-only requests always succeed.
     fn mount(&self, _source: &str, flags: MountFlags) -> KernelResult<InodeRef> {
-        if !flags.contains(MountFlags::RDONLY) {
-            return Err(KernelError::Abi(Errno::EROFS));
-        }
+        check_mount_mode(flags, self.writable)?;
         Ok(Arc::clone(&self.root))
     }
 
     fn statfs(&self) -> KernelResult<StatFs> {
+        let filesystem = self.state.lock();
+        let superblock = filesystem.superblock();
+        let blocks_free = superblock.free_blocks_count();
         Ok(StatFs {
             block_size: self.block_size,
             blocks: self.blocks,
-            // A read-only mount cannot allocate or free blocks.
-            blocks_free: 0,
-            blocks_available: 0,
+            blocks_free,
+            blocks_available: blocks_free,
             files: self.inodes,
-            files_free: self.free_inodes,
+            files_free: u64::from(superblock.free_inodes_count),
             name_len: MAX_NAME_LEN as u32,
         })
     }
 }
 
-/// One VFS inode backed by an ext4 inode number and absolute path.
+/// One VFS inode backed by an ext4 inode number and filesystem path.
+///
+/// `path` is absolute inside the mounted filesystem (`/` is the mount root);
+/// it is exactly what the path-based `ext4-ro` mutation API expects, so the
+/// adapter never needs to strip a VFS mount prefix.
 struct Ext4Inode {
     state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
     fs_id: u64,
+    writable: bool,
     path: String,
     ino: u32,
     mode: u32,
-    size: u64,
+    size: AtomicU64,
     file_type: FileType,
 }
 
@@ -148,6 +204,7 @@ impl Ext4Inode {
     fn from_inode(
         state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
         fs_id: u64,
+        writable: bool,
         path: String,
         inode: &ext4_ro::Inode,
     ) -> Self {
@@ -158,12 +215,36 @@ impl Ext4Inode {
         Self {
             state,
             fs_id,
+            writable,
             path,
             ino: inode.ino,
             mode: u32::from(inode.mode),
-            size: inode.size,
+            size: AtomicU64::new(inode.size),
             file_type,
         }
+    }
+
+    /// Build a VFS inode for a child created or looked up in this directory.
+    fn child(&self, path: String, inode: &ext4_ro::Inode) -> InodeRef {
+        Arc::new(Self::from_inode(
+            Arc::clone(&self.state),
+            self.fs_id,
+            self.writable,
+            path,
+            inode,
+        ))
+    }
+
+    fn require_writable(&self) -> KernelResult<()> {
+        if self.writable {
+            Ok(())
+        } else {
+            Err(KernelError::Abi(Errno::EROFS))
+        }
+    }
+
+    fn modified(&self) {
+        notify_modified((self.fs_id, u64::from(self.ino)));
     }
 }
 
@@ -177,7 +258,7 @@ impl Inode for Ext4Inode {
     }
 
     fn size(&self) -> u64 {
-        self.size
+        self.size.load(Ordering::Relaxed)
     }
 
     fn file_type(&self) -> FileType {
@@ -189,7 +270,13 @@ impl Inode for Ext4Inode {
     }
 
     fn cache_sharable(&self) -> bool {
-        true
+        // A writable mount must keep private copies until mappings can be
+        // invalidated atomically; read-only mounts stay shareable.
+        !self.writable
+    }
+
+    fn relative_path(&self) -> Option<&str> {
+        Some(&self.path)
     }
 
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
@@ -199,12 +286,7 @@ impl Inode for Ext4Inode {
             .lookup(self.ino, name)
             .map_err(map_error)?;
         let path = child_path(&self.path, name);
-        Ok(Arc::new(Ext4Inode::from_inode(
-            Arc::clone(&self.state),
-            self.fs_id,
-            path,
-            &child,
-        )))
+        Ok(self.child(path, &child))
     }
 
     fn readdir(&self) -> KernelResult<Vec<DirEntry>> {
@@ -226,33 +308,203 @@ impl Inode for Ext4Inode {
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
         let mut filesystem = self.state.lock();
+        if self.file_type == FileType::Symlink {
+            let target = filesystem.readlink(&self.path).map_err(map_error)?;
+            return copy_range(&target, offset, buf);
+        }
         let inode = filesystem.inode(self.ino).map_err(map_error)?;
         filesystem.read_at(&inode, offset, buf).map_err(map_error)
     }
 
-    fn write(&self, _offset: u64, _data: &[u8]) -> KernelResult<usize> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn write(&self, offset: u64, data: &[u8]) -> KernelResult<usize> {
+        self.require_writable()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(KernelError::InvalidArgument)?;
+        let time = now_seconds();
+        let mut filesystem = self.state.lock();
+        let inode = filesystem.inode(self.ino).map_err(map_error)?;
+        if !inode.is_regular() {
+            return Err(KernelError::Abi(Errno::EISDIR));
+        }
+        let old_size = inode.size;
+        let new_len = usize::try_from(old_size.max(end)).map_err(|_| KernelError::NoMemory)?;
+        let mut contents = Vec::new();
+        contents
+            .try_reserve_exact(new_len)
+            .map_err(|_| KernelError::NoMemory)?;
+        contents.resize(new_len, 0);
+        if old_size > 0 {
+            let old_len = usize::try_from(old_size).map_err(|_| KernelError::NoMemory)?;
+            let prefix = contents.get_mut(..old_len).ok_or(KernelError::Corrupted)?;
+            filesystem.read_at(&inode, 0, prefix).map_err(map_error)?;
+        }
+        let start = usize::try_from(offset).map_err(|_| KernelError::InvalidArgument)?;
+        let write_end = start
+            .checked_add(data.len())
+            .ok_or(KernelError::InvalidArgument)?;
+        contents
+            .get_mut(start..write_end)
+            .ok_or(KernelError::InvalidArgument)?
+            .copy_from_slice(data);
+        // The library only rewrites empty files, so reuse `set_len(0)` to
+        // release the old map before writing the spliced contents.
+        if old_size > 0 {
+            filesystem
+                .set_len(self.ino, 0, time)
+                .map_err(map_write_error)?;
+        }
+        let updated = filesystem
+            .write_file_data(self.ino, &contents, time)
+            .map_err(map_write_error)?;
+        self.size.store(updated.size, Ordering::Relaxed);
+        drop(filesystem);
+        self.modified();
+        Ok(data.len())
     }
 
-    fn create(&self, _name: &str, _mode: Mode) -> KernelResult<InodeRef> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn create(&self, name: &str, mode: Mode) -> KernelResult<InodeRef> {
+        self.require_writable()?;
+        let path = child_path(&self.path, name);
+        let options = create_options(mode);
+        let inode = self
+            .state
+            .lock()
+            .create_file(&path, &options)
+            .map_err(map_write_error)?;
+        Ok(self.child(path, &inode))
     }
 
-    fn mkdir(&self, _name: &str, _mode: Mode) -> KernelResult<InodeRef> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn mkdir(&self, name: &str, mode: Mode) -> KernelResult<InodeRef> {
+        self.require_writable()?;
+        let path = child_path(&self.path, name);
+        let options = create_options(mode);
+        let inode = self
+            .state
+            .lock()
+            .mkdir(&path, &options)
+            .map_err(map_write_error)?;
+        Ok(self.child(path, &inode))
     }
 
-    fn unlink(&self, _name: &str) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn unlink(&self, name: &str) -> KernelResult<()> {
+        self.require_writable()?;
+        let path = child_path(&self.path, name);
+        let time = now_seconds();
+        self.state
+            .lock()
+            .unlink(&path, time)
+            .map_err(map_write_error)?;
+        self.modified();
+        Ok(())
     }
 
-    fn rmdir(&self, _name: &str) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn rmdir(&self, name: &str) -> KernelResult<()> {
+        self.require_writable()?;
+        let path = child_path(&self.path, name);
+        let time = now_seconds();
+        self.state
+            .lock()
+            .rmdir(&path, time)
+            .map_err(map_write_error)?;
+        self.modified();
+        Ok(())
     }
 
-    fn truncate(&self, _size: u64) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn symlink(&self, name: &str, target: &str) -> KernelResult<InodeRef> {
+        self.require_writable()?;
+        let path = child_path(&self.path, name);
+        let options = create_options(Mode::new(0o777));
+        let inode = self
+            .state
+            .lock()
+            .symlink(&path, target, &options)
+            .map_err(map_write_error)?;
+        Ok(self.child(path, &inode))
     }
+
+    fn hard_link(&self, name: &str, target: &InodeRef) -> KernelResult<()> {
+        self.require_writable()?;
+        if target.filesystem_id() != Some(self.fs_id) {
+            return Err(KernelError::Abi(Errno::EXDEV));
+        }
+        let existing = target
+            .relative_path()
+            .ok_or(KernelError::Abi(Errno::EXDEV))?;
+        let new_path = child_path(&self.path, name);
+        let time = now_seconds();
+        self.state
+            .lock()
+            .hardlink(existing, &new_path, time)
+            .map_err(map_write_error)?;
+        self.modified();
+        Ok(())
+    }
+
+    fn rename(&self, old_name: &str, new_parent: &InodeRef, new_name: &str) -> KernelResult<()> {
+        self.require_writable()?;
+        if new_parent.filesystem_id() != Some(self.fs_id) {
+            return Err(KernelError::Abi(Errno::EXDEV));
+        }
+        let new_directory = new_parent
+            .relative_path()
+            .ok_or(KernelError::Abi(Errno::EXDEV))?;
+        let old_path = child_path(&self.path, old_name);
+        let new_path = child_path(new_directory, new_name);
+        let time = now_seconds();
+        self.state
+            .lock()
+            .rename(&old_path, &new_path, time)
+            .map_err(map_write_error)?;
+        self.modified();
+        Ok(())
+    }
+
+    fn truncate(&self, size: u64) -> KernelResult<()> {
+        self.require_writable()?;
+        let time = now_seconds();
+        let updated = self
+            .state
+            .lock()
+            .set_len(self.ino, size, time)
+            .map_err(map_write_error)?;
+        self.size.store(updated.size, Ordering::Relaxed);
+        self.modified();
+        Ok(())
+    }
+}
+
+/// Current wall-clock time truncated to ext4's second-resolution timestamps.
+fn now_seconds() -> u32 {
+    let epoch = kernel_core::time::realtime_epoch();
+    u32::try_from(epoch.max(0)).unwrap_or(u32::MAX)
+}
+
+/// Build library creation options from a VFS mode.
+fn create_options(mode: Mode) -> CreateOptions {
+    CreateOptions {
+        mode: (mode.get() & 0o7777) as u16,
+        uid: 0,
+        gid: 0,
+        time: now_seconds(),
+    }
+}
+
+/// Copy an in-memory symlink target into a caller buffer.
+fn copy_range(source: &[u8], offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
+    if buf.is_empty() || offset >= source.len() as u64 {
+        return Ok(0);
+    }
+    let start = usize::try_from(offset).map_err(|_| KernelError::InvalidArgument)?;
+    let count = (source.len() - start).min(buf.len());
+    let end = start.checked_add(count).ok_or(KernelError::Corrupted)?;
+    let src = source.get(start..end).ok_or(KernelError::Corrupted)?;
+    let dst = buf.get_mut(..count).ok_or(KernelError::Corrupted)?;
+    dst.copy_from_slice(src);
+    Ok(count)
 }
 
 fn child_path(parent: &str, name: &str) -> String {
@@ -308,61 +560,19 @@ fn map_error(error: Ext4Error) -> KernelError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::sync::atomic::{AtomicU32, Ordering};
-
-    #[derive(Default)]
-    struct ZeroDevice {
-        reads: AtomicU32,
-    }
-
-    impl BlockDevice for ZeroDevice {
-        fn block_size(&self) -> u32 {
-            crate::block::BLOCK_SIZE
-        }
-
-        fn read_blocks(&self, _first: u64, buf: &mut [u8]) -> KernelResult<()> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            buf.fill(0);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn device_adapter_forwards_block_size_and_reads() {
-        let inner = Arc::new(ZeroDevice::default());
-        let mut device = Ext4Device::new(inner.clone());
-        assert_eq!(ext4_ro::BlockDevice::block_size(&device), 512);
-        let mut buffer = [0xffu8; 1024];
-        assert!(ext4_ro::BlockDevice::read_blocks(&mut device, 2, &mut buffer).is_ok());
-        assert_eq!(buffer, [0u8; 1024]);
-        assert_eq!(inner.reads.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn non_ext4_device_fails_mount_with_typed_error() {
-        let device: Arc<dyn BlockDevice> = Arc::new(ZeroDevice::default());
-        assert_eq!(Ext4Fs::new(device).err().unwrap(), KernelError::Corrupted);
-    }
-
-    #[test]
-    fn ext4_errors_map_to_kernel_errors() {
-        assert_eq!(map_error(Ext4Error::NotFound), KernelError::NotFound);
-        assert_eq!(
-            map_error(Ext4Error::NotADirectory),
-            KernelError::Abi(Errno::ENOTDIR)
-        );
-        assert_eq!(
-            map_error(Ext4Error::NotAFile),
-            KernelError::Abi(Errno::EISDIR)
-        );
-        assert_eq!(
-            map_error(Ext4Error::UnsupportedFeature),
-            KernelError::NotSupported
-        );
-        assert_eq!(map_error(Ext4Error::BadMagic), KernelError::Corrupted);
-        assert_eq!(map_error(Ext4Error::NoMemory), KernelError::NoMemory);
+/// Map a mutating-operation error to the closest `errno`.
+fn map_write_error(error: WriteError) -> KernelError {
+    match error {
+        WriteError::Filesystem(inner) => map_error(inner),
+        WriteError::NoSpace => KernelError::Abi(Errno::ENOSPC),
+        WriteError::AlreadyExists => KernelError::AlreadyExists,
+        WriteError::FileTooLarge => KernelError::Abi(Errno::EFBIG),
+        WriteError::NotEmpty => KernelError::Abi(Errno::ENOTEMPTY),
+        WriteError::IsADirectory => KernelError::Abi(Errno::EISDIR),
+        WriteError::TooManyLinks => KernelError::Abi(Errno::EMLINK),
+        WriteError::InvalidRename => KernelError::Abi(Errno::EINVAL),
     }
 }
+
+#[cfg(test)]
+mod tests;

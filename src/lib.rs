@@ -11,7 +11,8 @@
 //! - a read-only view over the boot cpio archive ([`cpio_fs`]);
 //! - a static devtmpfs with character devices and console callbacks
 //!   ([`devfs`]);
-//! - a read-only ext4 mount over any [`block::BlockDevice`] ([`ext4_fs`]);
+//! - ext4 RO/RW over any [`block::BlockDevice`] ([`ext4_fs`]); RW needs a
+//!   writable device and has no journal yet;
 //! - MBR/GPT partition parsing and a partition-scoped block device
 //!   ([`partition`], [`PartitionDevice`]);
 //! - ext4/btrfs superblock probes that fail with `NotSupported` after magic
@@ -27,6 +28,7 @@ extern crate alloc;
 
 pub mod block;
 pub mod btrfs;
+pub mod char;
 pub mod cpio_fs;
 pub mod devfs;
 pub mod ext4;
@@ -43,6 +45,7 @@ pub mod vfs;
 
 pub use block::{BlockDevice, PartitionDevice, SECTOR_SIZE};
 pub use btrfs::Btrfs;
+pub use char::{CharDevice, CharDeviceEntry, CharDirEntry, DeviceMapping};
 pub use cpio_fs::{CpioEntrySpec, CpioFs};
 pub use devfs::DevFs;
 pub use ext4::Ext4;

@@ -3,11 +3,11 @@
 **Versión:** 0.11 · **Fecha:** 2026-12-10 · **Estado:** VFS, paths, montajes,
 tmpfs con metadatos/enlaces locales (symlink, hard links, rename, chmod/chown/
 utimensat), xattrs `user.*` y `mknod` de ficheros/FIFOs, CpioFs, procfs,
-devtmpfs con registro global de bloques, ext4 read-only, 9P2000.L read-write y
+devtmpfs con registro global de bloques, ext4 read-only/read-write, 9P2000.L read-write y
 overlay read/write con symlinks, hard links, rename de ficheros y copy-up de
 datos/metadatos/xattrs implementados (F3.1-a/F3.1-b/F3.1-c, F3.3-a/F3.3-b/
-F3.3-c); btrfs en sonda; ext4 conserva los defaults del trait `Inode`;
-identidad de caché, hook de invalidación y política `cache_sharable`; 156 tests
+F3.3-c); btrfs en sonda; ext4 implementa datos y namespace RW sobre bloques escribibles;
+identidad de caché, hook de invalidación y política `cache_sharable`; 163 tests
 de host.
 
 El detalle está dividido por dominio. Este archivo solo indexa; no repite
@@ -18,8 +18,8 @@ contratos ni tablas de operaciones.
 | Archivo | Contenido | Cuándo usarlo |
 |---|---|---|
 | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) | Arquitectura, mapa de módulos, contrato de `Inode` (metadatos/enlaces/xattrs/`mknod`), identidad de caché e invalidación, CpioFs, resolución de paths y montajes. | Para consumir el VFS, añadir un filesystem o depurar un path o un montaje. |
-| [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | tmpfs (symlinks, hard links, FIFOs, metadatos, rename y xattrs), procfs, devtmpfs (nodos de carácter y registro de bloque), overlay (modelo, operaciones, xattrs y límites), ext4 read-only, btrfs y 9P2000.L read-write. | Para entender o modificar el comportamiento de un driver concreto. |
-| [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) | Contrato de errores, suite de host (156 tests) y limitaciones/próximos pasos. | Para validar un cambio, revisar deuda o planificar F3. |
+| [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | tmpfs (symlinks, hard links, FIFOs, metadatos, rename y xattrs), procfs, devtmpfs (nodos de carácter y registro de bloque), overlay (modelo, operaciones, xattrs y límites), ext4 RO/RW, btrfs y 9P2000.L read-write. | Para entender o modificar el comportamiento de un driver concreto. |
+| [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) | Contrato de errores, suite de host (163 tests) y limitaciones/próximos pasos. | Para validar un cambio, revisar deuda o planificar F3. |
 
 ## Regla de lectura
 
