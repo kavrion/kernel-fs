@@ -332,4 +332,4 @@ Al cambiar este repo:
 5. Verifica que los enlaces relativos a `../src/` siguen existiendo y que no se
    introducen rutas locales ni dependencias nuevas.
 
-Licencia: GPL-3.0-or-later. Copyright (C) 2026 xscriptor.
+Licencia: doble GPL-3.0-or-later o comercial Kavrion - X - Xscriptor. Copyright (C) 2026 Kavrion - X - Xscriptor.
