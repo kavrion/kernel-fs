@@ -21,7 +21,7 @@ Rutas de lectura recomendadas:
 
 | Perfil | Orden |
 |---|---|
-| Consumir la API desde `kernel` | `../README.md` → `tecnica/01-arquitectura-y-vfs.md` y `tecnica/02-filesystems.md` → `../src/vfs.rs` |
+| Consumir la API desde `kernel` | [`02-interfaz-publica.md`](02-interfaz-publica.md) → `tecnica/01-arquitectura-y-vfs.md` y `tecnica/02-filesystems.md` → `../src/vfs.rs` |
 | Añadir un filesystem | `estructura.md` §4 → `tecnica/01-arquitectura-y-vfs.md` §arquitectura/§montajes → tests del módulo |
 | Depurar un montaje o un path | `tecnica/01-arquitectura-y-vfs.md` §paths/§montajes → `../src/vfs.rs`, `../src/path.rs` |
 | Revisar límites y deuda | `tecnica/03-errores-tests-limites.md` → `estructura.md` §6-§7 |
@@ -33,7 +33,7 @@ en inglés, sin `unsafe` en el crate y sin crates externos.
 
 | Documento | Propósito | Contenido | Cuándo usarlo | Secciones clave |
 |---|---|---|---|---|
-| [`../README.md`](../README.md) | Resumen del crate | Propósito, capa, interfaz pública, estado, comandos y próximos pasos | Primera toma de contacto o para consultar la API exportada | Interfaz pública, Estado, Cómo probar |
+| [`../README.md`](../README.md) | Índice del repositorio | Enlaces a las páginas de `docs/` | Primera lectura | Enlaces |
 | [`tecnica.md`](tecnica.md) | Índice técnico | Tabla de dominios y regla de lectura | Para elegir el documento de detalle | Documentos, Regla de lectura |
 | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) | Arquitectura y VFS | Arquitectura, módulos, identidad de caché/invalidación, CpioFs, paths y montajes | Para consumir el VFS o depurar paths y montajes | Arquitectura, Identidad de caché, Paths, Montajes |
 | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | Drivers de filesystem | tmpfs, procfs, devtmpfs (incluido el registro de bloque), overlay, ext4, btrfs y 9p RW | Antes de consumir o modificar un driver | tmpfs, procfs, devtmpfs, overlay, ext4, 9p |
@@ -44,6 +44,19 @@ en inglés, sin `unsafe` en el crate y sin crates externos.
 Fuera de `docs/`, las referencias primarias son
 [`../src/lib.rs`](../src/lib.rs) (re-exports y límites del crate),
 [`../Cargo.toml`](../Cargo.toml) (dependencias) y los módulos de `../src/`.
+
+## Páginas del README raíz
+
+El README raíz es un índice breve. El contenido que alojaba está en:
+
+| Página | Contenido |
+|---|---|
+| [`01-proposito.md`](01-proposito.md) | Propósito, capa y dependencias del crate. |
+| [`02-interfaz-publica.md`](02-interfaz-publica.md) | API pública por módulo: VFS, paths, drivers, bloque y dispositivo. |
+| [`03-estado.md`](03-estado.md) | Estado por bloques F3/F4 y límites conocidos. |
+| [`04-build-y-testing.md`](04-build-y-testing.md) | Comandos de test y comprobación. |
+| [`05-roadmap.md`](05-roadmap.md) | Próximos pasos de filesystems, VFS y devtmpfs. |
+| [`06-licencia-y-referencias.md`](06-licencia-y-referencias.md) | Documentación relacionada, licencia y workspace. |
 
 ## Mapa orientado a tareas
 
@@ -310,7 +323,7 @@ Deuda y próximos pasos coherentes con F3:
 
 ## Documentos relacionados y mantenimiento
 
-- [`../README.md`](../README.md): resumen del crate y comandos rápidos.
+- [`../README.md`](../README.md): índice del repositorio y enlaces a `docs/`.
 - [`tecnica.md`](tecnica.md): índice de los dominios técnicos.
 - [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md),
   [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) y
