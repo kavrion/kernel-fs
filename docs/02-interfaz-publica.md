@@ -1,0 +1,107 @@
+# Interfaz pública
+
+Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) y
+[`tecnica/02-filesystems.md`](tecnica/02-filesystems.md).
+
+- `vfs`: traits `Inode`, `File`, `FileSystem` y `Mount`; `InodeFile`; `Vfs`
+  (registro de montajes, `mount`, `mount_fs`, `umount`, `resolve`,
+  `resolve_relative`, `mount_snapshot`, `open`, `create`, `mkdir`, `unlink`,
+  `rmdir`, `parent`), `walk_mount`; `DirEntry`, `FileType`, `StatFs` y
+  constantes `S_IF*`. `Inode` expone getters `uid`/`gid`/`nlink`/`atime`/
+  `mtime`/`ctime`, operaciones `mknod`, `symlink`, `hard_link`, `take_child`,
+  `put_child`, `set_parent`, `rename` (default take/put; 9p usa `Trenameat`),
+  `materialize_upper`, `add_link`, `drop_link`, `set_mode`, `set_owner` y
+  `set_times`, identidad `cache_id`/`cache_sharable`/`filesystem_id`/
+  `relative_path`, y xattrs
+  `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`, todos con defaults
+  seguros para drivers read-only (`NotSupported` o `EOPNOTSUPP`).
+- `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name` y límites
+  (`MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`).
+- `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...) y `MountPoint`.
+- `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, symlinks y FIFOs;
+  lectura, escritura, truncado, `lookup`, `readdir`, `unlink`, `rmdir`,
+  `mknod` (`S_IFREG` vacío y `S_IFIFO`; char/block/socket `EOPNOTSUPP`),
+  `symlink`/`readlink`, hard links con `nlink`, `take_child`/`put_child` para
+  rename, metadatos mutables (`chmod`, `chown`, `set_times`) y xattrs
+  `user.*` (nombre <= 255 bytes, valor/lista <= 64 KiB, presupuesto de 64 KiB
+  por inodo y flags `CREATE`/`REPLACE`).
+- `cpio_fs`: `CpioFs` read-only sobre una lista de `CpioEntrySpec` ya parseadas
+  del initramfs; indexa un prefijo (`usr`, `lib`, `lib64`) y expone inodos con
+  `lookup`/`readdir`/`read` sin copiar los datos.
+- Identidad de caché: `Inode::cache_id() -> Option<(u64, u64)>`,
+  `Inode::cache_sharable() -> bool` (por defecto `false`), `next_fs_id` y
+  `set_modify_hook`/`notify_modified` para invalidar el page cache de tmpfs.
+  `Inode::filesystem_id()` identifica el montaje sin caché (9p lo expone) y
+  `Inode::relative_path()` permite a los drivers nativos resolver el destino de
+  `rename`/`hard_link`. Solo `CpioInode` y `Ext4Inode` devuelven `true`; tmpfs,
+  overlay, devfs, procfs y 9p conservan copias privadas. La política es compartir
+  únicamente inodos inmutables: tmpfs tendría que invalidar y desmapear pins de
+  forma atómica y queda para más adelante.
+- `block`: trait `BlockDevice` (`block_size`, `read_blocks` y, opcional,
+  `write_blocks`/`is_writable`/`flush`) para dispositivos de bloques
+  síncronos; `BLOCK_SIZE = 512` y `PartitionDevice` (vista de una partición,
+  con escritura reenviada si el dispositivo la soporta).
+- `partition`: parser MBR/GPT (`read_partitions`, `read_partitions_with_capacity`),
+  CRC32 IEEE, protective MBR y `Partition { index, start_lba, sectors, kind }`.
+- `ext4`: estructuras on-disk (`Ext4Superblock`, `Ext4Inode`,
+  `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`) y sonda `probe`/
+  `mount_ro` (valida magic y devuelve `NotSupported`).
+- `ext4_fs`: `Ext4Fs` (monta `ext4_ro::Ext4` sobre un `Arc<dyn BlockDevice>`)
+  y `Ext4Device` (adaptador al trait de `ext4-ro`, incluido
+  `WritableBlockDevice`). Expone la raíz como `InodeRef`, `lookup`/`readdir`/
+  `read` y, si el bloque es escribible, `write/create/mkdir/unlink/rmdir/
+  rename/symlink/link/truncate`. El montaje de arranque sigue siendo RO; el RW
+  es explícito. Sin journal ni htree (ADR-0019).
+- `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
+  `NotSupported`).
+- `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L read-write
+  sobre un `NinePChannel` inyectable, dividido en `ninep.rs` (fachada),
+  `ninep/proto.rs` (mensajes, reader/writer y fids temporales) y
+  `ninep/inode.rs`. Negocia `msize` hasta 8192, adjunta la raíz con `Tattach`
+  y resuelve `Twalk`/`Tlopen`/`Tread`/`Treaddir`/`Tgetattr`/`Tclunk` además de
+  `Tlcreate`, `Tsymlink`, `Tmknod`, `Treadlink`, `Tsetattr`, `Tfsync`, `Tlink`,
+  `Tmkdir`, `Trenameat`, `Tunlinkat` y `Twrite` (troceado a `msize - 23`);
+  `readdir` usa offsets y los errores `Rlerror` se mapean a errno. `NinePInode`
+  implementa create/mkdir/mknod (REG/FIFO)/unlink/rmdir/symlink/hard_link/
+  rename/write/truncate/set_mode/set_owner/set_times; los xattrs devuelven
+  `NotSupported` y `cache_id` sigue siendo `None`.
+- `procfs`: `ProcFs` read-only con backend dinámico inyectable (`ProcBackend`):
+  `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
+  `/proc/<pid>/{stat,status,cmdline,maps,exe,fd}`, alias `/proc/self`; mantiene
+  un árbol estático de fallback si no hay backend.
+- `char`: contrato mínimo y object-safe `CharDevice`
+  (`read`/`write`/`ioctl`/`poll`/`mmap`/`open`/`is_tty`) y `DeviceMapping`
+  (`len`, `page_physical`, `retain`, `release`) para memoria de dispositivo
+  compartida con VMAs. El registro global acepta nombres anidados
+  (`dri/card0`), crea y retira directorios intermedios y asigna inodos
+  estables; los tokens de `register_device_mapping`/`retain_device_mapping`/
+  `release_device_mapping` cuentan páginas por VMA y por copia de `fork`.
+  También expone `CharDirEntry` para `readdir`. `Inode::char_device()` es el
+  enlace entre devtmpfs y la capa de descriptores.
+- `devfs`: `DevFs`, devtmpfs con nodos de carácter fijos (`null`, `zero`,
+  `full`, `random`, `urandom`, `console`, `tty`, `ptmx`) y el directorio
+  `pts/`; `set_console_io` conecta la consola y `FileSystem::mount` construye
+  ese árbol. Los dispositivos de bloque viven en un registro global
+  independiente del montaje: `register_block_device`, `unregister_block_device`,
+  `block_device`, `block_device_names` y `reset_block_devices` publican nodos
+  `S_IFBLK | 0o660` en `/dev` con lectura alineada a 512 bytes, `EROFS` en
+  escritura/truncado y `readdir` dinámico. Los nodos de carácter dinámicos
+  (`register_char_device`, `unregister_char_device`, `char_device`,
+  `char_device_names`, `reset_char_devices`) son `S_IFCHR | 0o600`, admiten
+  nombres con `/` y aparecen/desaparecen en caliente en `lookup` y `readdir`.
+  La apertura real de `/dev/ptmx` y `/dev/pts/N` la intercepta `kernel` para
+  crear pares PTY; `/dev/dri/card0` también la intercepta para crear el
+  `DrmFile` por descriptor.
+- `overlay`: `OverlayFs::new(lower, upper, work)` monta un overlay read/write
+  sobre dos `InodeRef` de directorio; `lookup`/`read` leen upper y caen a lower,
+  `create`/`mkdir`/`write`/`truncate` escriben en upper con copy-up, `unlink`/
+  `rmdir` crean whiteouts `.wh.<name>`, y `readdir` fusiona ambas capas.
+  `symlink`, `hard_link`, `take_child`/`put_child` (rename de ficheros),
+  `set_mode`/`set_owner`/`set_times` y xattrs usan copy-up preservando datos,
+  metadatos y xattrs del lower; `materialize_upper` expone el backing superior
+  para los enlaces. El rename de directorios devuelve `EXDEV`, los alias lower
+  que nunca se copiaron no se unifican y el workdir se valida pero no se usa.
+  La implementación se divide en `overlay.rs`, `overlay/copy.rs`,
+  `overlay/links.rs` y `overlay/xattr.rs`. `OverlayConfig` conserva el triple
+  textual lower/upper/work para el futuro parser de datos de montaje.
+- `sysfs`: placeholder que devuelve `NotSupported`.
