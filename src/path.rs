@@ -112,6 +112,39 @@ pub fn resolve_at(cwd: &str, path: &str) -> KernelResult<String> {
     normalize(&combined)
 }
 
+/// Join a relative `path` onto an absolute `cwd` without collapsing the
+/// `..` components of `path`.
+///
+/// Unlike [`resolve_at`], this keeps the caller's components intact so the
+/// symlink-aware walker can apply POSIX `..` semantics after following a
+/// link. The `cwd` itself is normalized lexically.
+pub fn join_raw(cwd: &str, path: &str) -> KernelResult<String> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if path.len() > MAX_PATH_LEN {
+        return Err(KernelError::Abi(Errno::ENAMETOOLONG));
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if is_absolute(path) {
+        return Ok(String::from(path));
+    }
+    if !is_absolute(cwd) {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    let base = normalize(cwd)?;
+    let mut out = String::with_capacity(base.len() + path.len() + 1);
+    out.push_str(&base);
+    if base != "/" {
+        out.push('/');
+    }
+    out.push_str(path);
+    Ok(out)
+}
+
 /// Split a normalized, absolute path into `(parent, name)`.
 ///
 /// `/` and paths with a trailing slash are rejected.

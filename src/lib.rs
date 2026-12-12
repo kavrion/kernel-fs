@@ -11,16 +11,17 @@
 //! - a read-only view over the boot cpio archive ([`cpio_fs`]);
 //! - a static devtmpfs with character devices and console callbacks
 //!   ([`devfs`]);
+//! - a minimal `devpts` view over the native PTY layer ([`devpts`]);
 //! - ext4 RO/RW over any [`block::BlockDevice`] ([`ext4_fs`]); RW needs a
 //!   writable device and has no journal yet;
 //! - MBR/GPT partition parsing and a partition-scoped block device
 //!   ([`partition`], [`PartitionDevice`]);
 //! - ext4/btrfs superblock probes that fail with `NotSupported` after magic
 //!   checks ([`ext4`], [`btrfs`]);
-//! - a static read-only procfs ([`procfs`]);
+//! - a read-only procfs backed by a kernel snapshot ([`procfs`]);
 //! - a read/write overlay with whiteouts and copy-up ([`overlay`]);
 //! - a read-write 9P2000.L client over [`ninep::NinePChannel`] ([`ninep`]);
-//! - a sysfs placeholder ([`sysfs`]).
+//! - a minimal read-only sysfs for `class/tty` ([`sysfs`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -31,6 +32,7 @@ pub mod btrfs;
 pub mod char;
 pub mod cpio_fs;
 pub mod devfs;
+pub mod devpts;
 pub mod ext4;
 pub mod ext4_fs;
 pub mod mount;
@@ -48,6 +50,7 @@ pub use btrfs::Btrfs;
 pub use char::{CharDevice, CharDeviceEntry, CharDirEntry, DeviceMapping};
 pub use cpio_fs::{CpioEntrySpec, CpioFs};
 pub use devfs::DevFs;
+pub use devpts::DevPtsFs;
 pub use ext4::Ext4;
 pub use ext4_fs::{Ext4Device, Ext4Fs};
 pub use mount::{MountFlags, MountPoint};

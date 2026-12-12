@@ -39,7 +39,23 @@ const VERSION: &[u8] = b"Linux version 0.1.0 (kavrion) #1\n";
 /// Fixed `cmdline` fallback contents.
 const CMDLINE: &[u8] = b"init\n";
 /// Fixed `filesystems` contents.
-const FILESYSTEMS: &[u8] = b"nodev\tproc\nnodev\ttmpfs\n";
+const FILESYSTEMS: &[u8] = b"nodev\tproc\n\
+nodev\tsysfs\n\
+nodev\ttmpfs\n\
+nodev\tdevtmpfs\n\
+nodev\tdevpts\n\
+nodev\toverlay\n\
+nodev\tcpio\n\
+ext4\n";
+/// Fixed `mountinfo` fallback contents.
+const MOUNTINFO: &[u8] = b"1 1 0:1 / / rw - tmpfs tmpfs rw\n";
+/// Fixed `cgroup` fallback contents (unified hierarchy).
+const CGROUP: &[u8] = b"0::/\n";
+/// Fixed `devices` fallback contents.
+const DEVICES: &[u8] =
+    b"Character devices:\n  1 mem\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n\nBlock devices:\n";
+/// Fixed `partitions` fallback header.
+const PARTITIONS: &[u8] = b"major minor  #blocks  name\n";
 /// Fixed `uptime` fallback contents (idle seconds, total seconds).
 const UPTIME: &[u8] = b"0.00 0.00\n";
 /// Fixed `meminfo` fallback contents.
@@ -121,6 +137,22 @@ pub trait ProcBackend: Send + Sync {
     fn filesystems(&self) -> Vec<u8> {
         FILESYSTEMS.to_vec()
     }
+    /// Text for `/proc/self/mountinfo`; the default mirrors [`Self::mounts`].
+    fn mountinfo(&self) -> Vec<u8> {
+        self.mounts()
+    }
+    /// Text for `/proc/self/cgroup`; the default reports one unified root.
+    fn cgroup(&self) -> Vec<u8> {
+        CGROUP.to_vec()
+    }
+    /// Text for `/proc/devices`; the default lists the fixed character nodes.
+    fn devices(&self) -> Vec<u8> {
+        DEVICES.to_vec()
+    }
+    /// Text for `/proc/partitions`; the default only emits the header.
+    fn partitions(&self) -> Vec<u8> {
+        PARTITIONS.to_vec()
+    }
     /// PIDs currently present in the process table.
     fn process_ids(&self) -> Vec<u64>;
 
@@ -165,16 +197,20 @@ enum StaticFile {
     Cmdline,
     Filesystems,
     Mounts,
+    Devices,
+    Partitions,
 }
 
 impl StaticFile {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Uptime,
         Self::Meminfo,
         Self::Version,
         Self::Cmdline,
         Self::Filesystems,
         Self::Mounts,
+        Self::Devices,
+        Self::Partitions,
     ];
 
     fn from_name(name: &str) -> Option<Self> {
@@ -185,6 +221,8 @@ impl StaticFile {
             "cmdline" => Some(Self::Cmdline),
             "filesystems" => Some(Self::Filesystems),
             "mounts" => Some(Self::Mounts),
+            "devices" => Some(Self::Devices),
+            "partitions" => Some(Self::Partitions),
             _ => None,
         }
     }
@@ -196,6 +234,8 @@ impl StaticFile {
             Self::Cmdline => "cmdline",
             Self::Filesystems => "filesystems",
             Self::Mounts => "mounts",
+            Self::Devices => "devices",
+            Self::Partitions => "partitions",
         }
     }
     fn index(self) -> u64 {
@@ -215,6 +255,8 @@ impl StaticFile {
             Self::Cmdline => CMDLINE,
             Self::Filesystems => FILESYSTEMS,
             Self::Mounts => MOUNTS,
+            Self::Devices => DEVICES,
+            Self::Partitions => PARTITIONS,
         }
     }
     fn content(self) -> Vec<u8> {
@@ -228,6 +270,8 @@ impl StaticFile {
             Self::Cmdline => backend.cmdline(),
             Self::Filesystems => backend.filesystems(),
             Self::Mounts => backend.mounts(),
+            Self::Devices => backend.devices(),
+            Self::Partitions => backend.partitions(),
         }
     }
 }
@@ -238,6 +282,8 @@ enum ProcessFile {
     Status,
     Cmdline,
     Maps,
+    Mountinfo,
+    Cgroup,
 }
 
 impl ProcessFile {
@@ -247,6 +293,8 @@ impl ProcessFile {
             Self::Status => "status",
             Self::Cmdline => "cmdline",
             Self::Maps => "maps",
+            Self::Mountinfo => "mountinfo",
+            Self::Cgroup => "cgroup",
         }
     }
     fn offset(self) -> u64 {
@@ -255,6 +303,8 @@ impl ProcessFile {
             Self::Status => 2,
             Self::Cmdline => 3,
             Self::Maps => 4,
+            Self::Mountinfo => 5,
+            Self::Cgroup => 6,
         }
     }
 }
@@ -511,6 +561,14 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
                     pid,
                     file: ProcessFile::Maps,
                 },
+                "mountinfo" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::Mountinfo,
+                },
+                "cgroup" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::Cgroup,
+                },
                 "exe" => Node::ExeLink(pid),
                 "fd" => Node::FdDir(pid),
                 _ => return Err(KernelError::NotFound),
@@ -524,6 +582,8 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
             let file = match name {
                 "status" => ProcessFile::Status,
                 "cmdline" => ProcessFile::Cmdline,
+                "mountinfo" => ProcessFile::Mountinfo,
+                "cgroup" => ProcessFile::Cgroup,
                 _ => return Err(KernelError::NotFound),
             };
             Ok(wrap(Node::ProcessFile { pid, file }))
@@ -549,9 +609,16 @@ fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
             ProcessFile::Status,
             ProcessFile::Cmdline,
             ProcessFile::Maps,
+            ProcessFile::Mountinfo,
+            ProcessFile::Cgroup,
         ]
     } else {
-        &[ProcessFile::Status, ProcessFile::Cmdline]
+        &[
+            ProcessFile::Status,
+            ProcessFile::Cmdline,
+            ProcessFile::Mountinfo,
+            ProcessFile::Cgroup,
+        ]
     };
     for file in files {
         entries.push(DirEntry::new(
@@ -620,6 +687,8 @@ fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
         return match file {
             ProcessFile::Status => Some(STATUS.to_vec()),
             ProcessFile::Cmdline => Some(CMDLINE.to_vec()),
+            ProcessFile::Mountinfo => Some(MOUNTINFO.to_vec()),
+            ProcessFile::Cgroup => Some(CGROUP.to_vec()),
             ProcessFile::Stat | ProcessFile::Maps => None,
         };
     };
@@ -630,6 +699,8 @@ fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
         ProcessFile::Status => status_text(&process),
         ProcessFile::Cmdline => process.cmdline,
         ProcessFile::Maps => process.maps,
+        ProcessFile::Mountinfo => backend.mountinfo(),
+        ProcessFile::Cgroup => backend.cgroup(),
     })
 }
 fn link_content(pid: ProcPid, name: &str) -> Option<Vec<u8>> {
