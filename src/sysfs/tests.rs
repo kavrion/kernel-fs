@@ -33,15 +33,29 @@ fn names(node: &InodeRef) -> Vec<String> {
 }
 
 #[test]
-fn root_lists_class_and_devices() {
+fn root_lists_class_devices_and_fs() {
     let root = mounted();
     assert_eq!(root.file_type(), FileType::Dir);
     assert_eq!(root.ino(), Ino::new(ROOT_INO));
     let entries = names(&root);
-    for name in [".", "..", "class", "devices"] {
+    for name in [".", "..", "class", "devices", "fs"] {
         assert!(entries.contains(&String::from(name)), "missing {name}");
     }
     assert_eq!(root.lookup("missing").err(), Some(KernelError::NotFound));
+}
+
+#[test]
+fn fs_exposes_the_cgroup_mount_target() {
+    let root = mounted();
+    let fs = root.lookup("fs").unwrap();
+    assert_eq!(fs.file_type(), FileType::Dir);
+    assert_eq!(fs.mode(), Mode::new(DIR_MODE));
+
+    let cgroup = fs.lookup("cgroup").unwrap();
+    assert_eq!(cgroup.file_type(), FileType::Dir);
+    assert_eq!(cgroup.mode(), Mode::new(DIR_MODE));
+    assert!(names(&cgroup).contains(&String::from("..")));
+    assert_eq!(cgroup.lookup("missing").err(), Some(KernelError::NotFound));
 }
 
 #[test]

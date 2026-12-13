@@ -6,6 +6,7 @@
 //! ```text
 //! /sys/class/tty/{console,tty1,ttyS0}/{dev,uevent,subsystem}
 //! /sys/devices/virtual/tty/{console,tty1,ttyS0}/{dev,uevent,subsystem}
+//! /sys/fs/cgroup
 //! ```
 //!
 //! `dev` reports the Linux `major:minor` pair, `uevent` the hotplug-style
@@ -37,6 +38,10 @@ const DEVICES_INO: u64 = 4;
 const DEVICES_VIRTUAL_INO: u64 = 5;
 /// Inode of `/sys/devices/virtual/tty`.
 const DEVICES_VIRTUAL_TTY_INO: u64 = 6;
+/// Inode of `/sys/fs`.
+const FS_INO: u64 = 7;
+/// Inode of `/sys/fs/cgroup`, the cgroup2 mount target.
+const FS_CGROUP_INO: u64 = 8;
 /// Base of the per-device inode range; eight values are reserved per device.
 const DEVICE_INO_BASE: u64 = 64;
 /// Directory mode.
@@ -145,6 +150,8 @@ enum Node {
     Devices,
     DevicesVirtual,
     DevicesVirtualTty,
+    Fs,
+    FsCgroup,
     Tty { index: usize, class: bool },
     Attr { index: usize, attr: Attribute },
 }
@@ -165,6 +172,8 @@ impl Node {
             Self::Devices => DEVICES_INO,
             Self::DevicesVirtual => DEVICES_VIRTUAL_INO,
             Self::DevicesVirtualTty => DEVICES_VIRTUAL_TTY_INO,
+            Self::Fs => FS_INO,
+            Self::FsCgroup => FS_CGROUP_INO,
             Self::Tty { index, .. } => DEVICE_INO_BASE + index as u64 * 8,
             Self::Attr { index, attr } => DEVICE_INO_BASE + index as u64 * 8 + 1 + attr.index(),
         }
@@ -201,6 +210,7 @@ impl Node {
             Self::Root => match name {
                 "class" => Self::Class,
                 "devices" => Self::Devices,
+                "fs" => Self::Fs,
                 _ => return Err(KernelError::NotFound),
             },
             Self::Class => match name {
@@ -222,6 +232,11 @@ impl Node {
                 "tty" => Self::DevicesVirtualTty,
                 _ => return Err(KernelError::NotFound),
             },
+            Self::Fs => match name {
+                "cgroup" => Self::FsCgroup,
+                _ => return Err(KernelError::NotFound),
+            },
+            Self::FsCgroup => return Err(KernelError::NotFound),
             Self::Tty { index, .. } => {
                 let attr = Attribute::from_name(name).ok_or(KernelError::NotFound)?;
                 Self::Attr { index, attr }
@@ -238,6 +253,7 @@ impl Node {
                 push_dots(&mut entries, self.ino(), self.ino());
                 entries.push(entry("class", CLASS_INO, FileType::Dir));
                 entries.push(entry("devices", DEVICES_INO, FileType::Dir));
+                entries.push(entry("fs", FS_INO, FileType::Dir));
             }
             Self::Class => {
                 push_dots(&mut entries, self.ino(), ROOT_INO);
@@ -259,6 +275,11 @@ impl Node {
                 push_dots(&mut entries, self.ino(), DEVICES_VIRTUAL_INO);
                 push_ttys(&mut entries, false);
             }
+            Self::Fs => {
+                push_dots(&mut entries, self.ino(), ROOT_INO);
+                entries.push(entry("cgroup", FS_CGROUP_INO, FileType::Dir));
+            }
+            Self::FsCgroup => push_dots(&mut entries, self.ino(), FS_INO),
             Self::Tty { index, class } => {
                 let parent = if class {
                     CLASS_TTY_INO

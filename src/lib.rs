@@ -21,7 +21,8 @@
 //! - a read-only procfs backed by a kernel snapshot ([`procfs`]);
 //! - a read/write overlay with whiteouts and copy-up ([`overlay`]);
 //! - a read-write 9P2000.L client over [`ninep::NinePChannel`] ([`ninep`]);
-//! - a minimal read-only sysfs for `class/tty` ([`sysfs`]).
+//! - a minimal read-only sysfs for `class/tty` ([`sysfs`]);
+//! - a minimal in-memory cgroup v2 hierarchy ([`cgroup2`]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -29,6 +30,7 @@ extern crate alloc;
 
 pub mod block;
 pub mod btrfs;
+pub mod cgroup2;
 pub mod char;
 pub mod cpio_fs;
 pub mod devfs;
@@ -47,6 +49,7 @@ pub mod vfs;
 
 pub use block::{BlockDevice, PartitionDevice, SECTOR_SIZE};
 pub use btrfs::Btrfs;
+pub use cgroup2::Cgroup2Fs;
 pub use char::{CharDevice, CharDeviceEntry, CharDirEntry, DeviceMapping};
 pub use cpio_fs::{CpioEntrySpec, CpioFs};
 pub use devfs::DevFs;
