@@ -595,11 +595,16 @@ impl Inode for CgroupDir {
     }
 
     fn set_mode(&self, _mode: Mode) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+        // systemd normalizes the mode of the cgroup root and its slices after
+        // creating them; cgroupfs accepts the call even though the synthetic
+        // tree does not store per-directory modes.
+        Ok(())
     }
 
     fn set_owner(&self, _uid: u32, _gid: u32) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+        // Same for ownership: every node is owned by 0:0, but the delegation
+        // path expects chown(2) to succeed.
+        Ok(())
     }
 
     fn set_times(&self, _atime: Option<Timespec>, _mtime: Option<Timespec>) -> KernelResult<()> {
@@ -675,19 +680,21 @@ impl Inode for CgroupAttr {
     }
 
     fn set_mode(&self, _mode: Mode) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+        Ok(())
     }
 
     fn set_owner(&self, _uid: u32, _gid: u32) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+        Ok(())
     }
 
     fn set_times(&self, _atime: Option<Timespec>, _mtime: Option<Timespec>) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+        Ok(())
     }
 
     fn truncate(&self, _size: u64) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+        // Control files are not regular data files; systemd opens them with
+        // O_TRUNC, which kernfs accepts and ignores.
+        Ok(())
     }
 }
 

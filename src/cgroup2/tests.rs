@@ -179,9 +179,13 @@ fn attribute_writes_and_unsupported_mutations_fail_with_erofs() {
         root.create("file", Mode::new(0o644)).err(),
         Some(KernelError::Abi(Errno::EROFS))
     );
-    assert_eq!(
-        root.lookup("cgroup.procs").unwrap().truncate(0).err(),
-        Some(KernelError::Abi(Errno::EROFS))
+    // Control files accept the truncate that fopen("we") performs.
+    assert!(root.lookup("cgroup.procs").unwrap().truncate(0).is_ok());
+    assert!(
+        root.lookup("cgroup.procs")
+            .unwrap()
+            .set_owner(1000, 1000)
+            .is_ok()
     );
 }
 

@@ -46,7 +46,7 @@ kernel-fs/
     │   ├── links.rs
     │   ├── xattr.rs
     │   └── tests.rs
-    └── sysfs.rs
+    └── sysfs/
 ```
 
 No hay carpeta `tests/` de integración: los tests de host viven dentro de cada
@@ -79,7 +79,7 @@ de tamaño (`overlay` y `ninep` son los casos consolidados).
 | `overlay/links.rs` | 142 | Hard links, `take_child`/`put_child` (rename) y `set_parent`: materialización del target, comprobación de `cache_id` y restauración de whiteouts. | `hard_link`, `take_child`, `put_child`, `set_parent`. |
 | `overlay/xattr.rs` | 43 | Xattrs del overlay: lectura del backing efectivo y mutaciones con copy-up. | `get_xattr`, `set_xattr`, `list_xattrs`, `remove_xattr`. |
 | `overlay/tests.rs` | 1234 | Tests de host del overlay con tres `Tmpfs`. | Merge, whiteouts, copy-up, symlinks, metadatos, xattrs, hard links, rename, rollback, directorios, errores y `RDONLY`. |
-| `sysfs.rs` | 46 | Placeholder de sysfs. | `SysFs`; `mount` devuelve `NotSupported`. |
+| `sysfs/` | 895 | `mod.rs` (montaje), `catalog.rs` (clases e inventario), `attr.rs` (dev/uevent/subsystem y extras), `node.rs` (árbol/inodos) y `tests.rs` (16 tests). | `SysFs`; publica tty, block, net e input en solo lectura. |
 
 ## 3. Mapa de módulos
 
@@ -225,7 +225,7 @@ no los `MS_*` del ABI de userspace; la traducción desde `mount(2)` se hace en
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
 | `ninep` | 22 | Handshake, `msize`, attach, walk, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
-| `sysfs` | 1 | Nombre y `NotSupported`. |
+| `sysfs` | 16 | Clases tty/block/net/input, atributos y errores. |
 | **Total** | **163** | |
 
 Comandos:

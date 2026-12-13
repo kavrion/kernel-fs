@@ -71,7 +71,14 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   redirect_dir ni workdir real. La implementación se reparte entre
   `overlay.rs`, `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. El
   prefijo `.wh.` queda reservado en upper.
-- sysfs: placeholder que devuelve `NotSupported`.
+- sysfs: árbol de solo lectura con `/sys/class/{tty,block,net,input}` y
+  `/sys/devices/virtual/...`; cada nodo publica `dev`, `uevent` y `subsystem`
+  (más `size`/`ifindex`/`type`/`address` según la clase). El inventario de
+  block sale de devfs y `eth0`/`event0` son fijos de laboratorio.
+- cgroup2: árbol en memoria con `mkdir`/`rmdir`, `cgroup.procs`/`threads`
+  validados contra la tabla de procesos y `subtree_control` estilo systemd;
+  `chmod`/`chown`/`utimensat` y `O_TRUNC` se aceptan como en kernfs, y
+  `memory.*`/`pids.*` siguen ausentes.
 - El page cache y sus pins viven en `kernel`; este crate solo expone
   `cache_id` y `cache_sharable`. Sin dentry cache ni resolución de symlinks en
   el path walk (`MAX_SYMLINKS` reservado) y sin permisos por proceso todavía.
