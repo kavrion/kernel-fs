@@ -51,12 +51,13 @@ fn mount_builds_the_expected_tree() {
         .collect();
     names.sort();
     let expected = [
-        ".", "..", "console", "full", "null", "ptmx", "pts", "random", "tty", "urandom", "zero",
+        ".", "..", "console", "full", "null", "ptmx", "pts", "random", "tty", "tty1", "ttyS0",
+        "urandom", "zero",
     ];
     assert_eq!(names, expected);
 
     let entries = root.readdir().unwrap();
-    assert_eq!(entries.len(), 11);
+    assert_eq!(entries.len(), 13);
     assert!(
         entries
             .iter()
@@ -89,7 +90,7 @@ fn nodes_are_character_devices() {
         assert_eq!(node.mode().get(), S_IFCHR | 0o666);
         assert_eq!(node.size(), 0);
     }
-    for name in ["console", "tty"] {
+    for name in ["console", "tty", "ttyS0", "tty1"] {
         let node = root.lookup(name).unwrap();
         assert_eq!(node.file_type(), FileType::CharDevice);
         assert_eq!(node.mode().get(), S_IFCHR | 0o600);
@@ -187,6 +188,55 @@ fn console_uses_installed_callbacks() {
         console.read(0, &mut input).err().unwrap(),
         KernelError::Abi(Errno::ENXIO)
     );
+}
+
+#[test]
+fn serial_and_virtual_tty_aliases_share_the_console_callbacks() {
+    let _guard = TEST_LOCK.lock();
+    *CONSOLE_IO.lock() = None;
+    CONSOLE_BYTES.store(0, Ordering::Relaxed);
+    CONSOLE_INPUT.store(b'S' as u64, Ordering::Relaxed);
+
+    let root = mounted();
+    set_console_io(test_write, test_read).unwrap();
+
+    for name in ["ttyS0", "tty1"] {
+        let node = root.lookup(name).unwrap();
+        assert_eq!(node.file_type(), FileType::CharDevice);
+        assert_eq!(node.mode().get(), S_IFCHR | 0o600);
+        assert_eq!(node.write(0, b"serial").unwrap(), 6);
+        let mut input = [0u8; 2];
+        assert_eq!(node.read(0, &mut input).unwrap(), 1);
+        assert_eq!(input[0], b'S');
+    }
+    assert_eq!(CONSOLE_BYTES.load(Ordering::Relaxed), 12);
+    assert_eq!(fixed_device_numbers("ttyS0"), Some((4, 64)));
+    assert_eq!(fixed_device_numbers("tty1"), Some((4, 1)));
+    assert_eq!(fixed_device_numbers("console"), Some((5, 1)));
+
+    let numbers = char_device_numbers();
+    for name in ["ttyS0", "tty1", "console"] {
+        assert!(
+            numbers.iter().any(|entry| entry.0 == name),
+            "missing {name}"
+        );
+    }
+    *CONSOLE_IO.lock() = None;
+}
+
+#[test]
+fn block_device_numbers_and_sizes_follow_the_registry() {
+    let _guard = TEST_LOCK.lock();
+    reset_block_devices();
+    register_block_device("vdb", pattern_device(4), 4 * SECTOR_SIZE, true).unwrap();
+    register_block_device("vda", pattern_device(2), 2 * SECTOR_SIZE, true).unwrap();
+
+    assert_eq!(block_device_numbers("vda"), Some((BLOCK_MAJOR, 0)));
+    assert_eq!(block_device_numbers("vdb"), Some((BLOCK_MAJOR, 1)));
+    assert_eq!(block_device_numbers("missing"), None);
+    assert_eq!(block_device_size("vda"), Some(2 * SECTOR_SIZE));
+    assert_eq!(block_device_size("missing"), None);
+    reset_block_devices();
 }
 
 #[test]
@@ -463,7 +513,7 @@ fn char_registry_validates_names_and_collisions() {
             "{name}"
         );
     }
-    for name in ["null", "console", "pts", "pts/0"] {
+    for name in ["null", "console", "pts", "pts/0", "ttyS0", "tty1"] {
         assert_eq!(
             register_char_device(name, 1, 1, MockChar::new() as Arc<dyn CharDevice>).err(),
             Some(KernelError::AlreadyExists),

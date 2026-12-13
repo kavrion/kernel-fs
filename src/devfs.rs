@@ -9,9 +9,13 @@
 //! | `zero` | fills with zeros | discards, returns `len` |
 //! | `full` | fills with zeros | `ENOSPC` |
 //! | `random`, `urandom` | xorshift64* bytes | discards, returns `len` |
-//! | `console`, `tty` | console callback | console callback |
+//! | `console`, `tty`, `ttyS0`, `tty1` | console callback | console callback |
 //! | `ptmx` | `ENXIO` (opened through the descriptor layer) | `ENXIO` |
 //! | `pts/` | directory; slaves are resolved by the descriptor layer | - |
+//!
+//! The `ttyS0` and `tty1` aliases exist so systemd/getty can open the serial
+//! console by its usual name: both use the same callbacks, mode `0o600` and
+//! termios state as `console`/`tty`.
 //!
 //! Los dispositivos de bloque viven en un registro global
 //! ([`register_block_device`]) independiente del montaje: registrarlos antes o
@@ -63,8 +67,27 @@ const ROOT_INO: u64 = 1;
 const FIRST_NODE_INO: u64 = 2;
 /// Permissions of the regular character devices.
 const DEVICE_PERMISSIONS: u32 = 0o666;
-/// Permissions of `console` and `tty`.
+/// Permissions of `console` and the terminal aliases.
 const CONSOLE_PERMISSIONS: u32 = 0o600;
+/// Linux major/minor numbers of the fixed character nodes.
+const CONSOLE_MAJOR: u32 = 5;
+const CONSOLE_MINOR: u32 = 1;
+const TTY_MAJOR: u32 = 5;
+const TTY_MINOR: u32 = 0;
+const PTMX_MAJOR: u32 = 5;
+const PTMX_MINOR: u32 = 2;
+const SERIAL_MAJOR: u32 = 4;
+const SERIAL_MINOR: u32 = 64;
+const VT_MAJOR: u32 = 4;
+const VT_MINOR: u32 = 1;
+const MEM_MAJOR: u32 = 1;
+const NULL_MINOR: u32 = 3;
+const ZERO_MINOR: u32 = 5;
+const FULL_MINOR: u32 = 7;
+const RANDOM_MINOR: u32 = 8;
+const URANDOM_MINOR: u32 = 9;
+/// Synthetic major number reported for registered block devices.
+const BLOCK_MAJOR: u32 = 253;
 /// Permissions of dynamically registered block devices.
 const BLOCK_PERMISSIONS: u32 = 0o660;
 /// Permissions of dynamically registered character devices (root only).
@@ -273,6 +296,65 @@ fn fixed_node_name(name: &str) -> bool {
     name == "pts" || NODES.iter().any(|(fixed, _, _)| *fixed == name)
 }
 
+/// Linux `major:minor` pair of a fixed character node.
+///
+/// Returns `None` for names that are not part of the static tree (`pts` is a
+/// directory). procfs uses the pair for `/proc/devices` and sysfs for the
+/// `dev`/`uevent` attributes.
+pub fn fixed_device_numbers(name: &str) -> Option<(u32, u32)> {
+    match name {
+        "console" => Some((CONSOLE_MAJOR, CONSOLE_MINOR)),
+        "full" => Some((MEM_MAJOR, FULL_MINOR)),
+        "null" => Some((MEM_MAJOR, NULL_MINOR)),
+        "ptmx" => Some((PTMX_MAJOR, PTMX_MINOR)),
+        "random" => Some((MEM_MAJOR, RANDOM_MINOR)),
+        "tty" => Some((TTY_MAJOR, TTY_MINOR)),
+        "tty1" => Some((VT_MAJOR, VT_MINOR)),
+        "ttyS0" => Some((SERIAL_MAJOR, SERIAL_MINOR)),
+        "urandom" => Some((MEM_MAJOR, URANDOM_MINOR)),
+        "zero" => Some((MEM_MAJOR, ZERO_MINOR)),
+        _ => None,
+    }
+}
+
+/// Fixed and dynamic character nodes with their `major:minor` numbers.
+///
+/// The list is sorted by name and is what `/proc/devices` reports.
+pub fn char_device_numbers() -> Vec<(String, u32, u32)> {
+    let mut entries = Vec::new();
+    for (name, _, _) in NODES {
+        if let Some((major, minor)) = fixed_device_numbers(name) {
+            entries.push((String::from(name), major, minor));
+        }
+    }
+    for name in char::names() {
+        if let Some(entry) = char::entry(&name) {
+            entries.push((name, entry.major, entry.minor));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
+}
+
+/// Synthetic `major:minor` pair and size of a registered block device.
+///
+/// The minor is the position of the name in the registry, which keeps
+/// `/proc/devices` and `/proc/partitions` coherent inside one boot. The pair
+/// is `None` when the name is not registered.
+pub fn block_device_numbers(name: &str) -> Option<(u32, u32)> {
+    let registry = BLOCK_DEVICES.lock();
+    registry
+        .keys()
+        .position(|key| key == name)
+        .and_then(|index| u32::try_from(index).ok())
+        .map(|minor| (BLOCK_MAJOR, minor))
+}
+
+/// Declared size in bytes of a registered block device.
+pub fn block_device_size(name: &str) -> Option<u64> {
+    BLOCK_DEVICES.lock().get(name).map(|entry| entry.size_bytes)
+}
+
 /// Inodo de un dispositivo de bloque respaldado por la entrada del registro.
 struct BlockInode {
     ino: Ino,
@@ -384,13 +466,15 @@ impl Inode for CharInode {
 }
 
 /// Fixed node table: name, kind and POSIX permissions.
-const NODES: [(&str, DevKind, u32); 8] = [
+const NODES: [(&str, DevKind, u32); 10] = [
     ("console", DevKind::Console, CONSOLE_PERMISSIONS),
     ("full", DevKind::Full, DEVICE_PERMISSIONS),
     ("null", DevKind::Null, DEVICE_PERMISSIONS),
     ("ptmx", DevKind::Ptmx, DEVICE_PERMISSIONS),
     ("random", DevKind::Random, DEVICE_PERMISSIONS),
     ("tty", DevKind::Console, CONSOLE_PERMISSIONS),
+    ("tty1", DevKind::Console, CONSOLE_PERMISSIONS),
+    ("ttyS0", DevKind::Console, CONSOLE_PERMISSIONS),
     ("urandom", DevKind::Random, DEVICE_PERMISSIONS),
     ("zero", DevKind::Zero, DEVICE_PERMISSIONS),
 ];

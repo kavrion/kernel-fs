@@ -5,6 +5,7 @@
 //! a time. Page cache, dentry cache and locking are deliberately out of scope
 //! here.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -585,16 +586,78 @@ impl Vfs {
         Ok(())
     }
 
-    /// Resolve an absolute path.
+    /// Resolve an absolute path, following symlinks in every component.
     pub fn resolve(&self, path: &str) -> KernelResult<InodeRef> {
-        let normalized = self.absolute(path)?;
-        self.resolve_absolute(&normalized)
+        self.resolve_absolute(path)
     }
 
-    /// Resolve a path relative to `cwd`.
+    /// Resolve an absolute path without following a final symlink.
+    ///
+    /// Intermediate symlinks are still followed, so this is the `lstat`
+    /// counterpart of [`Self::resolve`].
+    pub fn resolve_nofollow(&self, path: &str) -> KernelResult<InodeRef> {
+        self.walk_global(path, false).map(|(inode, _)| inode)
+    }
+
+    /// Resolve a path relative to `cwd`, following symlinks.
     pub fn resolve_relative(&self, cwd: &str, path: &str) -> KernelResult<InodeRef> {
-        let absolute = path::resolve_at(cwd, path)?;
+        let absolute = path::join_raw(cwd, path)?;
         self.resolve_absolute(&absolute)
+    }
+
+    /// Resolve a path relative to `cwd` without following a final symlink.
+    pub fn resolve_relative_nofollow(&self, cwd: &str, path: &str) -> KernelResult<InodeRef> {
+        let absolute = path::join_raw(cwd, path)?;
+        self.walk_global(&absolute, false).map(|(inode, _)| inode)
+    }
+
+    /// Resolve `path` as seen from inside the logical root `root`.
+    ///
+    /// The kernel does not keep a per-process mount namespace here, so a
+    /// chroot is modelled as a path prefix: absolute paths and absolute
+    /// symlink targets are anchored at `root` instead of the global `/`, and
+    /// `..` never climbs above `root`. `cwd` is interpreted relative to
+    /// `root`; a leading `/` on `cwd` is accepted and ignored.
+    ///
+    /// Returns the canonical *global* path with every symlink already
+    /// resolved. Callers that need the inode as well can use
+    /// [`Self::resolve_from_root_with`].
+    pub fn resolve_from_root(&self, root: &str, cwd: &str, path: &str) -> KernelResult<String> {
+        self.resolve_from_root_with(root, cwd, path, true)
+            .map(|(_, canonical)| canonical)
+    }
+
+    /// Like [`Self::resolve_from_root`] but keeps a final symlink unresolved.
+    pub fn resolve_from_root_nofollow(
+        &self,
+        root: &str,
+        cwd: &str,
+        path: &str,
+    ) -> KernelResult<String> {
+        self.resolve_from_root_with(root, cwd, path, false)
+            .map(|(_, canonical)| canonical)
+    }
+
+    /// Shared implementation of the logical-root resolvers.
+    ///
+    /// `root` must be an absolute path inside the mount table. When
+    /// `follow_final` is false the last component may resolve to a symlink
+    /// inode, which is what `readlink`/`lstat` inside the root need.
+    pub fn resolve_from_root_with(
+        &self,
+        root: &str,
+        cwd: &str,
+        path: &str,
+        follow_final: bool,
+    ) -> KernelResult<(InodeRef, String)> {
+        let root = self.absolute(root)?;
+        let (root_inode, canonical_root) = self.walk_global(&root, true)?;
+        if !root_inode.file_type().is_dir() {
+            return Err(KernelError::Abi(Errno::ENOTDIR));
+        }
+        let logical = chroot_path(cwd, path)?;
+        let mounts = VfsMounts(self);
+        walk_logical(&mounts, &canonical_root, root_inode, &logical, follow_final)
     }
 
     /// Clone the mount that covers `path` so the caller can walk it after
@@ -614,12 +677,11 @@ impl Vfs {
 
     /// Open `path` with the given flags, enforcing the mount's `ro` flag.
     pub fn open(&self, path: &str, flags: OpenFlags) -> KernelResult<InodeFile> {
-        let normalized = self.absolute(path)?;
-        let mount = self.find_mount(&normalized).ok_or(KernelError::NotFound)?;
+        let (inode, canonical) = self.walk_global(path, true)?;
+        let mount = self.find_mount(&canonical).ok_or(KernelError::NotFound)?;
         if mount.flags().contains(MountFlags::RDONLY) && (flags.bits() & 0o3) != 0 {
             return Err(KernelError::Abi(Errno::EROFS));
         }
-        let inode = walk(mount, &normalized)?;
         InodeFile::open(inode, flags)
     }
 
@@ -652,8 +714,47 @@ impl Vfs {
     }
 
     fn resolve_absolute(&self, path: &str) -> KernelResult<InodeRef> {
+        self.walk_global(path, true).map(|(inode, _)| inode)
+    }
+
+    /// Walk an absolute path from the root mount and return the inode plus its
+    /// canonical global path.
+    fn walk_global(&self, path: &str, follow_final: bool) -> KernelResult<(InodeRef, String)> {
+        let (root_path, root_inode, logical) = self.global_start(path)?;
+        let mounts = VfsMounts(self);
+        walk_logical(&mounts, &root_path, root_inode, &logical, follow_final)
+    }
+
+    /// Choose the starting frame for an absolute path.
+    ///
+    /// Normally this is the `/` mount. When the table has no root mount (tests
+    /// and early boot mount only a subtree), start at the longest mount that
+    /// covers the path, preserving the historical `resolve` behavior.
+    fn global_start(&self, path: &str) -> KernelResult<(String, InodeRef, String)> {
+        if !path::is_absolute(path) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if path.len() > path::MAX_PATH_LEN {
+            return Err(KernelError::Abi(Errno::ENAMETOOLONG));
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if let Some(root) = self.find_mount("/") {
+            return Ok((
+                String::from("/"),
+                Arc::clone(root.root()),
+                String::from(path),
+            ));
+        }
         let mount = self.find_mount(path).ok_or(KernelError::NotFound)?;
-        walk(mount, path)
+        let target = String::from(mount.target());
+        let logical = if path == target {
+            String::from("/")
+        } else {
+            String::from(&path[target.len()..])
+        };
+        Ok((target, Arc::clone(mount.root()), logical))
     }
 
     pub fn parent(&self, path: &str) -> KernelResult<(InodeRef, String)> {
@@ -671,31 +772,289 @@ impl Vfs {
     }
 }
 
-/// Walk `path` inside a mount snapshot returned by [`Vfs::mount_snapshot`].
+/// Walk an absolute `path` inside a mount snapshot returned by
+/// [`Vfs::mount_snapshot`], following symlinks in every component.
 ///
-/// No global VFS lock is required: the mount owns its root inode and target.
+/// Absolute symlink targets are anchored at the mount's target (the logical
+/// root of the snapshot); a target that stays outside that root fails with
+/// `EXDEV`. Targets that stay inside are walked within the snapshot. No
+/// global VFS lock is required: the mount owns its root inode and target.
 pub fn walk_mount(mount: &MountPoint, path: &str) -> KernelResult<InodeRef> {
-    walk(mount, path)
+    walk_mount_with(mount, path, true)
 }
 
-fn walk(mount: &MountPoint, path: &str) -> KernelResult<InodeRef> {
-    let target = mount.target();
-    let relative = if path == target {
-        ""
-    } else if let Some(rest) = path.strip_prefix(target) {
-        rest
-    } else {
-        return Err(KernelError::Abi(Errno::EXDEV));
-    };
+/// Like [`walk_mount`] but does not follow a symlink in the final component.
+///
+/// Intermediate symlinks are still followed. This is the snapshot equivalent
+/// of `lstat`/`readlink` resolution.
+pub fn walk_mount_nofollow(mount: &MountPoint, path: &str) -> KernelResult<InodeRef> {
+    walk_mount_with(mount, path, false)
+}
 
-    let mut node = Arc::clone(mount.root());
-    for component in relative.split('/') {
+fn walk_mount_with(mount: &MountPoint, path: &str, follow_final: bool) -> KernelResult<InodeRef> {
+    if !mount.covers(path) {
+        return Err(KernelError::Abi(Errno::EXDEV));
+    }
+    let target = mount.target();
+    let logical = if path == target {
+        "/"
+    } else {
+        &path[target.len()..]
+    };
+    let mounts = SnapshotMounts { mount };
+    walk_logical(
+        &mounts,
+        target,
+        Arc::clone(mount.root()),
+        logical,
+        follow_final,
+    )
+    .map(|(inode, _)| inode)
+}
+
+/// Resolve a path relative to `cwd` inside a logical root.
+///
+/// Absolute paths are used as-is (relative to the root) and relative ones are
+/// joined after the root and then processed by [`chroot_path`].
+fn chroot_path(cwd: &str, path: &str) -> KernelResult<String> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if path.len() > path::MAX_PATH_LEN {
+        return Err(KernelError::Abi(Errno::ENAMETOOLONG));
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if path::is_absolute(path) {
+        return Ok(String::from(path));
+    }
+
+    let cwd = if cwd.trim_start_matches('/').is_empty() {
+        String::from("/")
+    } else {
+        path::normalize(&format!("/{}", cwd.trim_start_matches('/')))?
+    };
+    let mut out = String::with_capacity(cwd.len() + path.len() + 1);
+    out.push_str(&cwd);
+    if cwd != "/" {
+        out.push('/');
+    }
+    out.push_str(path);
+    Ok(out)
+}
+
+/// A mount table view used by [`walk_logical`].
+trait MountLookup {
+    /// Return a mount whose target is exactly `path`.
+    fn mount_exact(&self, path: &str) -> Option<MountPoint>;
+}
+
+struct VfsMounts<'a>(&'a Vfs);
+
+impl MountLookup for VfsMounts<'_> {
+    fn mount_exact(&self, path: &str) -> Option<MountPoint> {
+        self.0
+            .find_mount(path)
+            .filter(|mount| mount.target() == path)
+            .cloned()
+    }
+}
+
+struct SnapshotMounts<'a> {
+    mount: &'a MountPoint,
+}
+
+impl MountLookup for SnapshotMounts<'_> {
+    fn mount_exact(&self, path: &str) -> Option<MountPoint> {
+        if self.mount.target() == path {
+            Some(self.mount.clone())
+        } else {
+            None
+        }
+    }
+}
+
+struct WalkFrame {
+    /// Canonical logical path of the directory, relative to the walk root.
+    logical: String,
+    node: InodeRef,
+}
+
+/// Core symlink-aware path walker.
+///
+/// `root_path` is the canonical global path of the logical root (either `/`
+/// or a chroot prefix) and `root_inode` is its directory inode. `path` is
+/// interpreted relative to that root: a leading `/` means the root itself, so
+/// for a chroot `root_path = /mnt` and `path = /lib64` walks `/mnt` + `lib64`.
+///
+/// Symlink targets are expanded in place: relative targets continue from the
+/// link's parent directory and absolute targets restart at `root_path`.
+/// `..` pops the tracked directory stack and is clamped at the root, so it can
+/// never escape it. More than [`path::MAX_SYMLINKS`] links yield `ELOOP`.
+///
+/// Returns the resolved inode and its canonical global path.
+fn walk_logical(
+    mounts: &dyn MountLookup,
+    root_path: &str,
+    root_inode: InodeRef,
+    path: &str,
+    follow_final: bool,
+) -> KernelResult<(InodeRef, String)> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if path.len() > path::MAX_PATH_LEN {
+        return Err(KernelError::Abi(Errno::ENAMETOOLONG));
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // Stack of pending names: the next component is at the end.
+    let mut pending = Vec::new();
+    split_components(path, &mut pending)?;
+    pending.reverse();
+
+    let mut frames = Vec::new();
+    frames.push(WalkFrame {
+        logical: String::from("/"),
+        node: root_inode,
+    });
+    let mut links = 0usize;
+
+    while let Some(name) = pending.pop() {
+        if name == "." {
+            continue;
+        }
+        if name == ".." {
+            if frames.len() > 1 {
+                frames.pop();
+            }
+            continue;
+        }
+
+        let current = frames.last().ok_or(KernelError::NotFound)?;
+        let current_node = Arc::clone(&current.node);
+        let child_logical = join_logical(&current.logical, &name);
+        let global = global_path(root_path, &child_logical);
+        let last = pending.is_empty();
+
+        // A mount target shadows whatever lives underneath it, and the
+        // underlying directory may not even exist (early-boot mounts).
+        if let Some(mount) = mounts.mount_exact(&global) {
+            let mount_root = Arc::clone(mount.root());
+            if last {
+                return Ok((mount_root, global));
+            }
+            frames.push(WalkFrame {
+                logical: child_logical,
+                node: mount_root,
+            });
+            continue;
+        }
+
+        let child = current_node.lookup(&name)?;
+
+        if child.file_type() == FileType::Symlink && (!last || follow_final) {
+            links = links.saturating_add(1);
+            if links > path::MAX_SYMLINKS {
+                return Err(KernelError::Abi(Errno::ELOOP));
+            }
+            let target = read_link(&child)?;
+            if target.starts_with('/') {
+                frames.truncate(1);
+            }
+            let mut target_components = Vec::new();
+            split_components(&target, &mut target_components)?;
+            for component in target_components.into_iter().rev() {
+                pending.push(component);
+            }
+            continue;
+        }
+
+        if !last {
+            if !child.file_type().is_dir() {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            }
+            frames.push(WalkFrame {
+                logical: child_logical,
+                node: child,
+            });
+            continue;
+        }
+
+        return Ok((child, global));
+    }
+
+    let frame = frames.last().ok_or(KernelError::NotFound)?;
+    Ok((
+        Arc::clone(&frame.node),
+        global_path(root_path, &frame.logical),
+    ))
+}
+
+/// Split `path` into validated components, skipping empty ones.
+fn split_components(path: &str, out: &mut Vec<String>) -> KernelResult<()> {
+    for component in path.split('/') {
         if component.is_empty() {
             continue;
         }
-        node = node.lookup(component)?;
+        if component.len() > path::MAX_NAME_LEN {
+            return Err(KernelError::Abi(Errno::ENAMETOOLONG));
+        }
+        if component.as_bytes().contains(&0) {
+            return Err(KernelError::InvalidArgument);
+        }
+        out.push(String::from(component));
     }
-    Ok(node)
+    Ok(())
+}
+
+/// Read the payload of a symlink inode as a path string.
+fn read_link(inode: &InodeRef) -> KernelResult<String> {
+    let size = usize::try_from(inode.size()).map_err(|_| KernelError::Abi(Errno::ENAMETOOLONG))?;
+    if size == 0 {
+        return Err(KernelError::NotFound);
+    }
+    if size > path::MAX_PATH_LEN {
+        return Err(KernelError::Abi(Errno::ENAMETOOLONG));
+    }
+    let mut buffer = alloc::vec![0u8; size];
+    let read = inode.read(0, &mut buffer)?;
+    buffer.truncate(read);
+    if buffer.is_empty() {
+        return Err(KernelError::NotFound);
+    }
+    String::from_utf8(buffer).map_err(|_| KernelError::InvalidArgument)
+}
+
+fn join_logical(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        let mut out = String::with_capacity(name.len() + 1);
+        out.push('/');
+        out.push_str(name);
+        out
+    } else {
+        let mut out = String::with_capacity(parent.len() + name.len() + 1);
+        out.push_str(parent);
+        out.push('/');
+        out.push_str(name);
+        out
+    }
+}
+
+fn global_path(root: &str, logical: &str) -> String {
+    if root == "/" {
+        return String::from(logical);
+    }
+    if logical == "/" {
+        return String::from(root);
+    }
+    let mut out = String::with_capacity(root.len() + logical.len());
+    out.push_str(root);
+    out.push_str(logical);
+    out
 }
 
 /// Serializes tests that install the process-wide modify hook.
@@ -834,5 +1193,393 @@ mod tests {
         notify_modified((7, 9));
         assert_eq!(HOOK_FS_ID.load(Ordering::Relaxed), u64::MAX);
         assert_eq!(HOOK_INO.load(Ordering::Relaxed), 42);
+    }
+
+    fn root_vfs() -> Vfs {
+        let fs = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &fs, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs
+    }
+
+    fn symlink_at(vfs: &Vfs, link: &str, target: &str) {
+        let (parent, name) = vfs.parent(link).unwrap();
+        parent.symlink(&name, target).unwrap();
+    }
+
+    fn assert_same_inode(left: &InodeRef, right: &InodeRef) {
+        assert!(
+            Arc::ptr_eq(left, right),
+            "expected the same inode, got {} and {}",
+            left.ino().get(),
+            right.ino().get()
+        );
+    }
+
+    #[test]
+    fn relative_symlink_resolves_against_link_directory() {
+        let vfs = root_vfs();
+        vfs.mkdir("/a", Mode::new(0o755)).unwrap();
+        vfs.mkdir("/b", Mode::new(0o755)).unwrap();
+        vfs.create("/b/file", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/a/link", "../b/file");
+
+        let expected = vfs.resolve("/b/file").unwrap();
+        let resolved = vfs.resolve("/a/link").unwrap();
+        assert_same_inode(&resolved, &expected);
+        assert_eq!(resolved.file_type(), FileType::File);
+    }
+
+    #[test]
+    fn absolute_symlink_anchors_at_global_root() {
+        let vfs = root_vfs();
+        vfs.mkdir("/usr", Mode::new(0o755)).unwrap();
+        vfs.mkdir("/usr/lib", Mode::new(0o755)).unwrap();
+        vfs.create("/usr/lib/os-release", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/lib64", "/usr/lib");
+
+        let resolved = vfs.resolve("/lib64/os-release").unwrap();
+        assert_same_inode(&resolved, &vfs.resolve("/usr/lib/os-release").unwrap());
+        assert_eq!(
+            vfs.resolve_from_root("/", "/", "/lib64/os-release")
+                .unwrap(),
+            "/usr/lib/os-release"
+        );
+    }
+
+    #[test]
+    fn symlink_chain_resolves() {
+        let vfs = root_vfs();
+        vfs.mkdir("/usr", Mode::new(0o755)).unwrap();
+        vfs.mkdir("/usr/bin", Mode::new(0o755)).unwrap();
+        vfs.create("/usr/bin/true", Mode::new(0o755)).unwrap();
+        symlink_at(&vfs, "/bin", "usr/bin");
+        symlink_at(&vfs, "/true", "/bin/true");
+
+        assert_same_inode(
+            &vfs.resolve("/true").unwrap(),
+            &vfs.resolve("/usr/bin/true").unwrap(),
+        );
+    }
+
+    #[test]
+    fn symlink_loop_returns_eloop() {
+        let vfs = root_vfs();
+        vfs.mkdir("/a", Mode::new(0o755)).unwrap();
+        symlink_at(&vfs, "/a/one", "two");
+        symlink_at(&vfs, "/a/two", "one");
+
+        assert_eq!(
+            vfs.resolve("/a/one").err().unwrap(),
+            KernelError::Abi(Errno::ELOOP)
+        );
+        assert_eq!(
+            vfs.resolve_nofollow("/a/one").unwrap().file_type(),
+            FileType::Symlink
+        );
+    }
+
+    #[test]
+    fn symlink_chain_limit_is_forty() {
+        let vfs = root_vfs();
+        vfs.mkdir("/chain", Mode::new(0o755)).unwrap();
+        vfs.create("/chain/end", Mode::new(0o644)).unwrap();
+        for index in 0..40 {
+            let link = format!("/chain/l{index}");
+            let target = if index == 39 {
+                String::from("end")
+            } else {
+                format!("l{}", index + 1)
+            };
+            symlink_at(&vfs, &link, &target);
+        }
+        assert_same_inode(
+            &vfs.resolve("/chain/l0").unwrap(),
+            &vfs.resolve("/chain/end").unwrap(),
+        );
+
+        vfs.mkdir("/chain2", Mode::new(0o755)).unwrap();
+        vfs.create("/chain2/end", Mode::new(0o644)).unwrap();
+        for index in 0..41 {
+            let link = format!("/chain2/l{index}");
+            let target = if index == 40 {
+                String::from("end")
+            } else {
+                format!("l{}", index + 1)
+            };
+            symlink_at(&vfs, &link, &target);
+        }
+        assert_eq!(
+            vfs.resolve("/chain2/l0").err().unwrap(),
+            KernelError::Abi(Errno::ELOOP)
+        );
+    }
+
+    #[test]
+    fn dotdot_components_clamp_at_root() {
+        let vfs = root_vfs();
+        vfs.mkdir("/a", Mode::new(0o755)).unwrap();
+        vfs.mkdir("/a/b", Mode::new(0o755)).unwrap();
+        symlink_at(&vfs, "/a/b/up", "../../..");
+        symlink_at(&vfs, "/a/b/abs", "/../../..");
+
+        let root = vfs.resolve("/").unwrap();
+        assert_same_inode(&vfs.resolve("/a/b/up").unwrap(), &root);
+        assert_same_inode(&vfs.resolve("/a/b/abs").unwrap(), &root);
+        assert_same_inode(&vfs.resolve("/../../..").unwrap(), &root);
+    }
+
+    #[test]
+    fn symlink_to_directory_tracks_dotdot() {
+        let vfs = root_vfs();
+        vfs.mkdir("/real", Mode::new(0o755)).unwrap();
+        vfs.create("/real/x", Mode::new(0o644)).unwrap();
+        vfs.create("/x", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/p", "real");
+
+        assert_same_inode(
+            &vfs.resolve("/p/x").unwrap(),
+            &vfs.resolve("/real/x").unwrap(),
+        );
+        assert_same_inode(
+            &vfs.resolve("/p/../x").unwrap(),
+            &vfs.resolve("/x").unwrap(),
+        );
+        assert_same_inode(&vfs.resolve("/p/..").unwrap(), &vfs.resolve("/").unwrap());
+    }
+
+    #[test]
+    fn nofollow_returns_the_final_symlink() {
+        let vfs = root_vfs();
+        vfs.create("/target", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/link", "target");
+
+        let link = vfs.resolve_nofollow("/link").unwrap();
+        assert_eq!(link.file_type(), FileType::Symlink);
+        let mut payload = [0u8; 6];
+        let read = link.read(0, &mut payload).unwrap();
+        assert_eq!(&payload[..read], b"target");
+        assert_same_inode(
+            &vfs.resolve("/link").unwrap(),
+            &vfs.resolve("/target").unwrap(),
+        );
+        assert_eq!(
+            vfs.resolve_relative_nofollow("/", "link")
+                .unwrap()
+                .file_type(),
+            FileType::Symlink
+        );
+    }
+
+    #[test]
+    fn snapshot_walk_follows_and_can_disable_nofollow() {
+        let vfs = root_vfs();
+        vfs.mkdir("/usr", Mode::new(0o755)).unwrap();
+        vfs.mkdir("/usr/lib", Mode::new(0o755)).unwrap();
+        vfs.create("/usr/lib/os-release", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/lib64", "usr/lib");
+
+        let (mount, path) = vfs.mount_snapshot("/lib64/os-release").unwrap();
+        assert_same_inode(
+            &walk_mount(&mount, &path).unwrap(),
+            &vfs.resolve("/usr/lib/os-release").unwrap(),
+        );
+
+        let (mount, path) = vfs.mount_snapshot("/lib64").unwrap();
+        assert_eq!(
+            walk_mount_nofollow(&mount, &path).unwrap().file_type(),
+            FileType::Symlink
+        );
+        assert_same_inode(
+            &walk_mount(&mount, &path).unwrap(),
+            &vfs.resolve("/usr/lib").unwrap(),
+        );
+    }
+
+    #[test]
+    fn snapshot_walk_anchors_absolute_links_at_mount_target() {
+        let base = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &base, "tmpfs", MountFlags::empty())
+            .unwrap();
+        let rootfs = Tmpfs::new();
+        vfs.mount_fs("/mnt", &rootfs, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mkdir("/mnt/usr", Mode::new(0o755)).unwrap();
+        vfs.create("/mnt/usr/lib", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/mnt/lib64", "/usr/lib");
+
+        let (mount, path) = vfs.mount_snapshot("/mnt/lib64").unwrap();
+        assert_same_inode(
+            &walk_mount(&mount, &path).unwrap(),
+            &vfs.resolve("/mnt/usr/lib").unwrap(),
+        );
+        assert_eq!(
+            walk_mount(&mount, "/usr/lib").err().unwrap(),
+            KernelError::Abi(Errno::EXDEV)
+        );
+    }
+
+    fn arch_rootfs(vfs: &mut Vfs) {
+        vfs.mkdir("/mnt", Mode::new(0o755)).ok();
+        let rootfs = Tmpfs::new();
+        vfs.mount_fs("/mnt", &rootfs, "tmpfs", MountFlags::empty())
+            .unwrap();
+        for directory in ["usr", "usr/lib", "lib", "lib/systemd", "sbin", "etc"] {
+            vfs.mkdir(&format!("/mnt/{directory}"), Mode::new(0o755))
+                .unwrap();
+        }
+        vfs.create("/mnt/usr/lib/os-release", Mode::new(0o644))
+            .unwrap();
+        vfs.create("/mnt/lib/systemd/systemd", Mode::new(0o755))
+            .unwrap();
+        vfs.create("/mnt/etc/passwd", Mode::new(0o644)).unwrap();
+        symlink_at(vfs, "/mnt/lib64", "usr/lib");
+        symlink_at(vfs, "/mnt/sbin/init", "../lib/systemd/systemd");
+    }
+
+    #[test]
+    fn chroot_resolves_arch_rootfs_links() {
+        let mut vfs = root_vfs();
+        arch_rootfs(&mut vfs);
+        vfs.mkdir("/etc", Mode::new(0o755)).unwrap();
+        vfs.create("/etc/passwd", Mode::new(0o644)).unwrap();
+
+        assert_eq!(
+            vfs.resolve_from_root("/mnt", "/", "/sbin/init").unwrap(),
+            "/mnt/lib/systemd/systemd"
+        );
+        assert_eq!(
+            vfs.resolve_from_root("/mnt", "/", "/lib64/os-release")
+                .unwrap(),
+            "/mnt/usr/lib/os-release"
+        );
+        assert_same_inode(
+            &vfs.resolve_from_root_with("/mnt", "/", "/sbin/init", true)
+                .unwrap()
+                .0,
+            &vfs.resolve("/mnt/lib/systemd/systemd").unwrap(),
+        );
+        assert_eq!(
+            vfs.resolve("/sbin/init").err().unwrap(),
+            KernelError::NotFound
+        );
+    }
+
+    #[test]
+    fn chroot_relative_cwd_and_dotdot_clamp() {
+        let mut vfs = root_vfs();
+        arch_rootfs(&mut vfs);
+
+        assert_eq!(
+            vfs.resolve_from_root("/mnt", "/sbin", "init").unwrap(),
+            "/mnt/lib/systemd/systemd"
+        );
+        assert_eq!(
+            vfs.resolve_from_root("/mnt", "sbin", "../lib").unwrap(),
+            "/mnt/lib"
+        );
+        assert_eq!(
+            vfs.resolve_from_root("/mnt", "/sbin", "../..").unwrap(),
+            "/mnt"
+        );
+        assert_eq!(
+            vfs.resolve_from_root("/mnt", "/sbin", "/../..").unwrap(),
+            "/mnt"
+        );
+    }
+
+    #[test]
+    fn chroot_never_escapes_the_logical_root() {
+        let mut vfs = root_vfs();
+        arch_rootfs(&mut vfs);
+        vfs.mkdir("/etc", Mode::new(0o755)).unwrap();
+        vfs.create("/etc/passwd", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/mnt/escape", "../../../etc/passwd");
+        symlink_at(&vfs, "/mnt/abs", "/etc/passwd");
+        symlink_at(&vfs, "/mnt/climb", "/../../etc/passwd");
+
+        let inside = vfs.resolve("/mnt/etc/passwd").unwrap();
+        let outside = vfs.resolve("/etc/passwd").unwrap();
+        for path in ["/escape", "/abs", "/climb"] {
+            let canonical = vfs.resolve_from_root("/mnt", "/", path).unwrap();
+            assert_eq!(canonical, "/mnt/etc/passwd");
+            assert_same_inode(
+                &vfs.resolve_from_root_with("/mnt", "/", path, true)
+                    .unwrap()
+                    .0,
+                &inside,
+            );
+        }
+        assert!(!Arc::ptr_eq(&inside, &outside));
+    }
+
+    #[test]
+    fn chroot_nofollow_keeps_the_final_link() {
+        let mut vfs = root_vfs();
+        arch_rootfs(&mut vfs);
+
+        assert_eq!(
+            vfs.resolve_from_root_nofollow("/mnt", "/", "/sbin/init")
+                .unwrap(),
+            "/mnt/sbin/init"
+        );
+        let (inode, canonical) = vfs
+            .resolve_from_root_with("/mnt", "/", "/sbin/init", false)
+            .unwrap();
+        assert_eq!(canonical, "/mnt/sbin/init");
+        assert_eq!(inode.file_type(), FileType::Symlink);
+    }
+
+    #[test]
+    fn vfs_crosses_nested_mounts_through_symlinks() {
+        let base = Tmpfs::new();
+        let srv = Tmpfs::new();
+        let inner = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &base, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mount_fs("/srv", &srv, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mount_fs("/srv/inner", &inner, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.create("/srv/data", Mode::new(0o644)).unwrap();
+        vfs.create("/srv/inner/x", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/jump", "/srv/data");
+        symlink_at(&vfs, "/deep", "/srv/inner/x");
+
+        assert_same_inode(
+            &vfs.resolve("/jump").unwrap(),
+            &vfs.resolve("/srv/data").unwrap(),
+        );
+        assert_same_inode(
+            &vfs.resolve("/deep").unwrap(),
+            &vfs.resolve("/srv/inner/x").unwrap(),
+        );
+        assert_eq!(
+            vfs.resolve_from_root("/", "/", "/jump").unwrap(),
+            "/srv/data"
+        );
+        assert_eq!(
+            vfs.resolve_from_root("/", "/", "/deep").unwrap(),
+            "/srv/inner/x"
+        );
+    }
+
+    #[test]
+    fn file_symlink_traversal_is_enotdir() {
+        let vfs = root_vfs();
+        vfs.create("/file", Mode::new(0o644)).unwrap();
+        symlink_at(&vfs, "/link", "file");
+
+        assert_eq!(
+            vfs.resolve("/link/..").err().unwrap(),
+            KernelError::Abi(Errno::ENOTDIR)
+        );
+        assert_eq!(
+            vfs.resolve("/file/.").err().unwrap(),
+            KernelError::Abi(Errno::ENOTDIR)
+        );
     }
 }

@@ -33,6 +33,22 @@ impl ProcBackend for MockBackend {
         b"tmpfs / tmpfs rw 0 0\nmock /proc mock ro 0 0\n".to_vec()
     }
 
+    fn mountinfo(&self) -> Vec<u8> {
+        b"1 1 0:1 / / rw - tmpfs tmpfs rw\n2 1 0:2 / /proc ro - mock mock ro\n".to_vec()
+    }
+
+    fn cgroup(&self) -> Vec<u8> {
+        b"0::/mock.slice\n".to_vec()
+    }
+
+    fn devices(&self) -> Vec<u8> {
+        b"Character devices:\n  4 ttyS\n\nBlock devices:\n  253 vda\n".to_vec()
+    }
+
+    fn partitions(&self) -> Vec<u8> {
+        b"major minor  #blocks  name\n\n 253        0       4096 vda\n".to_vec()
+    }
+
     fn process_ids(&self) -> Vec<u64> {
         alloc::vec![7, 42]
     }
@@ -141,6 +157,8 @@ fn root_directory_is_read_only_and_lists_static_entries() {
         "cmdline",
         "filesystems",
         "mounts",
+        "devices",
+        "partitions",
     ] {
         assert!(
             entries.iter().any(|entry| entry.name == name),
@@ -171,6 +189,10 @@ fn fallback_files_have_the_expected_contents() {
         b"Cached:",
     ] {
         assert!(contains(&meminfo, key), "missing meminfo key");
+    }
+    let filesystems = read_all(&root.lookup("filesystems").unwrap());
+    for name in [b"proc".as_slice(), b"devpts", b"tmpfs", b"ext4"] {
+        assert!(contains(&filesystems, name), "missing filesystem");
     }
 }
 
@@ -208,6 +230,36 @@ fn backend_drives_root_files_and_process_listing() {
             "missing {name}"
         );
     }
+}
+
+#[test]
+fn self_serves_mountinfo_and_cgroup_from_the_backend() {
+    let _lock = TEST_LOCK.lock();
+    let _reset = install_mock();
+    let root = mount_ro();
+    let self_dir = root.lookup("self").unwrap();
+    assert_eq!(
+        read_all(&self_dir.lookup("mountinfo").unwrap()),
+        MOCK.mountinfo()
+    );
+    assert_eq!(read_all(&self_dir.lookup("cgroup").unwrap()), MOCK.cgroup());
+    assert_eq!(read_all(&root.lookup("devices").unwrap()), MOCK.devices());
+    assert_eq!(
+        read_all(&root.lookup("partitions").unwrap()),
+        MOCK.partitions()
+    );
+}
+
+#[test]
+fn fallback_serves_basic_mountinfo_cgroup_devices_and_partitions() {
+    let _lock = TEST_LOCK.lock();
+    let _reset = BackendReset;
+    let root = mount_ro();
+    let self_dir = root.lookup("self").unwrap();
+    assert_eq!(read_all(&self_dir.lookup("mountinfo").unwrap()), MOUNTINFO);
+    assert_eq!(read_all(&self_dir.lookup("cgroup").unwrap()), CGROUP);
+    assert_eq!(read_all(&root.lookup("devices").unwrap()), DEVICES);
+    assert_eq!(read_all(&root.lookup("partitions").unwrap()), PARTITIONS);
 }
 
 #[test]
@@ -329,7 +381,7 @@ fn vfs_readlink_follows_self_exe() {
     let mut vfs = Vfs::new();
     vfs.mount_fs("/proc", &fs, "proc", MountFlags::RDONLY)
         .unwrap();
-    let exe = vfs.resolve("/proc/self/exe").unwrap();
+    let exe = vfs.resolve_nofollow("/proc/self/exe").unwrap();
     assert_eq!(exe.file_type(), FileType::Symlink);
     assert_eq!(read_all(&exe), b"/bin/mock");
 }
