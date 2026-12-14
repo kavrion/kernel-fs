@@ -13,21 +13,25 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | Test | Tests | Cubre |
 |---|---:|---|
 | `path::tests::*` | 5 | normalización, join, límites, split |
+| `vfs::tests::*` | 23 | resolución, symlinks y chroot, montajes anidados, `ro`, umount, identidad de caché y snapshots |
+| `mount::tests::*` | 5 | flags, cobertura de prefijos, IDs únicos y montajes anidados |
 | `tmpfs::tests::*` | 16 | crear/leer/escribir, sparse, truncate, readdir, errores, identidad de caché, `mknod` de ficheros/FIFOs y xattrs (`user.*`, flags, límites, hard links y `ENODATA`); los symlinks/hard links/rename se cubren desde `vfs/tests` del kernel |
 | `cpio_fs::tests::*` | 8 | índice por prefijo, inos deterministas, `cache_id`, symlinks, `EROFS` |
-| `procfs::tests::*` | 9 | backend dinámico, `self`, readlink, fallback, `EROFS`, VFS `ro` |
-| `devfs::tests::*` | 10 | árbol y modos de nodos, null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque, lectura por sectores, `EROFS`, `readdir` dinámico y validación de nombres |
-| `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
-| `vfs::tests::*` | 7 | resolución, montaje anidado, `ro`, umount, identidad de caché |
-| `mount::tests::*` | 3 | flags y cobertura de prefijos |
+| `procfs::tests::*` | 11 | backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro` |
+| `procfs::fdinfo_tests::*` | 4 | formato `pos:`/`flags:`/`mnt_id:`/`ino:`/`Pid:`, listado dinámico, `lookup` de fd cerrado y contenido del backend |
+| `devfs::tests::*` | 15 | árbol y modos de nodos, null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, `readdir` dinámico y validación de nombres |
+| `devpts::tests::*` | 4 | montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS` |
+| `char::tests::*` | 2 | tokens de mapping (retain/release por página) y validación de nombres |
 | `ext4::tests::*` | 7 | magic, geometría, offsets, extents, `mount_ro` |
-| `ext4_fs::tests::*` | 3 | adaptador de dispositivo, error de montaje, mapeo de errores |
+| `ext4_fs::tests::*` | 8 | adaptador de dispositivo, modos de montaje, mapeo de errores de lectura/escritura |
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
+| `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
 | `overlay::tests::*` | 39 | lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY` |
-| `sysfs` | 1 | nombre y `NotSupported` |
-| `block::tests::*` | 6 | CRC32, lectura de sectores, PartitionDevice y límites |
+| `sysfs::tests::*` | 16 | clases tty/block/net/input, atributos `dev`/`uevent`/`subsystem`, inventario y errores |
+| `cgroup2::tests::*` | 16 | inventario de atributos, `memory.*`/`pids.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs deduplicados, `populated` recursivo, hooks y VFS |
+| `block::tests::*` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura reenviada y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
-| **Total** | **156** | |
+| **Total** | **229** | |
 
 ## 3. Limitaciones y próximos pasos
 
@@ -84,3 +88,12 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   virtio-fs. F3.3-a/b/c ya cerraron los nodos de bloque, el 9p RO y el 9p RW;
   queda la deuda de servidor TCP y red externa en `kernel-tests`.
 - `sysfs` devuelve `NotSupported` por diseño.
+- cgroup2 es un árbol en memoria sin controladores reales: `memory.current`,
+  `memory.peak`, `memory.stat`, `memory.events`, `pids.events` y `pids.peak`
+  son constantes o contadores de laboratorio; `memory.max`/`high`/`low`/`min`,
+  `memory.swap.max` y `pids.max` se guardan pero no se aplican. Los PIDs
+  escritos en `cgroup.procs` se deduplican por nodo y no hay notificación de
+  salida: sobreviven hasta el `rmdir`, que no comprueba su presencia. La raíz
+  informa `populated 2` por compatibilidad histórica; el resto usa `0`/`1`.
+  `cgroup.procs` de lectura sigue devolviendo el PID actual del hook y no la
+  lista registrada.

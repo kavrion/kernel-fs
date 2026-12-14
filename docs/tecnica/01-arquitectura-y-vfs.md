@@ -28,7 +28,10 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
 
 `Vfs` no conoce drivers concretos: solo recibe `MountPoint` con un
 `Arc<dyn Inode>` raíz. `MountPoint` se construye a partir de un
-`dyn FileSystem` mediante `Vfs::mount_fs`.
+`dyn FileSystem` mediante `Vfs::mount_fs`. Cada `MountPoint` recibe un `id`
+monotónico (nunca 0 y nunca reutilizado) al construirse; `covering_mount`
+elige el target más largo y `mount_id_for_path` expone esa identidad al
+kernel para `statx` y `/proc/<pid>/fdinfo`.
 
 ## 2. Módulos
 
@@ -36,7 +39,7 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
 |---|---|
 | `vfs` | Traits, `InodeFile`, `Vfs`, `DirEntry`, `StatFs`, bits `S_IF*` |
 | `path` | Normalización léxica, join contra `cwd`, split y validación |
-| `mount` | Flags y punto de montaje |
+| `mount` | Flags, punto de montaje e identidad `id` estable (`AtomicU64`); `covering_mount`/`mount_id_for_path` |
 | `block` | Trait `BlockDevice`, `BLOCK_SIZE` y `PartitionDevice` |
 | `partition` | Parser MBR/GPT, CRC32, protective MBR y `Partition` |
 | `tmpfs` | Driver en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadata mutable, rename vía take/put y xattrs `user.*` |
@@ -46,7 +49,7 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
 | `ninep` | Cliente 9P2000.L read-write: `NinePFs`, `NinePInode`, `NinePChannel`, fids y mensajes (`ninep/proto.rs`, `ninep/inode.rs`) |
 | `btrfs` | Superbloque, `probe`/`mount_ro` |
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
-| `procfs` | procfs read-only con backend dinámico (`ProcBackend`) y fallback estático |
+| `procfs` | procfs read-only con backend dinámico (`ProcBackend`), `fdinfo` y fallback estático |
 | `sysfs` | Esqueleto del FS de dispositivos |
 | `devfs` | devtmpfs con nodos de carácter, callbacks de consola y registro global de dispositivos de bloque (`S_IFBLK`) |
 
@@ -161,7 +164,9 @@ resolviendo bajo lock porque solo se usan con tmpfs.
 
 ## 6. Montajes
 
-- `MountPoint::new` normaliza el target y exige que sea absoluto.
+- `MountPoint::new` normaliza el target, exige que sea absoluto y asigna un
+  `id` monotónico (nunca 0). `covering_mount`/`mount_id_for_path` resuelven el
+  montaje que cubre una ruta para `statx` y `fdinfo`.
 - `Vfs::mount` rechaza targets duplicados con `AlreadyExists`.
 - `Vfs::umount` rechaza `/` con `Busy` y exige coincidencia exacta.
 - `MountFlags` es interno del kernel, no el ABI `MS_*` de `mount(2)`.

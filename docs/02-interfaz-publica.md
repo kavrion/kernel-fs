@@ -18,6 +18,10 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
 - `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name` y límites
   (`MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`).
 - `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...) y `MountPoint`.
+  Cada `MountPoint` recibe un `id` monotónico al construirse (nunca 0 y nunca
+  reutilizado); `covering_mount(mounts, path)` elige el target más largo y
+  `mount_id_for_path(mounts, path)` devuelve su identidad. El kernel usa esa
+  consulta para `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` y para `fdinfo`.
 - `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, symlinks y FIFOs;
   lectura, escritura, truncado, `lookup`, `readdir`, `unlink`, `rmdir`,
   `mknod` (`S_IFREG` vacío y `S_IFIFO`; char/block/socket `EOPNOTSUPP`),
@@ -67,8 +71,10 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `NotSupported` y `cache_id` sigue siendo `None`.
 - `procfs`: `ProcFs` read-only con backend dinámico inyectable (`ProcBackend`):
   `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
-  `/proc/<pid>/{stat,status,cmdline,maps,exe,fd}`, alias `/proc/self`; mantiene
-  un árbol estático de fallback si no hay backend.
+  `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fdinfo}`, alias `/proc/self`;
+  mantiene un árbol estático de fallback si no hay backend. `fdinfo/<fd>` usa
+  `ProcBackend::fdinfo` y el snapshot `ProcFdInfo` (`pos`, `flags`, `mnt_id`,
+  `ino` y `pid` opcional para pidfds).
 - `char`: contrato mínimo y object-safe `CharDevice`
   (`read`/`write`/`ioctl`/`poll`/`mmap`/`open`/`is_tty`) y `DeviceMapping`
   (`len`, `page_physical`, `retain`, `release`) para memoria de dispositivo
@@ -104,4 +110,16 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   La implementación se divide en `overlay.rs`, `overlay/copy.rs`,
   `overlay/links.rs` y `overlay/xattr.rs`. `OverlayConfig` conserva el triple
   textual lower/upper/work para el futuro parser de datos de montaje.
+- `cgroup2`: `Cgroup2Fs` monta la jerarquía unificada en memoria. Expone los
+  atributos core (`cgroup.controllers`, `cgroup.subtree_control`,
+  `cgroup.procs`, `cgroup.threads`, `cgroup.events`, `cgroup.type`,
+  `cgroup.max.*`, `cgroup.stat`, `cgroup.kill`, `cgroup.freeze`,
+  `cgroup.pressure`) y los de systemd: `memory.current/max/high/low/min/peak`,
+  `memory.swap.current/max`, `memory.stat`, `memory.events`,
+  `memory.oom.group`, `pids.current/max`, `pids.events` y `pids.peak`. Los
+  límites se guardan por nodo con `u64::MAX` para `max` y no se aplican; las
+  escrituras aceptan `max` o dígitos (`EINVAL` en otro caso) y los atributos de
+  solo lectura devuelven `EROFS`. `set_process_hooks(current_pid, pid_exists)`
+  y `clear_process_hooks()` conectan la validación de PIDs; `CONTROLLERS` es la
+  lista publicada por `cgroup.controllers`.
 - `sysfs`: placeholder que devuelve `NotSupported`.

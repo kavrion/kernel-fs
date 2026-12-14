@@ -3,7 +3,7 @@
 Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md).
 
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
-  política `cache_sharable`: implementados; la suite de host suma 163 tests.
+  política `cache_sharable`: implementados; la suite de host suma 223 tests.
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -39,8 +39,11 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `NotSupported`. `cache_id` es `None`, `filesystem_id` es el `fs_id` del
   cliente y `msize` máximo 8192.
 - procfs: árbol read-only con backend dinámico opcional (`ProcBackend`) y
-  fallback estático; expone `uptime`, `meminfo`, `mounts`, `/proc/<pid>` y
-  `/proc/self`, y sin backend mantiene el contenido fijo anterior.
+  fallback estático; expone `uptime`, `meminfo`, `mounts`, `/proc/<pid>`,
+  `/proc/self`, `/proc/<pid>/fd` y `/proc/<pid>/fdinfo/<fd>` (contenido
+  `pos:`, `flags:`, `mnt_id:`, `ino:` y `Pid:` para pidfds), y sin backend
+  mantiene el contenido fijo anterior. `MountPoint::id` da identidad estable
+  a cada montaje para `statx` y `fdinfo`.
 - devtmpfs: árbol estático de nodos de carácter más los dispositivos de bloque
   y los nodos de carácter dinámicos de sus registros globales. No hay hotplug
   ni `uevent`, pero registrar o retirar un bloque o un carácter cambia
@@ -77,8 +80,16 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   block sale de devfs y `eth0`/`event0` son fijos de laboratorio.
 - cgroup2: árbol en memoria con `mkdir`/`rmdir`, `cgroup.procs`/`threads`
   validados contra la tabla de procesos y `subtree_control` estilo systemd;
-  `chmod`/`chown`/`utimensat` y `O_TRUNC` se aceptan como en kernfs, y
-  `memory.*`/`pids.*` siguen ausentes.
+  `chmod`/`chown`/`utimensat` y `O_TRUNC` se aceptan como en kernfs. Expone
+  `memory.current/max/high/low/min/peak`, `memory.swap.current/max`,
+  `memory.stat`, `memory.events`, `memory.oom.group`, `pids.current/max`,
+  `pids.events` y `pids.peak`; los límites se guardan por nodo con `max`
+  (=`u64::MAX`), las escrituras aceptan `max` o dígitos y los archivos de solo
+  lectura devuelven `EROFS`. No hay controladores reales (current/stat/events
+  son constantes y los límites no se aplican). Los PIDs escritos en
+  `cgroup.procs` se deduplican por nodo y alimentan `pids.current`, `pids.peak`
+  y `cgroup.events:populated` (recursivo en nodos no raíz; la raíz conserva
+  `2`); no hay notificación de salida y las entradas viven hasta el `rmdir`.
 - El page cache y sus pins viven en `kernel`; este crate solo expone
   `cache_id` y `cache_sharable`. Sin dentry cache ni resolución de symlinks en
   el path walk (`MAX_SYMLINKS` reservado) y sin permisos por proceso todavía.

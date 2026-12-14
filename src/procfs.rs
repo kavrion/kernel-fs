@@ -76,7 +76,20 @@ const STATIC_INO_BASE: u64 = 16;
 /// Base of the per-PID inode range.
 const PID_INO_BASE: u64 = 0x1000_0000;
 /// Inode stride per PID; leaves room for the fixed and dynamic children.
-const PID_INO_STRIDE: u64 = 128;
+///
+/// `FD_MAX` is 512 in the kernel, so `fd` links and `fdinfo` files reserve
+/// separate 1024-slot ranges below this stride.
+const PID_INO_STRIDE: u64 = 4096;
+/// Offset of the `/proc/<pid>/fd` directory inside the PID range.
+const FD_DIR_OFFSET: u64 = 8;
+/// Offset of the `/proc/<pid>/fdinfo` directory inside the PID range.
+const FDINFO_DIR_OFFSET: u64 = 9;
+/// Offset of `/proc/<pid>/exe` inside the PID range.
+const EXE_LINK_OFFSET: u64 = 48;
+/// Base offset of `/proc/<pid>/fd/<fd>` links inside the PID range.
+const FD_LINK_OFFSET: u64 = 1024;
+/// Base offset of `/proc/<pid>/fdinfo/<fd>` files inside the PID range.
+const FDINFO_FILE_OFFSET: u64 = 2048;
 /// PID used by the static fallback tree.
 const FALLBACK_PID: u64 = 1;
 
@@ -106,6 +119,25 @@ pub struct ProcProcess {
     /// Start time in timer ticks, or zero when the backend does not track it.
     pub start_ticks: u64,
 }
+/// Per-descriptor metadata for `/proc/<pid>/fdinfo/<fd>`.
+///
+/// The backend fills this snapshot from its descriptor table; procfs only
+/// formats it. `pid` is set for pidfd descriptors, which Linux reports with an
+/// extra `Pid:` line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcFdInfo {
+    /// Current file offset.
+    pub pos: u64,
+    /// `O_*` flags reported by `F_GETFL` plus `O_CLOEXEC`.
+    pub flags: u32,
+    /// Mount identity that owns the descriptor path, or 0 when unknown.
+    pub mnt_id: u64,
+    /// Inode number reported by `fstat`.
+    pub ino: u64,
+    /// Target PID of a pidfd descriptor.
+    pub pid: Option<u64>,
+}
+
 /// Kernel-state source for [`ProcFs`].
 ///
 /// Implementations must be cheap and must not block. Every method returns an
@@ -162,6 +194,14 @@ pub trait ProcBackend: Send + Sync {
     /// Open descriptor numbers of `pid`, used by `/proc/<pid>/fd`.
     fn process_fds(&self, _pid: u64) -> Vec<u64> {
         Vec::new()
+    }
+    /// Metadata for `/proc/<pid>/fdinfo/<fd>`.
+    ///
+    /// Returns `None` when the descriptor is not open. Backends that cannot
+    /// see the descriptor table keep the default and procfs serves an empty
+    /// `fdinfo` directory.
+    fn fdinfo(&self, _pid: u64, _fd: u64) -> Option<ProcFdInfo> {
+        None
     }
     /// PID of the running process, used to resolve `/proc/self`.
     fn self_pid(&self) -> u64;
@@ -335,6 +375,8 @@ enum Node {
     ProcessFile { pid: ProcPid, file: ProcessFile },
     FdDir(ProcPid),
     FdLink { pid: ProcPid, fd: u64 },
+    FdInfoDir(ProcPid),
+    FdInfoFile { pid: ProcPid, fd: u64 },
     ExeLink(ProcPid),
 }
 
@@ -345,21 +387,29 @@ impl Node {
             Self::StaticFile(file) => file.ino(),
             Self::Process(pid) => pid_ino(pid.fallback()),
             Self::ProcessFile { pid, file } => pid_ino(pid.fallback()).wrapping_add(file.offset()),
-            Self::FdDir(pid) => pid_ino(pid.fallback()).wrapping_add(8),
-            Self::FdLink { pid, fd } => pid_ino(pid.fallback()).wrapping_add(64 + fd),
-            Self::ExeLink(pid) => pid_ino(pid.fallback()).wrapping_add(48),
+            Self::FdDir(pid) => pid_ino(pid.fallback()).wrapping_add(FD_DIR_OFFSET),
+            Self::FdLink { pid, fd } => pid_ino(pid.fallback()).wrapping_add(FD_LINK_OFFSET + fd),
+            Self::FdInfoDir(pid) => pid_ino(pid.fallback()).wrapping_add(FDINFO_DIR_OFFSET),
+            Self::FdInfoFile { pid, fd } => {
+                pid_ino(pid.fallback()).wrapping_add(FDINFO_FILE_OFFSET + fd)
+            }
+            Self::ExeLink(pid) => pid_ino(pid.fallback()).wrapping_add(EXE_LINK_OFFSET),
         }
     }
     fn mode(self) -> Mode {
         match self {
-            Self::Root | Self::Process(_) | Self::FdDir(_) => Mode::new(ROOT_MODE),
-            Self::StaticFile(_) | Self::ProcessFile { .. } => Mode::new(FILE_MODE),
+            Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => {
+                Mode::new(ROOT_MODE)
+            }
+            Self::StaticFile(_) | Self::ProcessFile { .. } | Self::FdInfoFile { .. } => {
+                Mode::new(FILE_MODE)
+            }
             Self::FdLink { .. } | Self::ExeLink(_) => Mode::new(LINK_MODE),
         }
     }
     fn size(self) -> u64 {
         match self {
-            Self::Root | Self::Process(_) | Self::FdDir(_) => 0,
+            Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => 0,
             Self::StaticFile(file) => file.content().len() as u64,
             Self::ProcessFile { pid, file } => process_content(pid, file)
                 .map_or(0, |data| u64::try_from(data.len()).unwrap_or(u64::MAX)),
@@ -367,6 +417,8 @@ impl Node {
                 let name = format!("fd/{fd}");
                 link_content(pid, &name).map_or(0, |data| u64::try_from(data.len()).unwrap_or(0))
             }
+            Self::FdInfoFile { pid, fd } => fdinfo_content(pid, fd)
+                .map_or(0, |data| u64::try_from(data.len()).unwrap_or(u64::MAX)),
             Self::ExeLink(pid) => {
                 link_content(pid, "exe").map_or(0, |data| u64::try_from(data.len()).unwrap_or(0))
             }
@@ -377,9 +429,11 @@ impl Node {
             Self::Root => root_lookup(name),
             Self::Process(pid) => process_lookup(pid, name),
             Self::FdDir(pid) => fd_lookup(pid, name),
+            Self::FdInfoDir(pid) => fdinfo_lookup(pid, name),
             Self::StaticFile(_)
             | Self::ProcessFile { .. }
             | Self::FdLink { .. }
+            | Self::FdInfoFile { .. }
             | Self::ExeLink(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
         }
     }
@@ -388,9 +442,11 @@ impl Node {
             Self::Root => Ok(root_entries()),
             Self::Process(pid) => process_entries(pid),
             Self::FdDir(pid) => fd_entries(pid),
+            Self::FdInfoDir(pid) => fdinfo_entries(pid),
             Self::StaticFile(_)
             | Self::ProcessFile { .. }
             | Self::FdLink { .. }
+            | Self::FdInfoFile { .. }
             | Self::ExeLink(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
         }
     }
@@ -404,8 +460,9 @@ impl Node {
                 let name = format!("fd/{fd}");
                 link_content(pid, &name).ok_or(KernelError::NotFound)?
             }
+            Self::FdInfoFile { pid, fd } => fdinfo_content(pid, fd).ok_or(KernelError::NotFound)?,
             Self::ExeLink(pid) => link_content(pid, "exe").ok_or(KernelError::NotFound)?,
-            Self::Root | Self::Process(_) | Self::FdDir(_) => {
+            Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => {
                 return Err(KernelError::Abi(Errno::EISDIR));
             }
         };
@@ -571,6 +628,7 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
                 },
                 "exe" => Node::ExeLink(pid),
                 "fd" => Node::FdDir(pid),
+                "fdinfo" => Node::FdInfoDir(pid),
                 _ => return Err(KernelError::NotFound),
             };
             Ok(wrap(node))
@@ -630,23 +688,34 @@ fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
     if has_backend {
         entries.push(DirEntry::new(
             String::from("exe"),
-            Ino::new(dir_ino.wrapping_add(48)),
+            Ino::new(dir_ino.wrapping_add(EXE_LINK_OFFSET)),
             FileType::Symlink,
         ));
         entries.push(DirEntry::new(
             String::from("fd"),
-            Ino::new(dir_ino.wrapping_add(8)),
+            Ino::new(dir_ino.wrapping_add(FD_DIR_OFFSET)),
+            FileType::Dir,
+        ));
+        entries.push(DirEntry::new(
+            String::from("fdinfo"),
+            Ino::new(dir_ino.wrapping_add(FDINFO_DIR_OFFSET)),
             FileType::Dir,
         ));
     }
     Ok(entries)
 }
 fn fd_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
+    let backend = backend().ok_or(KernelError::NotFound)?;
+    fd_lookup_with(backend, pid, name)
+}
+fn fd_lookup_with(backend: &dyn ProcBackend, pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
     if name.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    let backend = backend().ok_or(KernelError::NotFound)?;
     let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
+    if !backend.process_ids().contains(&resolved) {
+        return Err(KernelError::NotFound);
+    }
     let fd = name.parse::<u64>().map_err(|_| KernelError::NotFound)?;
     if !backend.process_fds(resolved).contains(&fd) {
         return Err(KernelError::NotFound);
@@ -655,13 +724,16 @@ fn fd_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
 }
 fn fd_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
     let backend = backend().ok_or(KernelError::NotFound)?;
+    fd_entries_with(backend, pid)
+}
+fn fd_entries_with(backend: &dyn ProcBackend, pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
     let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
-    if !process_exists(resolved) {
+    if !backend.process_ids().contains(&resolved) {
         return Err(KernelError::NotFound);
     }
     let dir_ino = pid_ino(resolved);
     let mut entries = Vec::new();
-    push_dots(&mut entries, dir_ino.wrapping_add(8), dir_ino);
+    push_dots(&mut entries, dir_ino.wrapping_add(FD_DIR_OFFSET), dir_ino);
     let mut fds = Vec::new();
     for fd in backend.process_fds(resolved) {
         if fds.contains(&fd) {
@@ -670,11 +742,85 @@ fn fd_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
         fds.push(fd);
         entries.push(DirEntry::new(
             format!("{fd}"),
-            Ino::new(dir_ino.wrapping_add(64 + fd)),
+            Ino::new(dir_ino.wrapping_add(FD_LINK_OFFSET + fd)),
             FileType::Symlink,
         ));
     }
     Ok(entries)
+}
+fn fdinfo_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
+    let backend = backend().ok_or(KernelError::NotFound)?;
+    fdinfo_lookup_with(backend, pid, name)
+}
+fn fdinfo_lookup_with(
+    backend: &dyn ProcBackend,
+    pid: ProcPid,
+    name: &str,
+) -> KernelResult<InodeRef> {
+    if name.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
+    if !backend.process_ids().contains(&resolved) {
+        return Err(KernelError::NotFound);
+    }
+    let fd = name.parse::<u64>().map_err(|_| KernelError::NotFound)?;
+    if !backend.process_fds(resolved).contains(&fd) {
+        return Err(KernelError::NotFound);
+    }
+    if backend.fdinfo(resolved, fd).is_none() {
+        return Err(KernelError::NotFound);
+    }
+    Ok(wrap(Node::FdInfoFile { pid, fd }))
+}
+fn fdinfo_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
+    let backend = backend().ok_or(KernelError::NotFound)?;
+    fdinfo_entries_with(backend, pid)
+}
+fn fdinfo_entries_with(backend: &dyn ProcBackend, pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
+    let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
+    if !backend.process_ids().contains(&resolved) {
+        return Err(KernelError::NotFound);
+    }
+    let dir_ino = pid_ino(resolved);
+    let mut entries = Vec::new();
+    push_dots(
+        &mut entries,
+        dir_ino.wrapping_add(FDINFO_DIR_OFFSET),
+        dir_ino,
+    );
+    let mut fds = Vec::new();
+    for fd in backend.process_fds(resolved) {
+        if fds.contains(&fd) || backend.fdinfo(resolved, fd).is_none() {
+            continue;
+        }
+        fds.push(fd);
+        entries.push(DirEntry::new(
+            format!("{fd}"),
+            Ino::new(dir_ino.wrapping_add(FDINFO_FILE_OFFSET + fd)),
+            FileType::File,
+        ));
+    }
+    Ok(entries)
+}
+fn fdinfo_content(pid: ProcPid, fd: u64) -> Option<Vec<u8>> {
+    let backend = backend()?;
+    fdinfo_content_with(backend, pid, fd)
+}
+fn fdinfo_content_with(backend: &dyn ProcBackend, pid: ProcPid, fd: u64) -> Option<Vec<u8>> {
+    let resolved = pid.resolve()?;
+    let info = backend.fdinfo(resolved, fd)?;
+    Some(fdinfo_text(&info))
+}
+fn fdinfo_text(info: &ProcFdInfo) -> Vec<u8> {
+    let mut text = format!(
+        "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n",
+        info.pos, info.flags, info.mnt_id, info.ino
+    );
+    if let Some(pid) = info.pid {
+        text.push_str(&format!("Pid:\t{pid}\n"));
+    }
+    text.into_bytes()
 }
 fn process_exists(pid: u64) -> bool {
     match backend() {
@@ -852,3 +998,155 @@ fn comm(process: &ProcProcess) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fdinfo_tests {
+    use super::*;
+    use kernel_abi::flags::OpenFlags;
+
+    struct Mock;
+
+    static MOCK: Mock = Mock;
+
+    impl ProcBackend for Mock {
+        fn uptime_ticks(&self) -> u64 {
+            0
+        }
+
+        fn meminfo(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn mounts(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn process_ids(&self) -> Vec<u64> {
+            alloc::vec![7]
+        }
+
+        fn process(&self, _pid: u64) -> Option<ProcProcess> {
+            None
+        }
+
+        fn process_fds(&self, pid: u64) -> Vec<u64> {
+            if pid == 7 {
+                alloc::vec![0, 3, 9]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn fdinfo(&self, pid: u64, fd: u64) -> Option<ProcFdInfo> {
+            match (pid, fd) {
+                (7, 0) => Some(ProcFdInfo {
+                    pos: 0,
+                    flags: OpenFlags::RDONLY.bits(),
+                    mnt_id: 11,
+                    ino: 1,
+                    pid: None,
+                }),
+                (7, 3) => Some(ProcFdInfo {
+                    pos: 42,
+                    flags: OpenFlags::RDWR.bits() | OpenFlags::CLOEXEC.bits(),
+                    mnt_id: 17,
+                    ino: 99,
+                    pid: None,
+                }),
+                _ => None,
+            }
+        }
+
+        fn self_pid(&self) -> u64 {
+            7
+        }
+
+        fn readlink(&self, _pid: u64, _name: &str) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn fdinfo_text_matches_the_linux_field_layout() {
+        let info = ProcFdInfo {
+            pos: 42,
+            flags: 0o2000002,
+            mnt_id: 17,
+            ino: 99,
+            pid: None,
+        };
+        assert_eq!(
+            fdinfo_text(&info),
+            b"pos:\t42\nflags:\t02000002\nmnt_id:\t17\nino:\t99\n"
+        );
+
+        let pidfd = ProcFdInfo {
+            pos: 0,
+            flags: OpenFlags::RDWR.bits(),
+            mnt_id: 17,
+            ino: 7,
+            pid: Some(7),
+        };
+        assert_eq!(
+            fdinfo_text(&pidfd),
+            b"pos:\t0\nflags:\t02\nmnt_id:\t17\nino:\t7\nPid:\t7\n"
+        );
+    }
+
+    #[test]
+    fn fdinfo_entries_list_only_open_descriptors_with_metadata() {
+        let entries = fdinfo_entries_with(&MOCK, ProcPid::Fixed(7)).expect("entries");
+        assert_eq!(entries[0].name, ".");
+        assert_eq!(entries[0].ino, Ino::new(pid_ino(7) + FDINFO_DIR_OFFSET));
+        assert_eq!(entries[1].name, "..");
+        assert_eq!(entries[1].ino, Ino::new(pid_ino(7)));
+
+        let names: Vec<&str> = entries[2..]
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["0", "3"]);
+        let fd3 = entries
+            .iter()
+            .find(|entry| entry.name == "3")
+            .expect("fd 3");
+        assert_eq!(fd3.file_type, FileType::File);
+        assert_eq!(fd3.ino, Ino::new(pid_ino(7) + FDINFO_FILE_OFFSET + 3));
+    }
+
+    #[test]
+    fn fdinfo_lookup_reports_missing_descriptors_as_not_found() {
+        let node = fdinfo_lookup_with(&MOCK, ProcPid::Fixed(7), "3").expect("fd 3");
+        assert_eq!(node.file_type(), FileType::File);
+        assert_eq!(node.mode(), Mode::new(FILE_MODE));
+
+        assert_eq!(
+            fdinfo_lookup_with(&MOCK, ProcPid::Fixed(7), "9").err(),
+            Some(KernelError::NotFound)
+        );
+        assert_eq!(
+            fdinfo_lookup_with(&MOCK, ProcPid::Fixed(7), "x").err(),
+            Some(KernelError::NotFound)
+        );
+        assert_eq!(
+            fdinfo_lookup_with(&MOCK, ProcPid::Fixed(7), "").err(),
+            Some(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            fdinfo_lookup_with(&MOCK, ProcPid::Fixed(8), "3").err(),
+            Some(KernelError::NotFound)
+        );
+        assert!(fdinfo_lookup_with(&MOCK, ProcPid::Fixed(7), "0").is_ok());
+    }
+
+    #[test]
+    fn fdinfo_content_uses_the_backend_snapshot() {
+        let content = fdinfo_content_with(&MOCK, ProcPid::Fixed(7), 3).expect("fd 3 content");
+        assert_eq!(
+            content,
+            b"pos:\t42\nflags:\t02000002\nmnt_id:\t17\nino:\t99\n"
+        );
+        assert_eq!(fdinfo_content_with(&MOCK, ProcPid::Fixed(7), 9), None);
+        assert_eq!(fdinfo_content_with(&MOCK, ProcPid::Fixed(8), 3), None);
+    }
+}

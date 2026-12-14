@@ -32,6 +32,18 @@ kernel-fs/
     ├── procfs.rs
     ├── procfs/tests.rs
     ├── devfs.rs
+    ├── cgroup2/
+    │   ├── mod.rs
+    │   ├── attr.rs
+    │   ├── hooks.rs
+    │   ├── inode.rs
+    │   ├── state.rs
+    │   ├── tests.rs
+    │   └── tests/
+    │       ├── attributes.rs
+    │       ├── memory.rs
+    │       ├── pids.rs
+    │       └── tree.rs
     ├── ext4.rs
     ├── ext4_fs.rs
     ├── btrfs.rs
@@ -60,13 +72,19 @@ de tamaño (`overlay` y `ninep` son los casos consolidados).
 | `lib.rs` | 60 | Declara los módulos y re-exporta la API pública. No contiene lógica. | Re-exports de `Vfs`, `MountFlags`, `Tmpfs`, `ProcFs`, `DevFs`, `Ext4`, `Btrfs`, `NinePFs`/`NinePInode`, `OverlayFs`/`OverlayConfig`, `SysFs` y los traits del VFS. |
 | `vfs.rs` | 764 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; identidad de caché, `cache_sharable`, `filesystem_id`/`relative_path`, hook de modificación y operaciones de nodo/metadatos/enlaces/xattrs con defaults. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`; getters `uid`/`gid`/`nlink`/`atime`/`mtime`/`ctime`, operaciones `mknod`/`symlink`/`hard_link`/`take_child`/`put_child`/`set_parent`/`rename`/`materialize_upper`/`set_mode`/`set_owner`/`set_times` y `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`. |
 | `path.rs` | 211 | Normalización léxica de paths, join contra `cwd`, split padre/hijo y validación de nombres. | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`. |
-| `mount.rs` | 176 | Flags de montaje y punto de montaje que envuelve un inodo raíz. | `MountFlags`, `MountPoint`; `MountPoint::covers` marca si un path cae bajo el punto y `Vfs::find_mount` elige el prefijo más largo. |
+| `mount.rs` | 280 | Flags de montaje, punto de montaje e identidad estable de cada montaje. | `MountFlags`, `MountPoint`; `MountPoint::id` (`AtomicU64` monotónico, nunca 0), `covers`, `covering_mount` y `mount_id_for_path`. `Vfs::find_mount` elige el prefijo más largo. |
 | `block.rs` | 200+ | Contrato de dispositivo de bloques síncrono y read-only; vistas de partición. | `BlockDevice`, `BLOCK_SIZE`, `PartitionDevice`, `SECTOR_SIZE`. |
 | `partition.rs` | 500+ | Parser MBR/GPT con CRC32, protective MBR y límites. | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind`. |
 | `tmpfs.rs` | 1106 | Filesystem en RAM con directorios, ficheros, symlinks y FIFOs; metadatos mutables, hard links, rename vía take/put, `mknod` y xattrs `user.*`; locks por nodo, `fs_id`, hook de modificación y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `fs_id`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET`. |
 | `cpio_fs.rs` | 575 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas, `cache_id` y `cache_sharable = true`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
-| `procfs.rs` | 700+ | procfs read-only con backend dinámico y fallback estático. | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/maps. |
+| `procfs.rs` | 1100+ | procfs read-only con backend dinámico y fallback estático. | `ProcFs`, `ProcBackend`, `ProcProcess`, `ProcFdInfo`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/fdinfo/maps. |
 | `devfs.rs` | 848 | devtmpfs con nodos de carácter reales, callbacks de consola y registro global de dispositivos de bloque. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ptmx` y `S_IFBLK`. |
+| `cgroup2/mod.rs` | 47 | Punto de entrada del módulo: declara los submódulos internos y re-exporta la API pública. No contiene lógica. | `Cgroup2Fs`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS`. |
+| `cgroup2/attr.rs` | 471 | Inventario de atributos v2 (`cgroup.*`, `memory.*`, `pids.*`): nombres, inodos sintéticos, payloads, lectura de límites y validación de escrituras. | `Attr` (privado), `CONTROLLERS`; `content`/`write` usados por los inodos. |
+| `cgroup2/hooks.rs` | 35 | Callbacks globales de PID instalados por el kernel: lectura del PID actual y validación de existencia. | `CurrentPid`, `PidExists`, `set_process_hooks`, `clear_process_hooks`. |
+| `cgroup2/inode.rs` | 354 | Inodos del VFS de la jerarquía: directorios, atributos, `mkdir`/`rmdir`, `readdir`, metadatos y montaje. | `Cgroup2Fs`; `FileSystem`/`Inode` implementados. |
+| `cgroup2/state.rs` | 186 | Árbol en memoria y estado por nodo: `subtree_control`, freezer, límites `memory.*`/`pids.*`, PIDs deduplicados, `populated` y contadores derivados. | `State`, `Inner`, `DirNode`, `Limits`, `UNLIMITED`. |
+| `cgroup2/tests.rs` + `cgroup2/tests/` | 762 | Tests de host: helpers y módulos `attributes`, `memory`, `pids` y `tree`. | 16 tests. |
 | `ext4.rs` | 509 | Estructuras on-disk de ext4, validación de geometría y sonda de montaje. | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4`. |
 | `ext4_fs.rs` | 578 | Adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone lectura y escritura RW (create/mkdir/rename/unlink/rmdir/truncate/enlaces), `cache_sharable` solo RO y mapea errores. Tests en `ext4_fs/tests.rs` (135). | `Ext4Device`, `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` e `Inode` implementados. |
 | `btrfs.rs` | 336 | Superbloque btrfs, validación de geometría y sonda de montaje. | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs`. |
@@ -93,6 +111,8 @@ lib
 ├── cpio_fs ─────> vfs, mount, path
 ├── procfs ──────> tmpfs, vfs, mount
 ├── devfs ───────> vfs, mount, kernel-core (cpu, sync)
+├── cgroup2 ─────> vfs, mount, kernel-core (sync)
+│   └── submódulos internos: attr, hooks, inode, state
 ├── block ───────> kernel-core (KernelResult)
 ├── ext4 ────────> vfs, mount
 ├── ext4_fs ─────> vfs, mount, block, ext4-ro
@@ -178,6 +198,25 @@ el mapa solo detalla las dependencias estructurales.
 3. Añade el caso de error esperado (`ENOTDIR`, `EISDIR`, `EROFS`, `EPERM`,
    etc.) y un test en el módulo que corresponda.
 
+### Cambios en cgroup2
+
+1. `cgroup2/mod.rs` solo declara y re-exporta; la lógica vive en `attr.rs`
+   (nombres, payloads y validación), `state.rs` (árbol y límites por nodo),
+   `inode.rs` (VFS, `mkdir`/`rmdir` y montaje) y `hooks.rs` (callbacks de PID).
+2. Para añadir un atributo, crea la variante en `Attr`, actualiza `name`,
+   `from_name`, `index`, `content` y `write`, y añade el caso a los tests de
+   `cgroup2/tests/`. `ATTR_INO_STRIDE` reserva 32 inodos por directorio; si se
+   supera, amplía la constante.
+3. Los límites se guardan con `u64::MAX` para `max`; las escrituras aceptan
+   `max` o dígitos decimales y devuelven `EINVAL` en otro caso. Los atributos
+   de solo lectura devuelven `EROFS`. No hay controladores reales: current,
+   stat y events son constantes de laboratorio y los límites no se aplican.
+4. Los PIDs escritos en `cgroup.procs` se guardan deduplicados por nodo;
+   `cgroup.threads` solo se valida. No hay notificación de salida de procesos:
+   las entradas viven hasta el `rmdir` del nodo, que no falla por tener PIDs
+   registrados. `populated` es recursivo en nodos no raíz y la raíz conserva el
+   valor histórico 2.
+
 ### Nuevo nodo especial
 
 - **devtmpfs (carácter)**: añade la entrada a la tabla `NODES` de `devfs.rs`;
@@ -212,21 +251,24 @@ no los `MS_*` del ABI de userspace; la traducción desde `mount(2)` se hace en
 | Módulo | Tests | Cubre |
 |---|---:|---|
 | `path` | 5 | Normalización, join, límites, split y nombres. |
-| `vfs` | 7 | Resolución, montaje anidado, solo lectura, umount, tipos e identidad de caché. |
+| `vfs` | 23 | Resolución, symlinks y chroot, montaje anidado, solo lectura, umount, identidad de caché y snapshots. |
 | `mount` | 3 | Flags y cobertura de prefijos. |
-| `block` | 6 | CRC32, lectura de sectores, `PartitionDevice` y límites. |
+| `block` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura y límites. |
 | `partition` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores. |
 | `tmpfs` | 16 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `mknod` de ficheros/FIFOs y xattrs; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
 | `cpio_fs` | 8 | Índice por prefijo, inos deterministas, `cache_id` y `EROFS`. |
-| `procfs` | 9 | Backend dinámico, `self`, readlink, fallback, `EROFS` y VFS `ro`. |
-| `devfs` | 10 | Árbol, modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque, lectura por sectores, `EROFS` y validación de nombres. |
+| `procfs` | 11 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS` y VFS `ro`. |
+| `devfs` | 15 | Árbol, modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS` y validación de nombres. |
+| `devpts` | 4 | Montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS`. |
+| `char` | 2 | Tokens de mapping (retain/release por página) y validación de nombres. |
 | `ext4` | 7 | Magic, geometría, offsets, extents y `mount_ro`. |
-| `ext4_fs` | 3 | Adaptador de dispositivo, fallo de montaje tipado y mapeo de errores. |
+| `ext4_fs` | 8 | Adaptador de dispositivo, modos de montaje y mapeo de errores de lectura/escritura. |
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
 | `ninep` | 22 | Handshake, `msize`, attach, walk, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
 | `sysfs` | 16 | Clases tty/block/net/input, atributos y errores. |
-| **Total** | **163** | |
+| `cgroup2` | 16 | Inventario de atributos, límites `memory.*`/`pids.*` por nodo, validación `max`/dígitos, `EINVAL`/`EROFS`, PIDs deduplicados, `populated` recursivo, hooks y montaje por VFS. |
+| **Total** | **223** | |
 
 Comandos:
 
@@ -272,3 +314,7 @@ kernel-fs -> kernel-abi, kernel-core
   `ext4_fs.rs` (578) ya separó sus tests en `ext4_fs/tests.rs` (135) y queda
   por debajo del blando; si crece con caché o escrituras por bloque, debe pasar
   a `src/ext4_fs/` con `device.rs`, `inode.rs` y `tests.rs`.
+  `cgroup2.rs` (711) se dividió en `src/cgroup2/` (`mod.rs` 47, `attr.rs` 471,
+  `hooks.rs` 35, `inode.rs` 354, `state.rs` 186 y tests en `tests.rs` más
+  `tests/`); todos los archivos quedan por debajo del límite blando. Mantén
+  `mod.rs` limitado a declaraciones y re-exportaciones.

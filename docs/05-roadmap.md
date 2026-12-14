@@ -17,8 +17,10 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
    directorios; la unificación de alias lower no copiados también queda
    pendiente. Hoy cubre whiteouts, copy-up de datos/metadatos/xattrs, symlinks,
    hard links y rename de ficheros.
-7. procfs dinámico (`uptime`, `meminfo`, `mounts`, `/proc/<pid>` reales) y
-   sysfs conectado al modelo de dispositivos.
+7. procfs: ya cubre `uptime`, `meminfo`, `mounts`, `/proc/<pid>` reales,
+   `fd`, `fdinfo` y `self`; faltan `/proc/<pid>/fd/N` con ruta real (hoy
+   `file:[N]`), `sysconf`/`sysinfo` e `inotify` nativos. Falta conectar sysfs
+   al modelo de dispositivos.
 8. devtmpfs con hotplug real: eventos, registro de drivers y
    creación/eliminación de nodos en caliente; los nodos de bloque ya existen y
    son de solo lectura.

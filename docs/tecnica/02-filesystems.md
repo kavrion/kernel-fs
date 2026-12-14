@@ -100,14 +100,22 @@ consultan el backend en `read`/`readdir`/`lookup`, mientras que
 `/proc/self` es un directorio alias resuelto al pid actual.
 
 Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
-`mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N}` y
-`/proc/self/...`. Si no hay backend, se mantiene un árbol estático de fallback
-con el contenido anterior para no romper el boot ni los tests.
+`mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N,fdinfo,fdinfo/N}`
+y `/proc/self/...`. `fdinfo/N` es un fichero regular con `pos:`, `flags:`
+(octal con prefijo 0), `mnt_id:`, `ino:` y, para pidfds, `Pid:\t<pid>`; el
+backend rellena `ProcFdInfo` y procfs solo formatea. Un descriptor ausente en
+`lookup` devuelve `NotFound` (`-ENOENT`); el backend devuelve `None` para un
+fd cerrado y el nivel de descriptores conserva `-EBADF`. Si no hay backend, se
+mantiene un árbol estático de fallback con el contenido anterior para no
+romper el boot ni los tests.
 
 Limitaciones: `MemTotal` es una cota inferior del allocator, `PageTables` y
 `Buffers` quedan a 0, `starttime` es 0, un hijo sin `execve` muestra cmdline
 vacía, `fd/N` de fichero usa `file:[N]` y `mounts` usa el nombre del driver como
-source.
+source. `fdinfo` de pipes, sockets y pidfds reporta el `mnt_id` del montaje
+raíz porque esos objetos no tienen ruta montada propia; los ficheros usan la
+ruta guardada al abrir, que puede quedar obsoleta tras un rename o un cambio de
+montaje. El `ino` y el `Pid:` sí son reales.
 
 ## 3. devtmpfs
 
@@ -439,3 +447,110 @@ léxico.
 - El transporte debe implementar `NinePChannel`; el kernel aporta el virtio-9p
   legacy, con una petición en vuelo y polling. No hay virtio-fs.
 - `statfs` es nominal; no hay capacidad real del share.
+
+## 8. cgroup2
+
+El driver `Cgroup2Fs` publica una jerarquía unificada de cgroup v2 en memoria.
+Cada `mount` crea un árbol vacío con raíz en el inodo 1; `mkdir` y `rmdir`
+crean y retiran nodos, y cada directorio expone los atributos estándar. Los
+directorios son `0755`, los atributos `0644`, todos con owner `0:0`. Los inodos
+de atributo son sintéticos (`ATTR_INO_BASE + índice * 32 + atributo`). No hay
+controladores reales: los límites se almacenan y se leen, pero no se aplican.
+
+La implementación se divide en `src/cgroup2/mod.rs` (declaraciones y
+re-exportaciones), `attr.rs` (nombres, payloads y validación), `state.rs`
+(árbol y estado por nodo), `inode.rs` (VFS y montaje) y `hooks.rs` (callbacks
+de PID). Los tests viven en `src/cgroup2/tests.rs` y `src/cgroup2/tests/`.
+
+### Atributos core
+
+Se mantienen `cgroup.controllers`, `cgroup.subtree_control`, `cgroup.procs`,
+`cgroup.threads`, `cgroup.events`, `cgroup.type`, `cgroup.max.depth`,
+`cgroup.max.descendants`, `cgroup.stat`, `cgroup.kill`, `cgroup.freeze` y
+`cgroup.pressure` con el comportamiento previo: `subtree_control` acepta
+tokens `+controlador`/`-controlador`, `procs`/`threads` validan PIDs contra los
+hooks, `freeze` acepta `0`/`1`, `kill` acepta `1` y los atributos de solo
+lectura devuelven `EROFS`.
+
+### Atributos memory.*
+
+Todos los nodos exponen los mismos archivos; los valores siguen un modelo de
+laboratorio sin contabilidad:
+
+| Archivo | Lectura por defecto | Escritura |
+|---|---|---|
+| `memory.current` | `0` | `EROFS` |
+| `memory.max` | `max` | `max` o dígitos decimales; se guarda por nodo |
+| `memory.high` | `max` | `max` o dígitos decimales |
+| `memory.low` | `0` | `max` o dígitos decimales |
+| `memory.min` | `0` | `max` o dígitos decimales |
+| `memory.peak` | `0` | Cualquier escritura no vacía resetea el pico; vacía `EINVAL` |
+| `memory.swap.current` | `0` | `EROFS` |
+| `memory.swap.max` | `max` | `max` o dígitos decimales |
+| `memory.stat` | Claves estándar a `0` | `EROFS` |
+| `memory.events` | `low/high/max/oom/oom_kill/oom_group_kill/sock_throttled` a `0` | `EROFS` |
+| `memory.oom.group` | `0` | `0` o `1`; otro valor `EINVAL` |
+
+`memory.stat` publica las claves habituales (`anon`, `file`, `kernel`, `sock`,
+`shmem`, `pgscan`, `nr_free_cma`, ...) con valor `0`. `memory.events` usa
+contadores a `0`. `memory.peak` no puede crecer porque `memory.current` es
+siempre `0`; la escritura solo valida el reset, como en el kernel real, donde
+cualquier cadena no vacía reinicia el pico para el descriptor que escribe.
+
+Los límites se guardan como `u64`; el token `max` se representa con
+`u64::MAX` y al leer se vuelve a imprimir como `max`. `memory.low` y
+`memory.min` son protecciones (default `0`); `memory.max`/`high` y
+`memory.swap.max` son límites (default `max`). No hay jerarquía de límites, OOM
+ni reclaim: escribir un límite inferior al uso actual no dispara nada.
+
+### Atributos pids.*
+
+| Archivo | Lectura | Escritura |
+|---|---|---|
+| `pids.current` | PIDs registrados en el nodo (deduplicados) | `EROFS` |
+| `pids.max` | `max` por defecto | `max` o dígitos decimales |
+| `pids.events` | `max 0` | `EROFS` |
+| `pids.peak` | Máximo histórico de PIDs registrados | `EROFS` |
+
+El modelo de PIDs es local al nodo y no hay notificación de salida de procesos:
+
+- Una escritura en `cgroup.procs` valida cada PID (distinto de cero y aceptado
+  por el hook `PidExists`) y luego lo inserta, ordenado y sin duplicados, en el
+  nodo destino. La escritura es atómica: si un PID falla, no se registra
+  ninguno.
+- `cgroup.threads` comparte la validación pero no registra nada: los threads no
+  cuentan como procesos.
+- `pids.current` es el número de PIDs registrados en el propio nodo; no agrega
+  descendientes. `pids.peak` guarda el mayor valor que alcanzó ese contador.
+- `pids.max` se almacena pero no se aplica: se pueden registrar más PIDs que el
+  límite, igual que el kernel permite `pids.current > pids.max` mediante
+  migraciones, y `pids.events:max` permanece a `0`.
+- No se notifica la salida de procesos ni se migran PIDs entre nodos. Las
+  entradas viven hasta que el nodo se elimina con `rmdir`, que no comprueba los
+  PIDs registrados y los descarta con el nodo.
+
+`cgroup.events:populated` es coherente con ese estado: en nodos no raíz vale
+`1` si el nodo o algún descendiente tiene PIDs registrados y `0` en caso
+contrario. La raíz conserva el valor histórico de laboratorio `2` para no
+romper a los consumidores existentes. `cgroup.procs` de lectura mantiene el
+contrato previo: con hook devuelve el PID actual; sin hook, vacío. No lista los
+PIDs registrados.
+
+### Errores y hooks
+
+- Límites: `EINVAL` si el texto no es `max` ni una secuencia no vacía de
+  dígitos decimales, si desborda `u64` o si `memory.oom.group` no es `0`/`1`.
+- PIDs: `EINVAL` para `0`, texto no numérico o PID rechazado por el hook.
+- Escrituras en atributos de solo lectura: `EROFS`.
+- `lookup` de un atributo inexistente: `NotFound`; `mkdir` de un nombre de
+  atributo: `AlreadyExists`; `rmdir` de un atributo: `ENOTDIR`; `rmdir` de un
+  directorio con hijos: `ENOTEMPTY`.
+- `set_process_hooks(current_pid, pid_exists)` y `clear_process_hooks()`
+  gestionan el estado global. Sin hooks, `cgroup.procs` lee vacío y cualquier
+  PID distinto de cero es válido; con hooks, la lectura devuelve el PID actual
+  y la escritura exige que `pid_exists` lo acepte.
+
+Los tests de host cubren el inventario completo de atributos, lecturas por
+defecto, escrituras válidas e inválidas, aislamiento de límites por nodo,
+`EINVAL`/`EROFS`, PIDs deduplicados sin hooks, `populated` recursivo y el
+contrato de hooks.

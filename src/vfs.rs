@@ -529,6 +529,7 @@ pub trait Mount: Send + Sync {
     fn root(&self) -> &InodeRef;
     fn flags(&self) -> MountFlags;
     fn filesystem_name(&self) -> &'static str;
+    fn id(&self) -> u64;
 }
 
 /// Mount table and path resolver.
