@@ -13,8 +13,8 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | Test | Tests | Cubre |
 |---|---:|---|
 | `path::tests::*` | 5 | normalización, join, límites, split |
-| `vfs::tests::*` | 23 | resolución, symlinks y chroot, montajes anidados, `ro`, umount, identidad de caché y snapshots |
-| `mount::tests::*` | 5 | flags, cobertura de prefijos, IDs únicos y montajes anidados |
+| `vfs::tests::*` | 30 | resolución, symlinks y chroot, montajes anidados, `ro`, sobremontaje, bind de directorio/fichero y recursivo, `MS_REMOUNT`/`MS_MOVE`, umount normal y detach, identidad de caché y snapshots |
+| `mount::tests::*` | 9 | flags y máscara mutable, cobertura de prefijos y de componentes, IDs únicos, bind/move sobre `MountPoint` y montajes anidados |
 | `tmpfs::tests::*` | 16 | crear/leer/escribir, sparse, truncate, readdir, errores, identidad de caché, `mknod` de ficheros/FIFOs y xattrs (`user.*`, flags, límites, hard links y `ENODATA`); los symlinks/hard links/rename se cubren desde `vfs/tests` del kernel |
 | `cpio_fs::tests::*` | 8 | índice por prefijo, inos deterministas, `cache_id`, symlinks, `EROFS` |
 | `procfs::tests::*` | 11 | backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro` |
@@ -27,14 +27,19 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
 | `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
 | `overlay::tests::*` | 39 | lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY` |
-| `sysfs::tests::*` | 16 | clases tty/block/net/input, atributos `dev`/`uevent`/`subsystem`, inventario y errores |
+| `sysfs::tests::*` | 19 | clases tty/block/net/input, atributos `dev`/`uevent`/`subsystem`, mapa `/sys/dev/{char,block}`, inventario y errores |
 | `cgroup2::tests::*` | 16 | inventario de atributos, `memory.*`/`pids.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs deduplicados, `populated` recursivo, hooks y VFS |
 | `block::tests::*` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura reenviada y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
-| **Total** | **229** | |
+| **Total** | **243** | |
 
 ## 3. Limitaciones y próximos pasos
 
+- Los montajes son globales y planos: no hay namespaces por proceso, pila de
+  montajes, propagación real ni restauración del montaje tapado. `MS_MOVE`,
+  bind y `MNT_DETACH` viven en `Vfs`; las opciones `data` de `mount(2)` se
+  copian en el crate `kernel` y todavía no se aplican (`tmpfs` acepta
+  `mode=`/`size=` pero no las usa).
 - Sin resolución de symlinks en el path walk ni `openat2`; `MAX_SYMLINKS` (40)
   queda reservado. `tmpfs` crea symlinks, `readlink` lo compone el kernel y
   `lookup`/`walk_mount` devuelven el inodo del enlace sin seguirlo.
@@ -87,7 +92,12 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 - Próximos pasos: ext4 RW con journal replay, integración `xpm`/`xpm-aur` y
   virtio-fs. F3.3-a/b/c ya cerraron los nodos de bloque, el 9p RO y el 9p RW;
   queda la deuda de servidor TCP y red externa en `kernel-tests`.
-- `sysfs` devuelve `NotSupported` por diseño.
+- `sysfs` es de solo lectura: todas las mutaciones devuelven `EROFS` y el
+  driver no implementa `statfs`/`sync` dinámicos (`NotSupported`, igual que el
+  resto de drivers sintéticos). Publica `/sys/dev/{char,block}/MAJ:MIN` como
+  enlaces relativos, pero no modela `/sys/bus`, `device` ni hotplug; el
+  diagnóstico de unidades `.device` de systemd está en
+  `02-filesystems.md` §9.
 - cgroup2 es un árbol en memoria sin controladores reales: `memory.current`,
   `memory.peak`, `memory.stat`, `memory.events`, `pids.events` y `pids.peak`
   son constantes o contadores de laboratorio; `memory.max`/`high`/`low`/`min`,

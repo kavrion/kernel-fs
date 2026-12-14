@@ -136,6 +136,9 @@ pub(super) enum Class {
 
 impl Class {
     pub(super) const ALL: [Self; 4] = [Self::Tty, Self::Block, Self::Net, Self::Input];
+    /// Classes that publish a `major:minor` pair and therefore appear under
+    /// `/sys/dev/char`.
+    pub(super) const CHAR: [Self; 2] = [Self::Tty, Self::Input];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -143,6 +146,18 @@ impl Class {
             Self::Block => "block",
             Self::Net => "net",
             Self::Input => "input",
+        }
+    }
+
+    /// Stable position of the class inside [`Self::ALL`].
+    ///
+    /// Used to reserve non-overlapping inode ranges for the `/sys/dev` links.
+    pub(super) fn index(self) -> u64 {
+        match self {
+            Self::Tty => 0,
+            Self::Block => 1,
+            Self::Net => 2,
+            Self::Input => 3,
         }
     }
 

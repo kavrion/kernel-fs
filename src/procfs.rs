@@ -324,6 +324,8 @@ enum ProcessFile {
     Maps,
     Mountinfo,
     Cgroup,
+    OomScore,
+    OomScoreAdj,
 }
 
 impl ProcessFile {
@@ -335,6 +337,8 @@ impl ProcessFile {
             Self::Maps => "maps",
             Self::Mountinfo => "mountinfo",
             Self::Cgroup => "cgroup",
+            Self::OomScore => "oom_score",
+            Self::OomScoreAdj => "oom_score_adj",
         }
     }
     fn offset(self) -> u64 {
@@ -345,6 +349,8 @@ impl ProcessFile {
             Self::Maps => 4,
             Self::Mountinfo => 5,
             Self::Cgroup => 6,
+            Self::OomScore => 7,
+            Self::OomScoreAdj => 8,
         }
     }
 }
@@ -401,9 +407,12 @@ impl Node {
             Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => {
                 Mode::new(ROOT_MODE)
             }
-            Self::StaticFile(_) | Self::ProcessFile { .. } | Self::FdInfoFile { .. } => {
-                Mode::new(FILE_MODE)
-            }
+            Self::StaticFile(_) | Self::FdInfoFile { .. } => Mode::new(FILE_MODE),
+            Self::ProcessFile {
+                file: ProcessFile::OomScoreAdj,
+                ..
+            } => Mode::new(0o100644),
+            Self::ProcessFile { .. } => Mode::new(FILE_MODE),
             Self::FdLink { .. } | Self::ExeLink(_) => Mode::new(LINK_MODE),
         }
     }
@@ -468,6 +477,27 @@ impl Node {
         };
         Ok(copy_out(&data, offset, buf))
     }
+
+    fn write(self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
+        match self {
+            Self::ProcessFile {
+                file: ProcessFile::OomScoreAdj,
+                ..
+            } => {
+                let text = core::str::from_utf8(data)
+                    .map_err(|_| KernelError::InvalidArgument)?
+                    .trim();
+                let value = text
+                    .parse::<i32>()
+                    .map_err(|_| KernelError::InvalidArgument)?;
+                if !(-1000..=1000).contains(&value) {
+                    return Err(KernelError::InvalidArgument);
+                }
+                Ok(data.len())
+            }
+            _ => Err(KernelError::Abi(Errno::EROFS)),
+        }
+    }
 }
 /// procfs driver.
 #[derive(Clone, Copy, Debug, Default)]
@@ -523,8 +553,8 @@ impl Inode for ProcNode {
     fn read(&self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
         self.node.read(offset, buf)
     }
-    fn write(&self, _offset: u64, _data: &[u8]) -> KernelResult<usize> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn write(&self, offset: u64, data: &[u8]) -> KernelResult<usize> {
+        self.node.write(offset, data)
     }
     fn truncate(&self, _size: u64) -> KernelResult<()> {
         Err(KernelError::Abi(Errno::EROFS))
@@ -626,6 +656,14 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
                     pid,
                     file: ProcessFile::Cgroup,
                 },
+                "oom_score" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::OomScore,
+                },
+                "oom_score_adj" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::OomScoreAdj,
+                },
                 "exe" => Node::ExeLink(pid),
                 "fd" => Node::FdDir(pid),
                 "fdinfo" => Node::FdInfoDir(pid),
@@ -642,6 +680,8 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
                 "cmdline" => ProcessFile::Cmdline,
                 "mountinfo" => ProcessFile::Mountinfo,
                 "cgroup" => ProcessFile::Cgroup,
+                "oom_score" => ProcessFile::OomScore,
+                "oom_score_adj" => ProcessFile::OomScoreAdj,
                 _ => return Err(KernelError::NotFound),
             };
             Ok(wrap(Node::ProcessFile { pid, file }))
@@ -669,6 +709,8 @@ fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
             ProcessFile::Maps,
             ProcessFile::Mountinfo,
             ProcessFile::Cgroup,
+            ProcessFile::OomScore,
+            ProcessFile::OomScoreAdj,
         ]
     } else {
         &[
@@ -676,6 +718,8 @@ fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
             ProcessFile::Cmdline,
             ProcessFile::Mountinfo,
             ProcessFile::Cgroup,
+            ProcessFile::OomScore,
+            ProcessFile::OomScoreAdj,
         ]
     };
     for file in files {
@@ -835,6 +879,7 @@ fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
             ProcessFile::Cmdline => Some(CMDLINE.to_vec()),
             ProcessFile::Mountinfo => Some(MOUNTINFO.to_vec()),
             ProcessFile::Cgroup => Some(CGROUP.to_vec()),
+            ProcessFile::OomScore | ProcessFile::OomScoreAdj => Some(b"0\n".to_vec()),
             ProcessFile::Stat | ProcessFile::Maps => None,
         };
     };
@@ -847,6 +892,7 @@ fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
         ProcessFile::Maps => process.maps,
         ProcessFile::Mountinfo => backend.mountinfo(),
         ProcessFile::Cgroup => backend.cgroup(),
+        ProcessFile::OomScore | ProcessFile::OomScoreAdj => b"0\n".to_vec(),
     })
 }
 fn link_content(pid: ProcPid, name: &str) -> Option<Vec<u8>> {

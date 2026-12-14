@@ -5,7 +5,13 @@
 //! inode between `/sys/class/<class>/<name>` and
 //! `/sys/devices/virtual/<class>/<name>`; each class reserves an inode range so
 //! no two devices collide.
+//!
+//! `/sys/dev/char` and `/sys/dev/block` publish the Linux reverse mapping from
+//! `major:minor` to the canonical device directory. The entries are symlinks
+//! whose payload is resolved by the generic VFS `readlink` path, matching the
+//! existing `subsystem` links.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,7 +22,7 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::vfs::{DirEntry, FileType, Inode, InodeRef, S_IFDIR};
 
-use super::attr::Attribute;
+use super::attr::{Attribute, LINK_MODE};
 use super::catalog::{Class, Device};
 
 /// Root inode number.
@@ -31,11 +37,25 @@ pub(super) const DEVICES_VIRTUAL_INO: u64 = 5;
 pub(super) const FS_INO: u64 = 7;
 /// Inode of `/sys/fs/cgroup`, the cgroup2 mount target.
 pub(super) const FS_CGROUP_INO: u64 = 8;
+/// Inode of `/sys/dev`, the `major:minor` reverse map.
+pub(super) const DEV_INO: u64 = 15;
+/// Inode of `/sys/dev/char`.
+pub(super) const DEV_CHAR_INO: u64 = 16;
+/// Inode of `/sys/dev/block`.
+pub(super) const DEV_BLOCK_INO: u64 = 17;
 /// Directory mode.
 pub(super) const DIR_MODE: u32 = S_IFDIR | 0o555;
 /// Number of inodes reserved per device: one directory plus up to seven
 /// attributes.
 const DEVICE_INO_STRIDE: u64 = 8;
+/// First inode of the `/sys/dev/{char,block}` symlinks.
+///
+/// The last class device range ends at 767 (input slot 7, attribute index 6),
+/// so 1024 leaves room for future classes without overlapping the tree.
+const DEV_LINK_INO_BASE: u64 = 1024;
+/// Inode gap between the link ranges of two classes. It is larger than the
+/// 64-device capacity of the block class.
+const DEV_LINK_CLASS_STRIDE: u64 = 128;
 
 /// One node of the synthetic tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +68,14 @@ enum Node {
     DevicesVirtualClass(Class),
     Fs,
     FsCgroup,
+    Dev,
+    DevChar,
+    DevBlock,
+    DevLink {
+        class: Class,
+        slot: usize,
+        device: Device,
+    },
     Device {
         class: Class,
         slot: usize,
@@ -73,6 +101,10 @@ impl Node {
             Self::DevicesVirtualClass(class) => class.devices_ino(),
             Self::Fs => FS_INO,
             Self::FsCgroup => FS_CGROUP_INO,
+            Self::Dev => DEV_INO,
+            Self::DevChar => DEV_CHAR_INO,
+            Self::DevBlock => DEV_BLOCK_INO,
+            Self::DevLink { class, slot, .. } => dev_link_ino(*class, *slot),
             Self::Device { class, slot, .. } => device_ino(*class, *slot),
             Self::Attr {
                 class, slot, attr, ..
@@ -82,6 +114,7 @@ impl Node {
 
     fn mode(&self) -> Mode {
         match self {
+            Self::DevLink { .. } => Mode::new(LINK_MODE),
             Self::Attr { attr, .. } => attr.mode(),
             _ => Mode::new(DIR_MODE),
         }
@@ -89,6 +122,7 @@ impl Node {
 
     fn file_type(&self) -> FileType {
         match self {
+            Self::DevLink { .. } => FileType::Symlink,
             Self::Attr { attr, .. } => attr.file_type(),
             _ => FileType::Dir,
         }
@@ -96,6 +130,7 @@ impl Node {
 
     fn size(&self) -> u64 {
         match self {
+            Self::DevLink { class, device, .. } => link_target(*class, device).len() as u64,
             Self::Attr {
                 class,
                 device,
@@ -115,6 +150,7 @@ impl Node {
         let node = match self {
             Self::Root => match name {
                 "class" => Self::Class,
+                "dev" => Self::Dev,
                 "devices" => Self::Devices,
                 "fs" => Self::Fs,
                 _ => return Err(KernelError::NotFound),
@@ -157,6 +193,14 @@ impl Node {
                 _ => return Err(KernelError::NotFound),
             },
             Self::FsCgroup => return Err(KernelError::NotFound),
+            Self::Dev => match name {
+                "char" => Self::DevChar,
+                "block" => Self::DevBlock,
+                _ => return Err(KernelError::NotFound),
+            },
+            Self::DevChar => Self::lookup_dev_link(Class::CHAR.as_slice(), name)?,
+            Self::DevBlock => Self::lookup_dev_link(&[Class::Block], name)?,
+            Self::DevLink { .. } => return Err(KernelError::Abi(Errno::ENOTDIR)),
         };
         Ok(Arc::new(SysNode::new(node)))
     }
@@ -178,12 +222,35 @@ impl Node {
         })
     }
 
+    /// Resolve `MAJOR:MINOR` against the first class that publishes it.
+    fn lookup_dev_link(classes: &[Class], name: &str) -> KernelResult<Self> {
+        let Some((major, minor)) = parse_dev_number(name) else {
+            return Err(KernelError::NotFound);
+        };
+        for class in classes {
+            let devices = class.devices();
+            if let Some((slot, device)) = devices
+                .iter()
+                .enumerate()
+                .find(|(_, device)| device.kind.numbers() == Some((major, minor)))
+            {
+                return Ok(Self::DevLink {
+                    class: *class,
+                    slot,
+                    device: device.clone(),
+                });
+            }
+        }
+        Err(KernelError::NotFound)
+    }
+
     fn readdir(&self) -> KernelResult<Vec<DirEntry>> {
         let mut entries = Vec::new();
         match self {
             Self::Root => {
                 push_dots(&mut entries, self.ino(), self.ino());
                 entries.push(entry("class", CLASS_INO, FileType::Dir));
+                entries.push(entry("dev", DEV_INO, FileType::Dir));
                 entries.push(entry("devices", DEVICES_INO, FileType::Dir));
                 entries.push(entry("fs", FS_INO, FileType::Dir));
             }
@@ -212,6 +279,20 @@ impl Node {
                 entries.push(entry("cgroup", FS_CGROUP_INO, FileType::Dir));
             }
             Self::FsCgroup => push_dots(&mut entries, self.ino(), FS_INO),
+            Self::Dev => {
+                push_dots(&mut entries, self.ino(), ROOT_INO);
+                entries.push(entry("char", DEV_CHAR_INO, FileType::Dir));
+                entries.push(entry("block", DEV_BLOCK_INO, FileType::Dir));
+            }
+            Self::DevChar => {
+                push_dots(&mut entries, self.ino(), DEV_INO);
+                push_dev_links(&mut entries, &Class::CHAR);
+            }
+            Self::DevBlock => {
+                push_dots(&mut entries, self.ino(), DEV_INO);
+                push_dev_links(&mut entries, &[Class::Block]);
+            }
+            Self::DevLink { .. } => return Err(KernelError::Abi(Errno::ENOTDIR)),
             Self::Device {
                 class,
                 slot,
@@ -235,17 +316,83 @@ impl Node {
     }
 
     fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-        let Self::Attr {
-            class,
-            device,
-            attr,
-            ..
-        } = self
-        else {
-            return Err(KernelError::Abi(Errno::EISDIR));
-        };
-        let content = attr.content(*class, device).ok_or(KernelError::NotFound)?;
-        Ok(copy_out(&content, offset, buffer))
+        match self {
+            Self::DevLink { class, device, .. } => Ok(copy_out(
+                link_target(*class, device).as_bytes(),
+                offset,
+                buffer,
+            )),
+            Self::Attr {
+                class,
+                device,
+                attr,
+                ..
+            } => {
+                let content = attr.content(*class, device).ok_or(KernelError::NotFound)?;
+                Ok(copy_out(&content, offset, buffer))
+            }
+            _ => Err(KernelError::Abi(Errno::EISDIR)),
+        }
+    }
+}
+
+/// Parse a canonical `MAJOR:MINOR` sysfs link name.
+///
+/// Leading zeros and signs are rejected so `lookup` accepts exactly the names
+/// that `readdir` publishes.
+fn parse_dev_number(name: &str) -> Option<(u32, u32)> {
+    let (major, minor) = name.split_once(':')?;
+    if major.is_empty() || minor.is_empty() {
+        return None;
+    }
+    let major = major.parse().ok()?;
+    let minor = minor.parse().ok()?;
+    if name != format!("{major}:{minor}") {
+        return None;
+    }
+    Some((major, minor))
+}
+
+/// Device directory behind one `/sys/dev` link.
+///
+/// The target is relative to `/sys/dev/<type>`, matching Linux and keeping the
+/// link valid inside a mount snapshot or a chroot whose logical root is not
+/// the global `/`.
+fn link_target(class: Class, device: &Device) -> String {
+    format!(
+        "../../devices/virtual/{}/{}",
+        class.name(),
+        device.name.as_str()
+    )
+}
+
+/// Inode of one `/sys/dev/{char,block}/MAJOR:MINOR` link.
+fn dev_link_ino(class: Class, slot: usize) -> u64 {
+    DEV_LINK_INO_BASE + class.index() * DEV_LINK_CLASS_STRIDE + slot as u64
+}
+
+/// List the `MAJOR:MINOR` links of `classes`, sorted and deduplicated.
+///
+/// Numbers are unique per class in the lab model, but a live block registry can
+/// theoretically collide with a fallback entry; the first device in class
+/// order wins so the directory never repeats a name.
+fn push_dev_links(entries: &mut Vec<DirEntry>, classes: &[Class]) {
+    let mut links = Vec::new();
+    for class in classes {
+        for (slot, device) in class.devices().iter().enumerate() {
+            if let Some((major, minor)) = device.kind.numbers() {
+                links.push((major, minor, *class, slot));
+            }
+        }
+    }
+    links.sort_by_key(|(major, minor, _, _)| (*major, *minor));
+    links.dedup_by_key(|(major, minor, _, _)| (*major, *minor));
+    for (major, minor, class, slot) in links {
+        entries.push(entry(
+            &format!("{major}:{minor}"),
+            dev_link_ino(class, slot),
+            FileType::Symlink,
+        ));
     }
 }
 

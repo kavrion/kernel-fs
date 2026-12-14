@@ -385,3 +385,18 @@ fn vfs_readlink_follows_self_exe() {
     assert_eq!(exe.file_type(), FileType::Symlink);
     assert_eq!(read_all(&exe), b"/bin/mock");
 }
+
+#[test]
+fn oom_score_files_are_readable_and_adj_accepts_writes() {
+    let _lock = TEST_LOCK.lock();
+    let _reset = install_mock();
+    let proc = mount_ro();
+    let pid = proc.lookup("42").expect("pid");
+    let score = pid.lookup("oom_score").expect("oom_score");
+    assert_eq!(read_all(&score), b"0\n");
+    let adj = pid.lookup("oom_score_adj").expect("oom_score_adj");
+    assert_eq!(read_all(&adj), b"0\n");
+    assert_eq!(adj.write(0, b"-500\n"), Ok(5));
+    assert_eq!(adj.write(0, b"1001\n"), Err(KernelError::InvalidArgument));
+    assert_eq!(adj.write(0, b"abc\n"), Err(KernelError::InvalidArgument));
+}

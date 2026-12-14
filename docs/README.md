@@ -93,7 +93,7 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `partition` | [`partition.rs`](../src/partition.rs) | Parser de tabla primaria MBR/GPT con CRC32 y protective MBR | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind` | 13 |
 | `tmpfs` | [`tmpfs.rs`](../src/tmpfs.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado y rename vía take/put | `Tmpfs`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 16 |
 | `cpio_fs` | [`cpio_fs.rs`](../src/cpio_fs.rs) | Vista read-only del initramfs indexada por prefijo; `cache_sharable` | `CpioFs`, `CpioEntrySpec` | 8 |
-| `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs read-only con backend dinámico y árbol estático de fallback | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 11 |
+| `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs read-only con backend dinámico y árbol estático de fallback | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 15 |
 | `devfs` | [`devfs.rs`](../src/devfs.rs) | devtmpfs con nodos de carácter, callbacks de consola y registro global de dispositivos de bloque | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices` | 15 |
 | `char` | [`char.rs`](../src/char.rs) | Contrato de dispositivo de carácter, registro de mappings y tokens de página | `CharDevice`, `DeviceMapping`, `CharDirEntry` | 2 |
 | `devpts` | [`devpts.rs`](../src/devpts.rs) | Vista de `devpts` sobre la capa PTY del kernel | `DevPtsFs` | 4 |
@@ -102,10 +102,10 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `btrfs` | [`btrfs.rs`](../src/btrfs.rs) | Superbloque btrfs, validación y sonda | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs` | 7 |
 | `ninep` | [`ninep.rs`](../src/ninep.rs), [`ninep/proto.rs`](../src/ninep/proto.rs), [`ninep/inode.rs`](../src/ninep/inode.rs) | Cliente 9P2000.L read-write sobre `NinePChannel`: negociación, fids temporales, walk, read/readdir, getattr, clunk, create/mkdir/mknod/symlink/link/rename/unlink, write/truncate, setattr y mapeo de errores | `NinePFs`, `NinePInode`, `NinePChannel`, `Qid`, `MAX_MSIZE` | 22 |
 | `overlay` | [`overlay.rs`](../src/overlay.rs), [`overlay/copy.rs`](../src/overlay/copy.rs), [`overlay/links.rs`](../src/overlay/links.rs), [`overlay/xattr.rs`](../src/overlay/xattr.rs) | Overlay read/write sobre lower RO y upper RW con whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros | `OverlayFs`, `OverlayConfig`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG` | 39 |
-| `sysfs` | [`sysfs/mod.rs`](../src/sysfs/mod.rs), [`sysfs/catalog.rs`](../src/sysfs/catalog.rs), [`sysfs/attr.rs`](../src/sysfs/attr.rs), [`sysfs/node.rs`](../src/sysfs/node.rs) | sysfs de solo lectura con clases tty/block/net/input y `dev`/`uevent`/`subsystem` | `SysFs` | 16 |
+| `sysfs` | [`sysfs/mod.rs`](../src/sysfs/mod.rs), [`sysfs/catalog.rs`](../src/sysfs/catalog.rs), [`sysfs/attr.rs`](../src/sysfs/attr.rs), [`sysfs/node.rs`](../src/sysfs/node.rs) | sysfs de solo lectura con clases tty/block/net/input, `dev`/`uevent`/`subsystem` y el mapa `/sys/dev/{char,block}/MAJ:MIN` | `SysFs` | 19 |
 | `cgroup2` | [`cgroup2/mod.rs`](../src/cgroup2/mod.rs), [`cgroup2/attr.rs`](../src/cgroup2/attr.rs), [`cgroup2/hooks.rs`](../src/cgroup2/hooks.rs), [`cgroup2/inode.rs`](../src/cgroup2/inode.rs), [`cgroup2/state.rs`](../src/cgroup2/state.rs) | cgroup v2 en memoria: atributos core, `memory.*`/`pids.*`, límites por nodo, PIDs deduplicados y hooks de proceso | `Cgroup2Fs`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS` | 16 |
 
-Total actual: **223 tests de host** en `src/` (los tests de imagen real de
+Total actual: **243 tests de host** en `src/` (los tests de imagen real de
 `ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace).
 
 ## Contratos con el kernel y reglas de dependencia
@@ -290,7 +290,9 @@ Límites actuales:
   hay ACLs, opaque dirs, `redirect_dir` ni workdir transaccional. El prefijo
   `.wh.` está reservado.
 - btrfs solo sonda el superbloque; sysfs publica un inventario de
-  laboratorio (tty, block, net, input) y no refleja hotplug.
+  laboratorio (tty, block, net, input), el mapa `/sys/dev/{char,block}` y no
+  refleja hotplug. El diagnóstico de `dev-ttyS0.device` en systemd 262 y el
+  cambio de montaje de `/sys` están en `tecnica/02-filesystems.md` §9.
 - El VFS no tiene dentry cache, resolución de symlinks en el path walk
   (`MAX_SYMLINKS` reservado), permisos POSIX por proceso ni locks POSIX.
   tmpfs crea ficheros regulares/FIFOs con `mknod` y guarda xattrs `user.*`;

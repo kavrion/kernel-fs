@@ -3,7 +3,7 @@
 Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md).
 
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
-  política `cache_sharable`: implementados; la suite de host suma 223 tests.
+  política `cache_sharable`: implementados; la suite de host suma 243 tests.
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -74,10 +74,14 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   redirect_dir ni workdir real. La implementación se reparte entre
   `overlay.rs`, `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. El
   prefijo `.wh.` queda reservado en upper.
-- sysfs: árbol de solo lectura con `/sys/class/{tty,block,net,input}` y
-  `/sys/devices/virtual/...`; cada nodo publica `dev`, `uevent` y `subsystem`
-  (más `size`/`ifindex`/`type`/`address` según la clase). El inventario de
-  block sale de devfs y `eth0`/`event0` son fijos de laboratorio.
+- sysfs: árbol de solo lectura con `/sys/class/{tty,block,net,input}`,
+  `/sys/devices/virtual/...` y el mapa inverso `/sys/dev/{char,block}/MAJ:MIN`
+  (enlace relativo al directorio canónico); cada nodo publica `dev`, `uevent` y
+  `subsystem` (más `size`/`ifindex`/`type`/`address` según la clase). El
+  inventario de block sale de devfs y `eth0`/`event0` son fijos de laboratorio.
+  `/sys/dev/char/4:64` existe para que libudev resuelva `/dev/ttyS0` y
+  `udevadm info`; la causa del `dev-ttyS0.device` unsupported y el cambio de
+  montaje necesario están en `tecnica/02-filesystems.md` §9.
 - cgroup2: árbol en memoria con `mkdir`/`rmdir`, `cgroup.procs`/`threads`
   validados contra la tabla de procesos y `subtree_control` estilo systemd;
   `chmod`/`chown`/`utimensat` y `O_TRUNC` se aceptan como en kernfs. Expone

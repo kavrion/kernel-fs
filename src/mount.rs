@@ -1,6 +1,7 @@
 //! Mount points and mount flags.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_core::{KernelError, KernelResult};
@@ -43,12 +44,29 @@ impl MountFlags {
     pub const SYNCHRONOUS: Self = Self(1 << 7);
     pub const MANDLOCK: Self = Self(1 << 8);
 
+    /// Flags a remount is allowed to change through `mount(2)`.
+    pub const MUTABLE: Self = Self(
+        Self::RDONLY.0
+            | Self::NOSUID.0
+            | Self::NODEV.0
+            | Self::NOEXEC.0
+            | Self::RELATIME.0
+            | Self::NOATIME.0
+            | Self::NODIRATIME.0
+            | Self::SYNCHRONOUS.0
+            | Self::MANDLOCK.0,
+    );
+
     pub const fn empty() -> Self {
         Self(0)
     }
 
     pub const fn bits(self) -> u32 {
         self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
     }
 
     pub const fn contains(self, other: Self) -> bool {
@@ -61,6 +79,11 @@ impl MountFlags {
 
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
+    }
+
+    /// Remove every bit present in `other`.
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 }
 
@@ -95,10 +118,7 @@ impl MountPoint {
         flags: MountFlags,
         fs_name: &'static str,
     ) -> KernelResult<Self> {
-        let target = path::normalize(target)?;
-        if !path::is_absolute(&target) {
-            return Err(KernelError::InvalidArgument);
-        }
+        let target = normalize_target(target)?;
         Ok(Self {
             id: next_mount_id(),
             target,
@@ -106,6 +126,37 @@ impl MountPoint {
             flags,
             fs_name,
         })
+    }
+
+    /// Clone this mount as a new bind mount at `target`.
+    ///
+    /// The new mount keeps the root inode, filesystem name and flags of the
+    /// source and receives a fresh identity. The target is normalized and must
+    /// be absolute; whether it may be a file or a directory is decided by the
+    /// caller that resolves both paths.
+    pub fn bind_at(&self, target: &str) -> KernelResult<Self> {
+        let target = normalize_target(target)?;
+        Ok(Self {
+            id: next_mount_id(),
+            target,
+            root: Arc::clone(&self.root),
+            flags: self.flags,
+            fs_name: self.fs_name,
+        })
+    }
+
+    /// Reattach this mount at `target`, preserving its identity.
+    ///
+    /// `MS_MOVE` moves the existing mount object, so `statx`/`fdinfo` mount
+    /// IDs stay stable across the move.
+    pub fn moved_to(mut self, target: &str) -> KernelResult<Self> {
+        self.target = normalize_target(target)?;
+        Ok(self)
+    }
+
+    /// Replace the per-mount flags.
+    pub fn set_flags(&mut self, flags: MountFlags) {
+        self.flags = flags;
     }
 
     /// Stable identity of this mount, assigned when the point is constructed.
@@ -119,13 +170,7 @@ impl MountPoint {
 
     /// True when `path` is the mount target or lives below it.
     pub fn covers(&self, path: &str) -> bool {
-        if path == self.target {
-            return true;
-        }
-        if !path.starts_with(&self.target) {
-            return false;
-        }
-        self.target == "/" || path.as_bytes().get(self.target.len()) == Some(&b'/')
+        path_covers(&self.target, path)
     }
 
     pub fn target(&self) -> &str {
@@ -143,6 +188,28 @@ impl MountPoint {
     pub fn fs_name(&self) -> &'static str {
         self.fs_name
     }
+}
+
+fn normalize_target(target: &str) -> KernelResult<String> {
+    let target = path::normalize(target)?;
+    if !path::is_absolute(&target) {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(target)
+}
+
+/// True when `path` is `base` or one of its descendants.
+///
+/// Both arguments are expected to be normalized absolute paths. The check
+/// respects component boundaries, so `/mnt` does not cover `/mntx`.
+pub fn path_covers(base: &str, path: &str) -> bool {
+    if path == base {
+        return true;
+    }
+    if !path.starts_with(base) {
+        return false;
+    }
+    base == "/" || path.as_bytes().get(base.len()) == Some(&b'/')
 }
 
 impl Mount for MountPoint {
@@ -272,5 +339,49 @@ mod tests {
         assert_eq!(mount_id_for_path(&mounts, "/mnt/a/b"), Some(nested.id()));
         assert_eq!(mount_id_for_path(&mounts, "/missing"), Some(root.id()));
         assert_eq!(mount_id_for_path(&[], "/"), None);
+    }
+
+    #[test]
+    fn bind_at_clones_the_root_with_a_new_identity() {
+        let source = mount_at("/mnt");
+        let bound = source.bind_at("/copy").unwrap();
+        assert_ne!(bound.id(), source.id());
+        assert!(Arc::ptr_eq(bound.root(), source.root()));
+        assert_eq!(bound.flags(), source.flags());
+        assert_eq!(bound.fs_name(), source.fs_name());
+        assert_eq!(bound.target(), "/copy");
+    }
+
+    #[test]
+    fn moved_to_keeps_the_mount_identity() {
+        let source = mount_at("/mnt");
+        let id = source.id();
+        let moved = source.moved_to("/new").unwrap();
+        assert_eq!(moved.id(), id);
+        assert_eq!(moved.target(), "/new");
+    }
+
+    #[test]
+    fn mutable_flags_cover_the_remountable_set() {
+        assert!(MountFlags::MUTABLE.contains(MountFlags::RDONLY));
+        assert!(MountFlags::MUTABLE.contains(MountFlags::NOSUID));
+        assert!(MountFlags::MUTABLE.contains(MountFlags::NODEV));
+        assert!(MountFlags::MUTABLE.contains(MountFlags::NOEXEC));
+        assert!(MountFlags::MUTABLE.contains(MountFlags::RELATIME));
+        assert!(MountFlags::MUTABLE.contains(MountFlags::NOATIME));
+        assert!(MountFlags::MUTABLE.contains(MountFlags::NODIRATIME));
+        assert!(MountFlags::MUTABLE.contains(MountFlags::SYNCHRONOUS));
+        assert!(MountFlags::MUTABLE.contains(MountFlags::MANDLOCK));
+        let flags = MountFlags::RDONLY | MountFlags::NOEXEC;
+        assert_eq!(flags.without(MountFlags::RDONLY), MountFlags::NOEXEC);
+    }
+
+    #[test]
+    fn path_covers_respects_component_boundaries() {
+        assert!(path_covers("/", "/anything"));
+        assert!(path_covers("/mnt", "/mnt"));
+        assert!(path_covers("/mnt", "/mnt/a"));
+        assert!(!path_covers("/mnt", "/mntx"));
+        assert!(!path_covers("/mnt", "/"));
     }
 }

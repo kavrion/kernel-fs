@@ -122,4 +122,7 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   solo lectura devuelven `EROFS`. `set_process_hooks(current_pid, pid_exists)`
   y `clear_process_hooks()` conectan la validación de PIDs; `CONTROLLERS` es la
   lista publicada por `cgroup.controllers`.
-- `sysfs`: placeholder que devuelve `NotSupported`.
+- `sysfs`: `SysFs` monta un árbol sintético de solo lectura con
+  `/sys/class/{tty,block,net,input}`, `/sys/devices/virtual/...`,
+  `/sys/dev/{char,block}/MAJ:MIN` y `/sys/fs/cgroup`. Las mutaciones devuelven
+  `EROFS`; los enlaces (`subsystem`, `/sys/dev/*`) se sirven con `readlink`.

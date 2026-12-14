@@ -18,7 +18,7 @@ use kernel_abi::types::{Ino, Mode, Off, seek};
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::mount::{MountFlags, MountPoint};
+use crate::mount::{MountFlags, MountPoint, path_covers};
 use crate::path;
 
 /// Mask selecting the file type bits of a [`Mode`].
@@ -547,15 +547,14 @@ impl Vfs {
         &self.mounts
     }
 
-    /// Attach a mount point. Targets are normalized and must be unique.
+    /// Attach a mount point. An existing mount at the same target, and any
+    /// mount below it, is replaced: the last mount wins over the old subtree.
+    ///
+    /// The flat mount table has no stacking. A later mount at a target makes
+    /// the previous one unreachable instead of keeping it hidden underneath.
     pub fn mount(&mut self, mount: MountPoint) -> KernelResult<()> {
-        if self
-            .mounts
-            .iter()
-            .any(|existing| existing.target() == mount.target())
-        {
-            return Err(KernelError::AlreadyExists);
-        }
+        self.mounts
+            .retain(|existing| !mount.covers(existing.target()));
         self.mounts.push(mount);
         Ok(())
     }
@@ -573,6 +572,112 @@ impl Vfs {
         self.mount(mount)
     }
 
+    /// Bind the subtree rooted at `source` onto the existing path `target`.
+    ///
+    /// Both paths are resolved through this table. A directory can only be
+    /// bound onto a directory and a non-directory only onto a non-directory;
+    /// the mismatch is reported as `ENOTDIR`. `recursive` also clones every
+    /// mount below `source`, remapping its target under `target` (`MS_REC`).
+    ///
+    /// `flags` are per-mount flags added to the top-level bind; the cloned
+    /// submounts keep their own flags. The target may already be mounted: the
+    /// new bind replaces it and hides the old subtree.
+    pub fn bind_mount(
+        &mut self,
+        source: &str,
+        target: &str,
+        recursive: bool,
+        flags: MountFlags,
+    ) -> KernelResult<()> {
+        let source = path::normalize(source)?;
+        let target = path::normalize(target)?;
+        if !path::is_absolute(&source) || !path::is_absolute(&target) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let source_inode = self.resolve(&source)?;
+        let target_inode = self.resolve(&target)?;
+        if source_inode.file_type().is_dir() != target_inode.file_type().is_dir() {
+            return Err(KernelError::Abi(Errno::ENOTDIR));
+        }
+        let source_mount = self
+            .find_mount(&source)
+            .ok_or(KernelError::NotFound)?
+            .clone();
+
+        let mut descendants = Vec::new();
+        if recursive {
+            for entry in &self.mounts {
+                if entry.target() == source || !path_covers(&source, entry.target()) {
+                    continue;
+                }
+                let Some(suffix) = bind_suffix(&source, entry.target()) else {
+                    continue;
+                };
+                descendants.push((bind_target(&target, suffix), entry.clone()));
+            }
+            descendants.sort_by_key(|(mapped, _)| mapped.len());
+        }
+
+        let top = MountPoint::new(
+            &target,
+            Arc::clone(&source_inode),
+            source_mount.flags() | flags,
+            source_mount.fs_name(),
+        )?;
+        self.mount(top)?;
+        for (mapped, entry) in descendants {
+            self.mount(entry.bind_at(&mapped)?)?;
+        }
+        Ok(())
+    }
+
+    /// Change the per-mount flags of the mount at `target`.
+    ///
+    /// With `merge` (`MS_REMOUNT|MS_BIND`) only the requested flags are
+    /// applied and the rest stay as they were. Without it the mutable flag set
+    /// is replaced, which is the classic `MS_REMOUNT` behavior and allows
+    /// clearing `RDONLY` with an empty request.
+    pub fn remount(&mut self, target: &str, flags: MountFlags, merge: bool) -> KernelResult<()> {
+        let target = path::normalize(target)?;
+        let mount = self
+            .mounts
+            .iter_mut()
+            .find(|mount| mount.target() == target)
+            .ok_or(KernelError::NotFound)?;
+        let current = mount.flags();
+        let requested = flags.intersection(MountFlags::MUTABLE);
+        let next = if merge {
+            current.union(requested)
+        } else {
+            current.without(MountFlags::MUTABLE).union(requested)
+        };
+        mount.set_flags(next);
+        Ok(())
+    }
+
+    /// Move the mount at `source` to `target` (`MS_MOVE`).
+    ///
+    /// The mount keeps its identity. `source` must be an exact mount target and
+    /// `target` must exist; an existing mount at `target` is replaced, so the
+    /// moved mount becomes the visible one.
+    pub fn move_mount(&mut self, source: &str, target: &str) -> KernelResult<()> {
+        let source = path::normalize(source)?;
+        let target = path::normalize(target)?;
+        if !path::is_absolute(&source) || !path::is_absolute(&target) {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Validate the destination before detaching anything.
+        self.resolve(&target)?;
+        let index = self
+            .mounts
+            .iter()
+            .position(|mount| mount.target() == source)
+            .ok_or(KernelError::InvalidArgument)?;
+        let mount = self.mounts.remove(index);
+        let moved = mount.moved_to(&target)?;
+        self.mount(moved)
+    }
+
     pub fn umount(&mut self, target: &str) -> KernelResult<()> {
         let target = path::normalize(target)?;
         if target == "/" {
@@ -583,7 +688,31 @@ impl Vfs {
             .iter()
             .position(|mount| mount.target() == target)
             .ok_or(KernelError::NotFound)?;
+        let busy = self
+            .mounts
+            .iter()
+            .any(|other| other.target() != target && path_covers(&target, other.target()));
+        if busy {
+            return Err(KernelError::Busy);
+        }
         self.mounts.remove(index);
+        Ok(())
+    }
+
+    /// Detach the mount at `target` and every mount below it (`MNT_DETACH`).
+    ///
+    /// This is the lazy `umount2` path: it does not fail because a nested mount
+    /// is still attached. The root mount `/` remains busy.
+    pub fn umount_detach(&mut self, target: &str) -> KernelResult<()> {
+        let target = path::normalize(target)?;
+        if target == "/" {
+            return Err(KernelError::Busy);
+        }
+        if !self.mounts.iter().any(|mount| mount.target() == target) {
+            return Err(KernelError::NotFound);
+        }
+        self.mounts
+            .retain(|mount| !path_covers(&target, mount.target()));
         Ok(())
     }
 
@@ -771,6 +900,38 @@ impl Vfs {
             .filter(|mount| mount.covers(path))
             .max_by_key(|mount| mount.target().len())
     }
+}
+
+/// Suffix of `path` below `base`, used to remap recursive bind mounts.
+///
+/// Returns `""` when both paths are equal, the full `path` when `base` is `/`,
+/// or a suffix that starts with `/`. `None` means `path` is not below `base`.
+fn bind_suffix<'a>(base: &str, path: &'a str) -> Option<&'a str> {
+    if path == base {
+        return Some("");
+    }
+    if !path_covers(base, path) {
+        return None;
+    }
+    if base == "/" {
+        return Some(path);
+    }
+    let rest = path.strip_prefix(base)?;
+    rest.starts_with('/').then_some(rest)
+}
+
+/// Map a bind suffix below the new target path.
+fn bind_target(base: &str, suffix: &str) -> String {
+    if suffix.is_empty() {
+        return String::from(base);
+    }
+    if base == "/" {
+        return String::from(suffix);
+    }
+    let mut target = String::with_capacity(base.len() + suffix.len());
+    target.push_str(base);
+    target.push_str(suffix);
+    target
 }
 
 /// Walk an absolute `path` inside a mount snapshot returned by
@@ -1162,6 +1323,231 @@ mod tests {
             .unwrap();
         assert_eq!(vfs.umount("/").err().unwrap(), KernelError::Busy);
         assert_eq!(vfs.umount("/nope").err().unwrap(), KernelError::NotFound);
+    }
+
+    #[test]
+    fn overmount_replaces_the_previous_tree() {
+        let root = Tmpfs::new();
+        let first = Tmpfs::new();
+        let second = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mkdir("/mnt", Mode::new(0o755)).unwrap();
+        vfs.mount_fs("/mnt", &first, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.create("/mnt/old", Mode::new(0o644)).unwrap();
+
+        vfs.mount_fs("/mnt", &second, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.create("/mnt/new", Mode::new(0o644)).unwrap();
+
+        assert_eq!(vfs.resolve("/mnt/new").unwrap().ino(), Ino::new(2));
+        assert_eq!(
+            vfs.resolve("/mnt/old").err().unwrap(),
+            KernelError::NotFound
+        );
+        assert_eq!(
+            vfs.mounts()
+                .iter()
+                .filter(|mount| mount.target() == "/mnt")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn bind_mount_directory_shares_the_source_inode() {
+        let root = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mkdir("/src", Mode::new(0o755)).unwrap();
+        vfs.mkdir("/dst", Mode::new(0o755)).unwrap();
+        vfs.create("/src/file", Mode::new(0o644)).unwrap();
+        vfs.mount_fs("/dst", &Tmpfs::new(), "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.create("/dst/old", Mode::new(0o644)).unwrap();
+
+        vfs.bind_mount("/src", "/dst", false, MountFlags::empty())
+            .unwrap();
+
+        let source = vfs.resolve("/src/file").unwrap();
+        let bound = vfs.resolve("/dst/file").unwrap();
+        assert!(Arc::ptr_eq(&source, &bound));
+        assert_eq!(
+            vfs.resolve("/dst/old").err().unwrap(),
+            KernelError::NotFound
+        );
+        assert_eq!(vfs.resolve("/dst").unwrap().file_type(), FileType::Dir);
+        assert_eq!(
+            vfs.mounts()
+                .iter()
+                .find(|mount| mount.target() == "/dst")
+                .map(MountPoint::fs_name),
+            Some("tmpfs")
+        );
+    }
+
+    #[test]
+    fn bind_mount_file_shares_the_source_inode() {
+        let root = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.create("/source", Mode::new(0o644)).unwrap();
+        vfs.create("/target", Mode::new(0o644)).unwrap();
+
+        vfs.bind_mount("/source", "/target", false, MountFlags::empty())
+            .unwrap();
+
+        assert!(Arc::ptr_eq(
+            &vfs.resolve("/source").unwrap(),
+            &vfs.resolve("/target").unwrap()
+        ));
+        assert_eq!(vfs.resolve("/target").unwrap().file_type(), FileType::File);
+    }
+
+    #[test]
+    fn recursive_bind_clones_submounts() {
+        let root = Tmpfs::new();
+        let outer = Tmpfs::new();
+        let inner = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mkdir("/mnt", Mode::new(0o755)).unwrap();
+        vfs.mount_fs("/mnt", &outer, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.create("/mnt/top", Mode::new(0o644)).unwrap();
+        vfs.mkdir("/mnt/sub", Mode::new(0o755)).unwrap();
+        vfs.mount_fs("/mnt/sub", &inner, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.create("/mnt/sub/deep", Mode::new(0o644)).unwrap();
+        vfs.mkdir("/copy", Mode::new(0o755)).unwrap();
+
+        vfs.bind_mount("/mnt", "/copy", true, MountFlags::empty())
+            .unwrap();
+
+        assert!(vfs.mounts().iter().any(|mount| mount.target() == "/copy"));
+        assert!(
+            vfs.mounts()
+                .iter()
+                .any(|mount| mount.target() == "/copy/sub")
+        );
+        assert!(Arc::ptr_eq(
+            &vfs.resolve("/mnt/top").unwrap(),
+            &vfs.resolve("/copy/top").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &vfs.resolve("/mnt/sub/deep").unwrap(),
+            &vfs.resolve("/copy/sub/deep").unwrap()
+        ));
+    }
+
+    #[test]
+    fn remount_applies_or_replaces_mutable_flags() {
+        let root = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mkdir("/tmp", Mode::new(0o755)).unwrap();
+        vfs.mount_fs("/tmp", &Tmpfs::new(), "tmpfs", MountFlags::NOEXEC)
+            .unwrap();
+
+        // Bind-style remount: only the requested flags are applied.
+        vfs.remount("/tmp", MountFlags::RDONLY, true).unwrap();
+        let flags = vfs
+            .mounts()
+            .iter()
+            .find(|mount| mount.target() == "/tmp")
+            .map(MountPoint::flags)
+            .unwrap();
+        assert!(flags.contains(MountFlags::RDONLY));
+        assert!(flags.contains(MountFlags::NOEXEC));
+
+        // Classic remount: the mutable set is replaced.
+        vfs.remount("/tmp", MountFlags::NODEV, false).unwrap();
+        let flags = vfs
+            .mounts()
+            .iter()
+            .find(|mount| mount.target() == "/tmp")
+            .map(MountPoint::flags)
+            .unwrap();
+        assert!(flags.contains(MountFlags::NODEV));
+        assert!(!flags.contains(MountFlags::RDONLY));
+        assert!(!flags.contains(MountFlags::NOEXEC));
+
+        assert_eq!(
+            vfs.remount("/missing", MountFlags::empty(), false)
+                .err()
+                .unwrap(),
+            KernelError::NotFound
+        );
+    }
+
+    #[test]
+    fn move_mount_preserves_identity_and_overmounts_target() {
+        let root = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mkdir("/src", Mode::new(0o755)).unwrap();
+        vfs.mkdir("/dst", Mode::new(0o755)).unwrap();
+        vfs.mount_fs("/src", &Tmpfs::new(), "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.create("/src/file", Mode::new(0o644)).unwrap();
+        let id = vfs
+            .mounts()
+            .iter()
+            .find(|mount| mount.target() == "/src")
+            .map(MountPoint::id)
+            .unwrap();
+
+        vfs.move_mount("/src", "/dst").unwrap();
+
+        let moved = vfs
+            .mounts()
+            .iter()
+            .find(|mount| mount.target() == "/dst")
+            .unwrap();
+        assert_eq!(moved.id(), id);
+        assert_eq!(vfs.resolve("/dst/file").unwrap().ino(), Ino::new(2));
+        assert_eq!(
+            vfs.resolve("/src/file").err().unwrap(),
+            KernelError::NotFound
+        );
+        assert_eq!(
+            vfs.move_mount("/missing", "/dst").err().unwrap(),
+            KernelError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn umount_detach_removes_the_subtree() {
+        let root = Tmpfs::new();
+        let mut vfs = Vfs::new();
+        vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mkdir("/mnt", Mode::new(0o755)).unwrap();
+        vfs.mount_fs("/mnt", &Tmpfs::new(), "tmpfs", MountFlags::empty())
+            .unwrap();
+        vfs.mkdir("/mnt/sub", Mode::new(0o755)).unwrap();
+        vfs.mount_fs("/mnt/sub", &Tmpfs::new(), "tmpfs", MountFlags::empty())
+            .unwrap();
+
+        assert_eq!(vfs.umount("/mnt").err().unwrap(), KernelError::Busy);
+        vfs.umount_detach("/mnt").unwrap();
+        assert!(
+            !vfs.mounts()
+                .iter()
+                .any(|mount| mount.target() == "/mnt" || mount.target() == "/mnt/sub")
+        );
+        assert_eq!(vfs.resolve("/mnt").unwrap().file_type(), FileType::Dir);
+        assert_eq!(
+            vfs.umount_detach("/mnt/sub").err().unwrap(),
+            KernelError::NotFound
+        );
     }
 
     #[test]

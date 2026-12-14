@@ -293,7 +293,7 @@ fn valid_block_name(name: &str) -> bool {
 
 /// Verdadero si `name` ya lo usa un nodo fijo (incluido `pts`).
 fn fixed_node_name(name: &str) -> bool {
-    name == "pts" || NODES.iter().any(|(fixed, _, _)| *fixed == name)
+    name == "pts" || name == "shm" || NODES.iter().any(|(fixed, _, _)| *fixed == name)
 }
 
 /// Linux `major:minor` pair of a fixed character node.
@@ -729,6 +729,18 @@ impl DevFs {
                 mode: Mode::new(S_IFDIR | 0o755),
                 children: BTreeMap::new(),
                 prefix: String::from("pts"),
+            }) as InodeRef,
+        );
+        // `/dev/shm` is a mount point for the tmpfs that the boot script
+        // mounts after devtmpfs; devtmpfs is read-only for mkdir.
+        let shm_ino = Ino::new(FIRST_NODE_INO + NODES.len() as u64 + 1);
+        children.insert(
+            String::from("shm"),
+            Arc::new(DevDirectory {
+                ino: shm_ino,
+                mode: Mode::new(S_IFDIR | 0o1777),
+                children: BTreeMap::new(),
+                prefix: String::from("shm"),
             }) as InodeRef,
         );
         Arc::new(DevDirectory {

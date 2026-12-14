@@ -51,13 +51,13 @@ fn mount_builds_the_expected_tree() {
         .collect();
     names.sort();
     let expected = [
-        ".", "..", "console", "full", "null", "ptmx", "pts", "random", "tty", "tty1", "ttyS0",
-        "urandom", "zero",
+        ".", "..", "console", "full", "null", "ptmx", "pts", "random", "shm", "tty", "tty1",
+        "ttyS0", "urandom", "zero",
     ];
     assert_eq!(names, expected);
 
     let entries = root.readdir().unwrap();
-    assert_eq!(entries.len(), 13);
+    assert_eq!(entries.len(), 14);
     assert!(
         entries
             .iter()
@@ -354,7 +354,7 @@ fn block_device_names_are_validated() {
             Some(KernelError::InvalidArgument)
         );
     }
-    for name in ["null", "console", "pts"] {
+    for name in ["null", "console", "pts", "shm"] {
         assert_eq!(
             register_block_device(name, pattern_device(1), SECTOR_SIZE, true).err(),
             Some(KernelError::AlreadyExists)
@@ -513,7 +513,7 @@ fn char_registry_validates_names_and_collisions() {
             "{name}"
         );
     }
-    for name in ["null", "console", "pts", "pts/0", "ttyS0", "tty1"] {
+    for name in ["null", "console", "pts", "pts/0", "shm", "ttyS0", "tty1"] {
         assert_eq!(
             register_char_device(name, 1, 1, MockChar::new() as Arc<dyn CharDevice>).err(),
             Some(KernelError::AlreadyExists),

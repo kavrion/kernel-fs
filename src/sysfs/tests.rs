@@ -12,7 +12,8 @@ use kernel_core::KernelError;
 use super::attr::{ATTR_MODE, LINK_MODE};
 use super::catalog::{BlockType, Class, RegisteredBlock, block_type, merge_block_devices};
 use super::node::{
-    CLASS_INO, DEVICES_INO, DEVICES_VIRTUAL_INO, DIR_MODE, FS_CGROUP_INO, FS_INO, ROOT_INO,
+    CLASS_INO, DEV_BLOCK_INO, DEV_CHAR_INO, DEV_INO, DEVICES_INO, DEVICES_VIRTUAL_INO, DIR_MODE,
+    FS_CGROUP_INO, FS_INO, ROOT_INO,
 };
 use super::*;
 use crate::vfs::{FileType, InodeRef, Vfs};
@@ -82,7 +83,7 @@ fn root_lists_class_devices_and_fs() {
     let root = mounted();
     assert_eq!(root.file_type(), FileType::Dir);
     assert_eq!(root.ino(), Ino::new(ROOT_INO));
-    expect_names(&root, &[".", "..", "class", "devices", "fs"]);
+    expect_names(&root, &[".", "..", "class", "dev", "devices", "fs"]);
     assert_eq!(root.lookup("missing").err(), Some(KernelError::NotFound));
 }
 
@@ -100,6 +101,71 @@ fn fs_exposes_the_cgroup_mount_target() {
     assert_eq!(cgroup.ino(), Ino::new(FS_CGROUP_INO));
     assert!(names(&cgroup).contains(&String::from("..")));
     assert_eq!(cgroup.lookup("missing").err(), Some(KernelError::NotFound));
+}
+
+#[test]
+fn dev_char_and_block_map_numbers_to_the_device_directory() {
+    let root = mounted();
+    let dev = root.lookup("dev").unwrap();
+    assert_eq!(dev.file_type(), FileType::Dir);
+    assert_eq!(dev.ino(), Ino::new(DEV_INO));
+    expect_names(&dev, &[".", "..", "char", "block"]);
+
+    let chars = root.lookup("dev").unwrap().lookup("char").unwrap();
+    assert_eq!(chars.ino(), Ino::new(DEV_CHAR_INO));
+    expect_names(&chars, &[".", "..", "4:1", "4:64", "5:1", "13:64"]);
+
+    let serial = chars.lookup("4:64").unwrap();
+    assert_eq!(serial.file_type(), FileType::Symlink);
+    assert_eq!(serial.mode(), Mode::new(LINK_MODE));
+    let target = b"../../devices/virtual/tty/ttyS0";
+    assert_eq!(serial.size(), target.len() as u64);
+    assert_eq!(read_all(&serial), target);
+    assert_eq!(
+        serial.ino(),
+        lookup(&root, "dev/char/4:64").ino(),
+        "link inode must be stable across lookups"
+    );
+
+    let blocks = lookup(&root, "dev/block");
+    assert_eq!(blocks.ino(), Ino::new(DEV_BLOCK_INO));
+    expect_names(&blocks, &[".", "..", "253:0", "253:1", "253:2"]);
+    assert_eq!(
+        read_all(&blocks.lookup("253:1").unwrap()),
+        b"../../devices/virtual/block/vda"
+    );
+    assert_eq!(
+        blocks.lookup("253:1").unwrap().ino(),
+        lookup(&root, "dev/block/253:1").ino()
+    );
+
+    assert_eq!(chars.lookup("4:0").err(), Some(KernelError::NotFound));
+    assert_eq!(chars.lookup("4").err(), Some(KernelError::NotFound));
+    assert_eq!(chars.lookup("4:").err(), Some(KernelError::NotFound));
+    assert_eq!(chars.lookup("4:064").err(), Some(KernelError::NotFound));
+    assert_eq!(chars.lookup("+4:64").err(), Some(KernelError::NotFound));
+    assert_eq!(blocks.lookup("4:64").err(), Some(KernelError::NotFound));
+    assert_eq!(dev.lookup("missing").err(), Some(KernelError::NotFound));
+}
+
+#[test]
+fn dev_links_keep_a_distinct_inode_from_the_target() {
+    let root = mounted();
+    for (link, target) in [
+        ("dev/char/4:64", "devices/virtual/tty/ttyS0"),
+        ("dev/char/13:64", "devices/virtual/input/event0"),
+        ("dev/block/253:0", "devices/virtual/block/nvme0n1"),
+    ] {
+        let link_node = lookup(&root, link);
+        let target_node = lookup(&root, target);
+        assert_ne!(
+            link_node.ino(),
+            target_node.ino(),
+            "a /sys/dev link must not reuse its target inode"
+        );
+        assert_eq!(link_node.file_type(), FileType::Symlink);
+        assert_eq!(target_node.file_type(), FileType::Dir);
+    }
 }
 
 #[test]
@@ -380,9 +446,21 @@ fn unknown_paths_are_not_found() {
             .err(),
         Some(KernelError::NotFound)
     );
+    assert_eq!(
+        lookup(&root, "dev/char/4:64").lookup("x").err(),
+        Some(KernelError::Abi(Errno::ENOTDIR))
+    );
+    assert_eq!(
+        lookup(&root, "dev/char").lookup("not-a-number").err(),
+        Some(KernelError::NotFound)
+    );
     let mut buffer = [0u8; 4];
     assert_eq!(
         lookup(&root, "class").read(0, &mut buffer).err(),
+        Some(KernelError::Abi(Errno::EISDIR))
+    );
+    assert_eq!(
+        lookup(&root, "dev").read(0, &mut buffer).err(),
         Some(KernelError::Abi(Errno::EISDIR))
     );
 }
@@ -419,6 +497,15 @@ fn mutations_fail_with_erofs() {
         net_uevent.write(0, b"x").err(),
         Some(KernelError::Abi(Errno::EROFS))
     );
+    let dev_link = lookup(&root, "dev/char/4:64");
+    assert_eq!(
+        dev_link.write(0, b"x").err(),
+        Some(KernelError::Abi(Errno::EROFS))
+    );
+    assert_eq!(
+        dev_link.truncate(0).err(),
+        Some(KernelError::Abi(Errno::EROFS))
+    );
 }
 
 #[test]
@@ -428,9 +515,21 @@ fn inodes_are_unique_and_stable_across_both_views() {
     let mut inos = BTreeMap::new();
     walk(&class, "/sys/class", &mut inos);
 
+    let mut dev_inos = BTreeMap::new();
+    walk(&lookup(&root, "dev"), "/sys/dev", &mut dev_inos);
+    assert_eq!(
+        dev_inos.get(&DEV_CHAR_INO).map(String::as_str),
+        Some("/sys/dev/char")
+    );
+    assert_eq!(
+        dev_inos.get(&DEV_BLOCK_INO).map(String::as_str),
+        Some("/sys/dev/block")
+    );
+
     let mut fixed = BTreeMap::new();
     for (name, ino) in [
         ("/sys", ROOT_INO),
+        ("/sys/dev", DEV_INO),
         ("/sys/devices", DEVICES_INO),
         ("/sys/devices/virtual", DEVICES_VIRTUAL_INO),
         ("/sys/fs", FS_INO),
@@ -447,6 +546,17 @@ fn inodes_are_unique_and_stable_across_both_views() {
         assert!(
             !inos.contains_key(&ino),
             "inode {ino} collides between class tree and {name}"
+        );
+    }
+
+    for (ino, path) in &dev_inos {
+        assert!(
+            !inos.contains_key(ino),
+            "inode {ino} collides between /sys/dev ({path}) and the class tree"
+        );
+        assert!(
+            !fixed.contains_key(ino),
+            "inode {ino} collides between /sys/dev ({path}) and a fixed directory"
         );
     }
 
@@ -492,4 +602,26 @@ fn mounts_through_the_vfs() {
         .resolve("/sys/devices/virtual/input/event0/dev")
         .unwrap();
     assert_eq!(read_all(&input), b"13:64\n");
+}
+
+#[test]
+fn vfs_follows_the_dev_number_symlinks() {
+    let mut vfs = Vfs::new();
+    vfs.mount_fs("/sys", &SysFs::new(), "sysfs", MountFlags::RDONLY)
+        .unwrap();
+
+    let link = vfs.resolve_nofollow("/sys/dev/char/4:64").unwrap();
+    assert_eq!(link.file_type(), FileType::Symlink);
+    assert_eq!(read_all(&link), b"../../devices/virtual/tty/ttyS0");
+
+    let followed = vfs.resolve("/sys/dev/char/4:64").unwrap();
+    let canonical = vfs.resolve("/sys/devices/virtual/tty/ttyS0").unwrap();
+    assert_eq!(followed.ino(), canonical.ino());
+    assert_eq!(read_all(&followed.lookup("dev").unwrap()), b"4:64\n");
+
+    let block = vfs.resolve("/sys/dev/block/253:1").unwrap();
+    assert_eq!(
+        read_all(&block.lookup("uevent").unwrap()),
+        b"MAJOR=253\nMINOR=1\nDEVNAME=vda\nDEVTYPE=disk\n"
+    );
 }

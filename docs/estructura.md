@@ -70,9 +70,9 @@ de tamaño (`overlay` y `ninep` son los casos consolidados).
 | Archivo | Líneas | Responsabilidad | API principal |
 |---|---:|---|---|
 | `lib.rs` | 60 | Declara los módulos y re-exporta la API pública. No contiene lógica. | Re-exports de `Vfs`, `MountFlags`, `Tmpfs`, `ProcFs`, `DevFs`, `Ext4`, `Btrfs`, `NinePFs`/`NinePInode`, `OverlayFs`/`OverlayConfig`, `SysFs` y los traits del VFS. |
-| `vfs.rs` | 764 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; identidad de caché, `cache_sharable`, `filesystem_id`/`relative_path`, hook de modificación y operaciones de nodo/metadatos/enlaces/xattrs con defaults. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`; getters `uid`/`gid`/`nlink`/`atime`/`mtime`/`ctime`, operaciones `mknod`/`symlink`/`hard_link`/`take_child`/`put_child`/`set_parent`/`rename`/`materialize_upper`/`set_mode`/`set_owner`/`set_times` y `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`. |
+| `vfs.rs` | 1965 | Objetos del VFS, contrato de inodo/fichero/filesystem y registro de montajes; identidad de caché, `cache_sharable`, `filesystem_id`/`relative_path`, hook de modificación y operaciones de nodo/metadatos/enlaces/xattrs con defaults. Además concentra la semántica de montaje: sobremontaje, bind (`MS_BIND`/`MS_REC`), `MS_REMOUNT`, `MS_MOVE` y `MNT_DETACH`. | `Inode`, `File`, `FileSystem`, `Mount`, `InodeFile`, `Vfs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `DirEntry`, `StatFs`, `FileType`, bits `S_IF*`; getters `uid`/`gid`/`nlink`/`atime`/`mtime`/`ctime`, operaciones `mknod`/`symlink`/`hard_link`/`take_child`/`put_child`/`set_parent`/`rename`/`materialize_upper`/`set_mode`/`set_owner`/`set_times` y `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`; `Vfs::mount`, `mount_fs`, `bind_mount`, `remount`, `move_mount`, `umount`, `umount_detach`. |
 | `path.rs` | 211 | Normalización léxica de paths, join contra `cwd`, split padre/hijo y validación de nombres. | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`. |
-| `mount.rs` | 280 | Flags de montaje, punto de montaje e identidad estable de cada montaje. | `MountFlags`, `MountPoint`; `MountPoint::id` (`AtomicU64` monotónico, nunca 0), `covers`, `covering_mount` y `mount_id_for_path`. `Vfs::find_mount` elige el prefijo más largo. |
+| `mount.rs` | 387 | Flags de montaje, punto de montaje e identidad estable de cada montaje; bind/move sobre `MountPoint` y máscara mutable de flags. | `MountFlags` (incluye `MUTABLE`, `without`), `MountPoint`; `MountPoint::id` (`AtomicU64` monotónico, nunca 0), `bind_at`, `moved_to`, `set_flags`, `covers`, `path_covers`, `covering_mount` y `mount_id_for_path`. `Vfs::find_mount` elige el prefijo más largo. |
 | `block.rs` | 200+ | Contrato de dispositivo de bloques síncrono y read-only; vistas de partición. | `BlockDevice`, `BLOCK_SIZE`, `PartitionDevice`, `SECTOR_SIZE`. |
 | `partition.rs` | 500+ | Parser MBR/GPT con CRC32, protective MBR y límites. | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind`. |
 | `tmpfs.rs` | 1106 | Filesystem en RAM con directorios, ficheros, symlinks y FIFOs; metadatos mutables, hard links, rename vía take/put, `mknod` y xattrs `user.*`; locks por nodo, `fs_id`, hook de modificación y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `fs_id`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET`. |
@@ -97,7 +97,7 @@ de tamaño (`overlay` y `ninep` son los casos consolidados).
 | `overlay/links.rs` | 142 | Hard links, `take_child`/`put_child` (rename) y `set_parent`: materialización del target, comprobación de `cache_id` y restauración de whiteouts. | `hard_link`, `take_child`, `put_child`, `set_parent`. |
 | `overlay/xattr.rs` | 43 | Xattrs del overlay: lectura del backing efectivo y mutaciones con copy-up. | `get_xattr`, `set_xattr`, `list_xattrs`, `remove_xattr`. |
 | `overlay/tests.rs` | 1234 | Tests de host del overlay con tres `Tmpfs`. | Merge, whiteouts, copy-up, symlinks, metadatos, xattrs, hard links, rename, rollback, directorios, errores y `RDONLY`. |
-| `sysfs/` | 895 | `mod.rs` (montaje), `catalog.rs` (clases e inventario), `attr.rs` (dev/uevent/subsystem y extras), `node.rs` (árbol/inodos) y `tests.rs` (16 tests). | `SysFs`; publica tty, block, net e input en solo lectura. |
+| `sysfs/` | 1788 | `mod.rs` (montaje), `catalog.rs` (clases e inventario), `attr.rs` (dev/uevent/subsystem y extras), `node.rs` (árbol, inodos y enlaces `/sys/dev`) y `tests.rs` (19 tests). | `SysFs`; publica tty, block, net e input en solo lectura, más `/sys/dev/{char,block}/MAJ:MIN`. |
 
 ## 3. Mapa de módulos
 
@@ -234,9 +234,11 @@ el mapa solo detalla las dependencias estructurales.
 
 ### Nuevo flag de montaje
 
-Añade la constante a `MountFlags` en `mount.rs`. Son flags internos del kernel,
+Añade la constante a `MountFlags` en `mount.rs` y, si el flag puede cambiar con
+`MS_REMOUNT`, inclúyelo en `MountFlags::MUTABLE`. Son flags internos del kernel,
 no los `MS_*` del ABI de userspace; la traducción desde `mount(2)` se hace en
-`kernel`.
+`kernel`. Los flags de bind/move/propagación no son per-mount: viven en el ABI y
+se consumen en `kernel/src/vfs.rs`.
 
 ### Nuevos tests
 
@@ -251,13 +253,13 @@ no los `MS_*` del ABI de userspace; la traducción desde `mount(2)` se hace en
 | Módulo | Tests | Cubre |
 |---|---:|---|
 | `path` | 5 | Normalización, join, límites, split y nombres. |
-| `vfs` | 23 | Resolución, symlinks y chroot, montaje anidado, solo lectura, umount, identidad de caché y snapshots. |
-| `mount` | 3 | Flags y cobertura de prefijos. |
+| `vfs` | 30 | Resolución, symlinks y chroot, montaje anidado, solo lectura, sobremontaje, bind de directorio/fichero y recursivo, `MS_REMOUNT`/`MS_MOVE`, umount normal y detach, identidad de caché y snapshots. |
+| `mount` | 9 | Flags y máscara mutable, cobertura de prefijos, IDs únicos, montajes anidados, bind/move y `path_covers`. |
 | `block` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura y límites. |
 | `partition` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores. |
 | `tmpfs` | 16 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `mknod` de ficheros/FIFOs y xattrs; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
 | `cpio_fs` | 8 | Índice por prefijo, inos deterministas, `cache_id` y `EROFS`. |
-| `procfs` | 11 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS` y VFS `ro`. |
+| `procfs` | 15 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro` y `fdinfo`. |
 | `devfs` | 15 | Árbol, modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS` y validación de nombres. |
 | `devpts` | 4 | Montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS`. |
 | `char` | 2 | Tokens de mapping (retain/release por página) y validación de nombres. |
@@ -266,9 +268,9 @@ no los `MS_*` del ABI de userspace; la traducción desde `mount(2)` se hace en
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
 | `ninep` | 22 | Handshake, `msize`, attach, walk, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
-| `sysfs` | 16 | Clases tty/block/net/input, atributos y errores. |
+| `sysfs` | 19 | Clases tty/block/net/input, atributos, enlaces `/sys/dev/{char,block}` y errores. |
 | `cgroup2` | 16 | Inventario de atributos, límites `memory.*`/`pids.*` por nodo, validación `max`/dígitos, `EINVAL`/`EROFS`, PIDs deduplicados, `populated` recursivo, hooks y montaje por VFS. |
-| **Total** | **223** | |
+| **Total** | **243** | |
 
 Comandos:
 
@@ -302,11 +304,13 @@ kernel-fs -> kernel-abi, kernel-core
 - Prohibido depender de `kernel`, `kernel-drivers`, `kernel-net`, `kernel-gfx`,
   `kernel-user` o `kernel-tools`.
 - Sin dependencias circulares entre crates; el grafo de `Cargo.toml` manda.
-- `ninep/proto.rs` (847), `tmpfs.rs` (1106), `devfs.rs` (848), `vfs.rs` (764) y
-  `overlay.rs` (767) superan el límite blando de 600; `ninep/proto.rs`,
-  `tmpfs.rs` y `devfs.rs` están por encima del duro de 800 y deben dividirse por
-  responsabilidad al tocarlos: `ninep/proto/{wire,reader,messages}.rs`,
-  `tmpfs/{nodes,meta,links,xattr}.rs` y `devfs/{nodes,block}.rs`. `ninep.rs`
+- `ninep/proto.rs` (847), `tmpfs.rs` (1106), `devfs.rs` (848), `vfs.rs` (1965)
+  y `overlay.rs` (767) superan el límite blando de 600; `ninep/proto.rs`,
+  `tmpfs.rs`, `devfs.rs` y `vfs.rs` están por encima del duro de 800 y deben
+  dividirse por responsabilidad al tocarlos: `ninep/proto/{wire,reader,messages}.rs`,
+  `tmpfs/{nodes,meta,links,xattr}.rs`, `devfs/{nodes,block}.rs` y, para el VFS,
+  separar el registro de montajes (`vfs/{ops,mounts}.rs`) cuando vuelva a
+  crecer. `ninep.rs`
   (126) es solo la fachada y `ninep/inode.rs` (444) queda por debajo del blando;
   `ninep/tests.rs` (1510) es un archivo de tests y sigue el mismo criterio que
   `overlay/tests.rs`. El overlay ya separó `copy.rs`, `links.rs`, `xattr.rs` y

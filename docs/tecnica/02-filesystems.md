@@ -448,6 +448,13 @@ léxico.
   legacy, con una petición en vuelo y polling. No hay virtio-fs.
 - `statfs` es nominal; no hay capacidad real del share.
 
+## 7.1 procfs: credenciales y OOM
+
+`/proc/<pid>/oom_score` y `/proc/<pid>/oom_score_adj` existen para el backend
+real y el fallback: se leen como `0\n` y `oom_score_adj` acepta escrituras
+entre -1000 y 1000 (el valor no se persiste todavía). El montaje de `proc` ya
+no fuerza `RDONLY`; el resto de nodos rechazan la escritura con `EROFS`.
+
 ## 8. cgroup2
 
 El driver `Cgroup2Fs` publica una jerarquía unificada de cgroup v2 en memoria.
@@ -554,3 +561,203 @@ Los tests de host cubren el inventario completo de atributos, lecturas por
 defecto, escrituras válidas e inválidas, aislamiento de límites por nodo,
 `EINVAL`/`EROFS`, PIDs deduplicados sin hooks, `populated` recursivo y el
 contrato de hooks.
+
+## 9. sysfs
+
+`SysFs` publica un modelo de dispositivos sintético y de solo lectura. El árbol
+completo se deriva del inventario fijo de `catalog.rs` y, para bloque, del
+registro vivo de devtmpfs: un nombre registrado con
+`register_block_device` cambia el `major:minor` y el tamaño que sysfs publica
+sin remontar. No hay hotplug ni atributos mutables.
+
+### Árbol e inodos
+
+```text
+/sys
+├── class/{tty,block,net,input}/<device>/{dev,uevent,subsystem,...}
+├── dev
+│   ├── char/<major:minor>   -> ../../devices/virtual/<class>/<device>
+│   └── block/<major:minor>  -> ../../devices/virtual/block/<device>
+├── devices/virtual/{tty,block,net,input}/<device>/{...}
+└── fs/cgroup
+```
+
+Los directorios `/sys/class/<class>/<device>` y
+`/sys/devices/virtual/<class>/<device>` comparten el mismo inodo: son dos
+vistas del mismo nodo, no dos objetos distintos. Cada clase reserva un rango
+de inodos de ocho posiciones por dispositivo (directorio, `dev`, `uevent`,
+`subsystem`, `size`, `ifindex`, `type` y `address`). Los enlaces de `/sys/dev`
+usan un rango propio a partir de 1024; `/sys/dev`, `/sys/dev/char` y
+`/sys/dev/block` usan 15, 16 y 17. La tabla de tests verifica que ningún inodo
+se repite ni comparte valor con el objetivo del enlace.
+
+`/sys/dev` es el mapa inverso que libudev usa en
+`sd_device_new_from_devnum()`: dado `stat("/dev/ttyS0")` (`4:64`), abre
+`/sys/dev/char/4:64`, sigue el enlace y obtiene
+`/sys/devices/virtual/tty/ttyS0`. El destino es relativo
+(`../../devices/...`), como en Linux, para que el enlace siga siendo válido
+cuando el VFS camina un montaje o un chroot cuyo root lógico no es `/`. Sin
+`/sys/dev`, `udevadm info /dev/ttyS0` y cualquier consumidor que parta del
+`st_rdev` fallan con `ENOENT` aunque existan `/dev/ttyS0` y la vista de clase.
+
+Los enlaces `subsystem` y los de `/sys/dev` son inodos `S_IFLNK | 0777` cuyo
+payload genera `Node::read`; el `readlink` genérico del VFS los resuelve con
+`size()` y una lectura. Los atributos son ficheros regulares `0444`; `size` de
+bloque es un atributo adicional sólo en la vista `devices/virtual/block`.
+
+### Contrato de atributos
+
+| Clase | Atributos | Contenido |
+|---|---|---|
+| tty | `dev`, `uevent`, `subsystem` | `4:64\n`; `MAJOR=4\nMINOR=64\nDEVNAME=ttyS0\n`; enlace a `/sys/class/tty` |
+| block | `dev`, `uevent`, `subsystem`, `size` | `dev`/`uevent` con el par vivo; `size` en sectores de 512 bytes |
+| net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `INTERFACE=eth0\n` |
+| input | `dev`, `uevent`, `subsystem` | major 13 y `DEVNAME=input/event0` |
+
+Cualquier mutación (`create`, `mkdir`, `unlink`, `rmdir`, `write`, `truncate`)
+devuelve `EROFS`. Leer un directorio devuelve `EISDIR`; navegar dentro de un
+atributo o de un enlace devuelve `ENOTDIR`; un `major:minor` que no pertenece
+al inventario devuelve `ENOENT`. El registro de bloque puede colisionar en
+teoría con un fallback del inventario; `readdir` deduplica por número y gana
+el primer dispositivo en orden de clase.
+
+### Consumidores: systemd 262 y udev
+
+systemd crea unidades `.device` a partir de dos fuentes:
+
+1. la enumeración de `/sys` y de la base de udev al arrancar;
+2. los eventos `NETLINK_KOBJECT_UEVENT` (`ACTION=add`, `DEVPATH=...`).
+
+El kernel reproduce el inventario actual cuando un socket se enlaza al grupo
+kernel 1 (`kernel/src/net/uevent.rs`), con `DEVPATH` de la forma
+`/devices/virtual/<class>/<name>`. Por eso el árbol de sysfs debe servir
+exactamente esa ruta; las rutas reales de Linux
+(`/sys/devices/platform/serial8250/tty/ttyS0`) no aplican al modelo de
+laboratorio y el replay del net agent las desconoce. La ausencia de
+`/sys/class/tty/ttyS0/device` y de `/sys/bus` es coherente con ese modelo: el
+tty es virtual, no cuelga de un bus, y las reglas de udev para `ttyS0` no
+necesitan padre (la regla que degrada `SYSTEMD_READY` exige
+`DRIVERS=="serial8250"`, que no existe sin enlace `driver`).
+
+Al abrir un dispositivo por syspath, libsystemd exige:
+
+- que `DEVPATH` esté bajo `/sys` y que, bajo `/sys/devices/`, exista `uevent`;
+- que `fstatfs` del descriptor sea `SYSFS_MAGIC` (salvo
+  `SYSTEMD_DEVICE_VERIFY_SYSFS=0`);
+- que `uevent` contenga `MAJOR`, `MINOR` y `DEVNAME`;
+- que `subsystem` sea un enlace cuyo último componente sea la clase.
+
+Estas cuatro condiciones se cumplen con el árbol actual más `/sys/dev`. La
+carga de `uevent` no depende de que el atributo sea escribible; `udevadm
+trigger` sí lo intenta, y en este driver recibe `EROFS`.
+
+### Por qué `dev-ttyS0.device` resulta `unsupported` en F6
+
+El fallo observado en `cache/f6/logs/f6-systemd-nocontainer-{final,debug3}.log`
+no viene de los atributos de `ttyS0`. La cadena exacta en systemd 262 es:
+
+1. `kernel/src/vfs.rs` monta `sysfs` con
+   `mount_flags | MountFlags::RDONLY`, siempre, aunque el llamante no pase
+   `MS_RDONLY`.
+2. `fstatfs("/sys")` publica `ST_RDONLY`
+   (`kernel/src/syscall/fs.rs::statfs_for_name`).
+3. `path_is_read_only_fs("/sys")` devuelve verdadero y
+   `udev_available()` (`src/shared/udev-util.c`) devuelve falso.
+4. El vtable de `.device` usa `.supported = udev_available`
+   (`src/core/device.c`), así que `unit_type_supported(UNIT_DEVICE)` es falso
+   y `unit_start()` rechaza el job con `-EOPNOTSUPP`: de ahí
+   `dev-ttyS0.device: ... result=unsupported` y
+   `[UNSUPP] Starting of /dev/ttyS0 unsupported.`
+5. La misma comprobación explica
+   `systemd-udevd-kernel.socket: ConditionPathIsReadWrite=/sys failed.` y que
+   udev no llegue a arrancar.
+
+El cambio mínimo está fuera de `kernel-fs`: montar `sysfs` respetando los flags
+del llamante en lugar de forzar `RDONLY`:
+
+```rust
+// kernel/src/vfs.rs, rama "sysfs"
+mount_flags   // antes: mount_flags | MountFlags::RDONLY
+```
+
+El driver sigue devolviendo `EROFS` en todas las mutaciones y el VFS sigue
+aplicando `RDONLY` cuando el montaje lo pide; sólo cambia el flag que ve
+`fstatfs`. Linux monta sysfs read-write por la misma razón. El test
+`kernel/src/vfs/tests.rs::mount_sysfs_exposes_class_tty_and_devpts_aliases_the_pty_layer`
+afirma hoy `Some(MountFlags::RDONLY)` y debe pasar a comprobar que no está
+`RDONLY` (o que el flag es el solicitado).
+
+### Bloqueos posteriores (fuera de kernel-fs)
+
+Con `/sys` en read-write, el device unit deja de ser `unsupported`, pero la
+activación real requiere udev y el monitor de systemd. Hoy faltan tres piezas
+ajenas a este crate:
+
+- **Grupo netlink 2.** `kernel-net` sólo acepta el grupo kernel 1
+  (`KOBJECT_UEVENT_GROUPS`); systemd abre su monitor con
+  `MONITOR_GROUP_UDEV` (grupo 2) y `bind` devolvería `EINVAL`, mientras que el
+  broadcast de udev a ese grupo devuelve `EPERM` porque `send_to` rechaza
+  grupos no nulos.
+- **Credenciales SCM y unicast.** `recvmsg` de netlink no entrega
+  `SCM_CREDENTIALS` (`kernel/src/syscall/net.rs`);
+  `sd_device_monitor_receive()` descarta todo datagrama sin credenciales. Esto
+  afecta tanto a udevd recibiendo los `uevent` del kernel como a systemd
+  recibiendo los eventos procesados de udev. Además, udevd reparte el trabajo
+  entre manager y workers con envíos unicast (`nl_pid` no nulo, `nl_groups`
+  cero) y `NetlinkSocket::send_to` sólo los valida y los descarta, así que el
+  worker no llega a procesar el dispositivo.
+- **Escritura de `uevent`.** `udevadm trigger --type=devices` escribe `add` en
+  `/sys/.../uevent`; el atributo es `0444` y el driver devuelve `EROFS`.
+  Mientras no exista un hook de escritura hacia `kernel/net`, el smoke debe
+  apoyarse en el replay que ya ocurre al enlazar el socket kernel; el trigger
+  aborta en el primer dispositivo.
+
+Después de activar el device unit, el arranque del getty sigue dependiendo de
+`prctl(PR_CAP_AMBIENT, ...)` y `clone3`, ya documentados en
+`kernel-tests/docs/matriz-y-variables.md`.
+
+Tampoco basta con el rootfs. systemd sólo habilita el monitor de udev si
+`access("/run/udev/control", F_OK)` funciona o `dev_is_devtmpfs()` devuelve
+verdadero. Esa función compara `statx(STATX_MNT_ID)` de `/dev` con el primer
+campo de `/proc/self/mountinfo`; hoy `apply_statx_mount`
+(`kernel/src/syscall/fs.rs`) publica `MountPoint::id()` (monotónico, nunca
+reutilizado) mientras que `format_mountinfo`
+(`kernel/src/proc_backend.rs`) publica `index + 1`. El `umount /mnt` y el
+remontaje del script F6 desplazan ambos valores y la comprobación falla, así
+que systemd crea el monitor con `MONITOR_GROUP_NONE` y registra
+`The udev service seems not to be active, disabling the monitor.` aunque
+`mountinfo` diga `- devtmpfs devtmpfs`. Hay que unificar el ID: emitir
+`mount.id()` en `format_mountinfo` (con un parent/root coherente en las
+columnas 2 y 3) o hacer que `statx` devuelva el índice de tabla. Es un cambio
+pequeño fuera de este crate, pero sin él ningún evento de udev llega al
+manager aunque netlink soporte el grupo 2. Precrear `/run/udev/control` en el
+rootfs no es un sustituto estable: el socket unit de udevd necesita enlazar
+ese path y un fichero previo provoca `EADDRINUSE`. Como ajuste de laboratorio,
+evitar el `umount /mnt`/remontaje del script F6 mantiene los IDs alineados si
+no hay otros desmontajes, pero es frágil; la corrección debe ir en mountinfo.
+
+### Verificación
+
+Host:
+
+```bash
+cargo test -p kernel-fs --offline
+```
+
+Los tests de `sysfs` cubren el árbol, los atributos, los enlaces
+`/sys/dev/{char,block}` (tipo, modo, tamaño, payload, inodo distinto del
+objetivo), la resolución de un enlace por el VFS, la unicidad de inodos y los
+errores `EROFS`/`EISDIR`/`ENOTDIR`/`ENOENT`.
+
+QEMU, en orden (sólo el operador del smoke):
+
+1. Con el cambio de montaje, comprobar que arrancan
+   `systemd-udevd-kernel.socket` y `systemd-udevd.service` y que
+   `systemctl status dev-ttyS0.device` ya no dice `unsupported`.
+2. `udevadm info -a /sys/class/tty/ttyS0` y `udevadm info /dev/ttyS0`: el
+   segundo ejercita `/sys/dev/char/4:64` y la comprobación `SYSFS_MAGIC`.
+3. Tras el soporte de credenciales y grupo 2, `udevadm monitor` debe mostrar
+   el `add` de `ttyS0`; `systemctl show -p ActiveState dev-ttyS0.device` debe
+   pasar a `active` y el job de `serial-getty@ttyS0.service` debe arrancar.
+4. Buscar en el log `[UNSUPP]`/`Starting of /dev/ttyS0 unsupported`; no debe
+   aparecer. `ConditionPathIsReadWrite=/sys` tampoco debe fallar.

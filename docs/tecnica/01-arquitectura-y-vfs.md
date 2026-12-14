@@ -166,10 +166,27 @@ resolviendo bajo lock porque solo se usan con tmpfs.
 
 - `MountPoint::new` normaliza el target, exige que sea absoluto y asigna un
   `id` monotónico (nunca 0). `covering_mount`/`mount_id_for_path` resuelven el
-  montaje que cubre una ruta para `statx` y `fdinfo`.
-- `Vfs::mount` rechaza targets duplicados con `AlreadyExists`.
-- `Vfs::umount` rechaza `/` con `Busy` y exige coincidencia exacta.
-- `MountFlags` es interno del kernel, no el ABI `MS_*` de `mount(2)`.
+  montaje que cubre una ruta para `statx` y `fdinfo`. `MountPoint::bind_at`
+  clona raíz/flags/nombre con un ID nuevo y `moved_to` conserva el ID al mover.
+- `Vfs::mount` sobremonta: elimina el montaje exacto y los que cuelgan de ese
+  target, y publica el nuevo. La tabla es plana, así que el montaje anterior no
+  queda apilado ni reaparece al desmontar; el último gana.
+- `Vfs::bind_mount(source, target, recursive, flags)` resuelve ambos paths,
+  exige que los tipos coincidan (`ENOTDIR` si no) y clona el subárbol con
+  `MS_REC`. El bind de fichero conserva el mismo inodo; el de directorio
+  comparte raíz y los montajes hijos se remapean bajo el nuevo target.
+- `Vfs::remount(target, flags, merge)` cambia la máscara `MountFlags::MUTABLE`.
+  Con `merge` (bind remount) solo aplica los flags pedidos; sin `merge`
+  reemplaza el conjunto mutable y permite quitar `RDONLY` con una petición
+  vacía.
+- `Vfs::move_mount` exige un target existente, mueve el montaje exacto y
+  conserva su identidad; si el target ya estaba montado, lo reemplaza.
+- `Vfs::umount` rechaza `/` con `Busy`, exige coincidencia exacta y devuelve
+  `Busy` si hay montajes hijos. `Vfs::umount_detach` (`MNT_DETACH`) elimina el
+  montaje y su subárbol sin comprobar esos hijos.
+- `MountFlags` es interno del kernel, no el ABI `MS_*` de `mount(2)`; la
+  traducción de `MS_*` (incluidos `MS_BIND`/`MS_REC`/`MS_MOVE`/`MS_REMOUNT` y
+  la propagación como no-op) vive en el crate `kernel`.
 - `MountFlags::RDONLY` se aplica en `Vfs::open`: abrir para escritura devuelve
   `EROFS`. El kernel también comprueba el flag antes de `mkdir`, `mknod`,
   `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times` y
@@ -178,7 +195,9 @@ resolviendo bajo lock porque solo se usan con tmpfs.
   `NinePFs::new(channel, tag)` y el kernel monta en `/host` con
   `MountFlags::empty`, de modo que las mutaciones llegan al share. El montaje 9p
   no se elige desde `mount(2)`; lo compone el arranque.
-- No hay namespaces de montaje ni propagación todavía. Rename/link se limitan
+- No hay namespaces de montaje por proceso ni propagación real todavía: la
+  tabla es global y `MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE` se
+  aceptan como no-op controlado. Rename/link se limitan
   al mismo filesystem: el kernel compara `filesystem_id` y devuelve `EXDEV`, y
   el driver puede rechazarlo con `NotSupported`. 9p expone `filesystem_id` y
   `relative_path`, así que participa en `link`/`rename` nativos aunque su

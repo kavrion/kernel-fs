@@ -5,6 +5,8 @@
 //!
 //! ```text
 //! /sys/class/{tty,block,net,input}/<device>/{...}
+//! /sys/dev/char/<major:minor> -> /sys/devices/virtual/<class>/<device>
+//! /sys/dev/block/<major:minor> -> /sys/devices/virtual/block/<device>
 //! /sys/devices/virtual/{tty,block,net,input}/<device>/{...}
 //! /sys/fs/cgroup
 //! ```
@@ -16,6 +18,12 @@
 //! registered. `eth0` publishes `uevent`, `subsystem`, `ifindex`, `type` and
 //! `address` (network interfaces have no `dev`). `event0` publishes `dev`,
 //! `uevent` and `subsystem` with the Linux input major 13.
+//!
+//! `/sys/dev/char` and `/sys/dev/block` are the reverse lookup that libudev's
+//! `sd_device_new_from_devnum()` uses to turn `stat(2)` device numbers back
+//! into a canonical `/sys/devices/...` path (for example `/dev/ttyS0` with
+//! `4:64`). The entries are real synthetic symlinks, not copies of the target
+//! directory.
 //!
 //! `dev` reports the Linux `major:minor` pair, `uevent` the newline-terminated
 //! hotplug-style `KEY=VALUE` lines and `subsystem` is a symlink to
