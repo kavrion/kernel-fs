@@ -1,13 +1,13 @@
 //! Minimal synthetic sysfs.
 //!
 //! The driver exposes the device-model slice that systemd/udev need to
-//! enumerate the console, block, network and input devices:
+//! enumerate the console, block, network, input and TPM devices:
 //!
 //! ```text
-//! /sys/class/{tty,block,net,input}/<device> -> ../../devices/virtual/<class>/<device>
+//! /sys/class/{tty,block,net,input,tpm}/<device> -> ../../devices/virtual/<class>/<device>
 //! /sys/dev/char/<major:minor> -> /sys/devices/virtual/<class>/<device>
 //! /sys/dev/block/<major:minor> -> /sys/devices/virtual/block/<device>
-//! /sys/devices/virtual/{tty,block,net,input}/<device>/{dev,uevent,subsystem,...}
+//! /sys/devices/virtual/{tty,block,net,input,tpm}/<device>/{dev,uevent,subsystem,...}
 //! /sys/fs/cgroup
 //! ```
 //!
@@ -18,7 +18,8 @@
 //! devfs registry when the name is registered. `eth0` publishes `uevent`,
 //! `subsystem`, `ifindex`, `type` and `address` (network interfaces have no
 //! `dev`). `event0` publishes `dev`, `uevent` and `subsystem` with the Linux
-//! input major 13.
+//! input major 13. `tpm0` publishes `dev` (`10:224`), `uevent`, `subsystem`
+//! and read-only `tpm_version_major` (`2`).
 //!
 //! `/sys/class/<class>/<name>` and `/sys/dev/{char,block}/MAJOR:MINOR` are real
 //! synthetic symlinks to the canonical `/sys/devices/virtual/...` directory;
@@ -52,6 +53,8 @@ mod uevent;
 mod replay_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tpm_tests;
 
 pub use self::uevent::{Uevent, UeventAction, UeventHook, clear_uevent_hook, set_uevent_hook};
 

@@ -1,4 +1,10 @@
-//! Mount points and mount flags.
+//! Mount points, mount flags and mount namespace API.
+//!
+//! [`MountPoint`] is one mounted filesystem instance with a stable identity.
+//! [`MountNamespace`] owns a cloneable mount table and implements the mount
+//! operations (`mount`, bind, remount, move, umount, `MNT_DETACH`, mount
+//! attributes and detached trees); the VFS path resolver lives in
+//! [`crate::vfs`].
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -8,6 +14,22 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::path;
 use crate::vfs::{InodeRef, Mount};
+
+mod attrs;
+mod namespace;
+mod tree;
+
+#[cfg(test)]
+mod tests;
+
+pub use attrs::{
+    MountAttrUpdate, apply_mount_attr_update, flags_from_mount_attrs, validate_mount_attrs,
+};
+pub use namespace::{
+    MountNamespace, MountNamespaceRegistry, MountPropagation, initial_namespace,
+    install_initial_namespace, set_initial_namespace, unshare_mount_namespace,
+};
+pub use tree::{DetachedMountTree, OpenTree};
 
 /// Next identity handed to a [`MountPoint`].
 ///
@@ -190,7 +212,7 @@ impl MountPoint {
     }
 }
 
-fn normalize_target(target: &str) -> KernelResult<String> {
+pub(crate) fn normalize_target(target: &str) -> KernelResult<String> {
     let target = path::normalize(target)?;
     if !path::is_absolute(&target) {
         return Err(KernelError::InvalidArgument);
@@ -252,136 +274,4 @@ pub fn covering_mount<'a>(mounts: &'a [MountPoint], path: &str) -> Option<&'a Mo
 /// returns `None` when no mount covers the path.
 pub fn mount_id_for_path(mounts: &[MountPoint], path: &str) -> Option<u64> {
     covering_mount(mounts, path).map(MountPoint::id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tmpfs::Tmpfs;
-
-    fn mount_at(target: &str) -> MountPoint {
-        let fs = Tmpfs::new();
-        MountPoint::new(target, fs.root(), MountFlags::empty(), "tmpfs").unwrap()
-    }
-
-    #[test]
-    fn flags_compose() {
-        let flags = MountFlags::RDONLY | MountFlags::NOEXEC;
-        assert!(flags.contains(MountFlags::RDONLY));
-        assert!(flags.contains(MountFlags::NOEXEC));
-        assert!(!flags.contains(MountFlags::NOSUID));
-        assert_eq!(flags.bits(), 0b1001);
-    }
-
-    #[test]
-    fn covers_exact_and_children() {
-        let root = mount_at("/");
-        assert!(root.covers("/"));
-        assert!(root.covers("/anything"));
-
-        let mnt = mount_at("/mnt");
-        assert!(mnt.covers("/mnt"));
-        assert!(mnt.covers("/mnt/a/b"));
-        assert!(!mnt.covers("/mntx"));
-        assert!(!mnt.covers("/"));
-    }
-
-    #[test]
-    fn rejects_relative_targets() {
-        let fs = Tmpfs::new();
-        assert_eq!(
-            MountPoint::new("mnt", fs.root(), MountFlags::empty(), "tmpfs")
-                .err()
-                .unwrap(),
-            KernelError::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn mount_ids_are_unique_and_nonzero() {
-        let first = mount_at("/");
-        let second = mount_at("/mnt");
-        let third = mount_at("/mnt/nested");
-        assert_ne!(first.id(), 0);
-        assert_ne!(first.id(), second.id());
-        assert_ne!(second.id(), third.id());
-        assert_ne!(first.id(), third.id());
-        assert_eq!(first.clone().id(), first.id());
-    }
-
-    #[test]
-    fn covering_mount_prefers_the_longest_target() {
-        let root = mount_at("/");
-        let mnt = mount_at("/mnt");
-        let nested = mount_at("/mnt/a/b");
-        let mounts = [root.clone(), mnt.clone(), nested.clone()];
-
-        assert_eq!(
-            covering_mount(&mounts, "/hello").map(MountPoint::id),
-            Some(root.id())
-        );
-        assert_eq!(
-            covering_mount(&mounts, "/mnt").map(MountPoint::id),
-            Some(mnt.id())
-        );
-        assert_eq!(
-            covering_mount(&mounts, "/mnt/file").map(MountPoint::id),
-            Some(mnt.id())
-        );
-        assert_eq!(
-            covering_mount(&mounts, "/mnt/a/b/c").map(MountPoint::id),
-            Some(nested.id())
-        );
-        assert_eq!(
-            covering_mount(&mounts, "/mnt/a/bc").map(MountPoint::id),
-            Some(mnt.id())
-        );
-        assert_eq!(mount_id_for_path(&mounts, "/mnt/a/b"), Some(nested.id()));
-        assert_eq!(mount_id_for_path(&mounts, "/missing"), Some(root.id()));
-        assert_eq!(mount_id_for_path(&[], "/"), None);
-    }
-
-    #[test]
-    fn bind_at_clones_the_root_with_a_new_identity() {
-        let source = mount_at("/mnt");
-        let bound = source.bind_at("/copy").unwrap();
-        assert_ne!(bound.id(), source.id());
-        assert!(Arc::ptr_eq(bound.root(), source.root()));
-        assert_eq!(bound.flags(), source.flags());
-        assert_eq!(bound.fs_name(), source.fs_name());
-        assert_eq!(bound.target(), "/copy");
-    }
-
-    #[test]
-    fn moved_to_keeps_the_mount_identity() {
-        let source = mount_at("/mnt");
-        let id = source.id();
-        let moved = source.moved_to("/new").unwrap();
-        assert_eq!(moved.id(), id);
-        assert_eq!(moved.target(), "/new");
-    }
-
-    #[test]
-    fn mutable_flags_cover_the_remountable_set() {
-        assert!(MountFlags::MUTABLE.contains(MountFlags::RDONLY));
-        assert!(MountFlags::MUTABLE.contains(MountFlags::NOSUID));
-        assert!(MountFlags::MUTABLE.contains(MountFlags::NODEV));
-        assert!(MountFlags::MUTABLE.contains(MountFlags::NOEXEC));
-        assert!(MountFlags::MUTABLE.contains(MountFlags::RELATIME));
-        assert!(MountFlags::MUTABLE.contains(MountFlags::NOATIME));
-        assert!(MountFlags::MUTABLE.contains(MountFlags::NODIRATIME));
-        assert!(MountFlags::MUTABLE.contains(MountFlags::SYNCHRONOUS));
-        assert!(MountFlags::MUTABLE.contains(MountFlags::MANDLOCK));
-        let flags = MountFlags::RDONLY | MountFlags::NOEXEC;
-        assert_eq!(flags.without(MountFlags::RDONLY), MountFlags::NOEXEC);
-    }
-
-    #[test]
-    fn path_covers_respects_component_boundaries() {
-        assert!(path_covers("/", "/anything"));
-        assert!(path_covers("/mnt", "/mnt"));
-        assert!(path_covers("/mnt", "/mnt/a"));
-        assert!(!path_covers("/mnt", "/mntx"));
-        assert!(!path_covers("/mnt", "/"));
-    }
 }

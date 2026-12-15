@@ -3,7 +3,9 @@
 Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md).
 
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
-  política `cache_sharable`/`shared_writable`: implementados; la suite de host suma 280 tests.
+  política `cache_sharable`/`shared_writable`, VFS partido con permisos POSIX
+  DAC, namespaces de montaje clonables, atributos/árboles de montaje y tmpfs
+  `mode=`/`size=`: implementados; la suite de host suma 330 tests (cgroup2 23).
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -29,6 +31,13 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   memoria al arrancar y expone `ioctl`, `poll` y `mmap` a través de
   `Inode::char_device()`. Los nodos retirados dejan de verse de inmediato y
   los tokens liberan sus páginas en `munmap`, `exec`, `exit` y `fork`.
+- F6: devtmpfs soporta symlinks dinámicos (`/dev/log` ->
+  `/run/systemd/journal/dev-log`). `DevDirectory::symlink` valida nombre y
+  target, rechaza colisiones con nodos fijos, bloque, caracteres y symlinks,
+  crea un `SymlinkInode` global (`S_IFLNK | 0o777`, `size()` = target, `read`
+  del payload) y `unlink` lo elimina; el VFS sigue el enlace o lo conserva con
+  `nofollow`. `symlinkat(2)`/`readlinkat(2)` sobre `/dev` dejan de devolver
+  `ENOSYS`.
 - F3.3-b y F3.3-c: cliente 9P2000.L read-write (`NinePFs`, `NinePInode`, `Qid`,
   `NinePChannel`), dividido en `ninep.rs`, `ninep/proto.rs`, `ninep/inode.rs` y
   `ninep/tests.rs`. El transporte virtio-9p legacy vive en `kernel`; este crate
@@ -127,8 +136,11 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   y `cgroup.events:populated` (recursivo en nodos no raíz; la raíz conserva
   `2`); no hay notificación de salida y las entradas viven hasta el `rmdir`.
 - El page cache y sus pins viven en `kernel`; este crate solo expone
-  `cache_id`, `cache_sharable` y `shared_writable`. Sin dentry cache ni resolución de symlinks en
-  el path walk (`MAX_SYMLINKS` reservado) y sin permisos por proceso todavía.
+  `cache_id`, `cache_sharable` y `shared_writable`. Sin dentry cache ni
+  `openat2`; el path walk sí resuelve symlinks (`MAX_SYMLINKS` = 40) y tiene
+  variantes `nofollow`; los permisos POSIX DAC están en `kernel-fs`
+  (`Credentials`/`AccessMode`/`InodeMeta`, variantes `*_as`) y falta cablearlos
+  en `kernel`.
   Los xattrs existen en tmpfs y overlay (el overlay depende del backing);
   `dirfd`, `flock` y la validación de locks POSIX se implementan en `kernel`
   sobre este contrato. `readlink` lo compone el kernel leyendo el payload del

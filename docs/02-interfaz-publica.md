@@ -4,10 +4,14 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
 [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md).
 
 - `vfs`: traits `Inode`, `File`, `FileSystem` y `Mount`; `InodeFile`; `Vfs`
-  (registro de montajes, `mount`, `mount_fs`, `umount`, `resolve`,
-  `resolve_relative`, `mount_snapshot`, `open`, `create`, `mkdir`, `unlink`,
-  `rmdir`, `parent`), `walk_mount`; `DirEntry`, `FileType`, `StatFs` y
-  constantes `S_IF*`. `Inode` expone getters `uid`/`gid`/`nlink`/`atime`/
+  sobre `MountNamespace` (montajes, `resolve*`, `open_as`, `create_as`,
+  `mkdir_as`, `unlink_as`, `rmdir_as`, `parent_as`, `mount_snapshot`,
+  `mount_fs`, `umount`, `set_propagation`, `set_mount_attrs`, `open_tree`,
+  `clone_mount_tree`, `attach_mount_tree`), variantes `walk_mount_as`/
+  `walk_mount_nofollow_as`, permisos POSIX DAC (`Credentials`, `AccessMode`,
+  `InodeMeta`, `check_access`/`check_open`/`check_create`/`check_write`/
+  `check_delete`/`check_sticky_delete`/`check_rename`), `DirEntry`, `FileType`,
+  `StatFs` y constantes `S_IF*`. `Inode` expone getters `uid`/`gid`/`nlink`/`atime`/
   `mtime`/`ctime`, operaciones `mknod`, `symlink`, `hard_link`, `take_child`,
   `put_child`, `set_parent`, `rename` (default take/put; 9p usa `Trenameat`),
   `materialize_upper`, `add_link`, `drop_link`, `set_mode`, `set_owner` y
@@ -17,18 +21,33 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   seguros para drivers read-only (`NotSupported` o `EOPNOTSUPP`).
 - `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name` y límites
   (`MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`).
-- `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...) y `MountPoint`.
-  Cada `MountPoint` recibe un `id` monotónico al construirse (nunca 0 y nunca
-  reutilizado); `covering_mount(mounts, path)` elige el target más largo y
-  `mount_id_for_path(mounts, path)` devuelve su identidad. El kernel usa esa
-  consulta para `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` y para `fdinfo`.
+- `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...), `MountPoint`
+  (`id` monotónico nunca 0, `bind_at`, `moved_to`, `set_flags`, `covers`),
+  `covering_mount`/`mount_id_for_path`, `MountNamespace` clonable
+  (`unshare`, tabla plana, `mount_fs(_with_data)`, `bind_mount` con `MS_REC`,
+  `remount`, `move_mount`, `umount`, `umount_detach`, `set_mount_attrs`,
+  `set_propagation` validado no-op, `open_tree`, `clone_mount_tree`,
+  `attach_mount_tree`), `MountNamespaceRegistry`/`MountPropagation`/
+  `initial_namespace`/`install_initial_namespace`/`set_initial_namespace`/
+  `unshare_mount_namespace`, `MountAttrUpdate`/`validate_mount_attrs`/
+  `flags_from_mount_attrs`/`apply_mount_attr_update` y
+  `DetachedMountTree`/`OpenTree`. El kernel usa `MountPoint::id` para
+  `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` y `fdinfo`.
 - `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, symlinks y FIFOs;
   lectura, escritura, truncado, `lookup`, `readdir`, `unlink`, `rmdir`,
   `mknod` (`S_IFREG` vacío y `S_IFIFO`; char/block/socket `EOPNOTSUPP`),
   `symlink`/`readlink`, hard links con `nlink`, `take_child`/`put_child` para
   rename, metadatos mutables (`chmod`, `chown`, `set_times`) y xattrs
   `user.*` (nombre <= 255 bytes, valor/lista <= 64 KiB, presupuesto de 64 KiB
-  por inodo y flags `CREATE`/`REPLACE`).
+  por inodo y flags `CREATE`/`REPLACE`). Opciones de montaje con
+  `TmpfsMountOptions`/`parse_mount_options`/`parse_octal_mode`/`parse_size`:
+  `mode=` octal (≤ `0o7777`) y `size=` con sufijos binarios `K`/`M`/`G`
+  (case-insensitive), opciones desconocidas ignoradas y duplicados con el último
+  valor; `with_options`/`with_mount_data`/`apply_mount_options`/
+  `apply_mount_data`/`mount_with_data` las aplican. La contabilidad
+  `used_bytes()`/`size_limit()` cuenta solo bytes vivos de ficheros regulares,
+  devuelve `ENOSPC` al superar `size=` y comprueba `EFBIG` del tope por fichero
+  antes del cargo.
 - `cpio_fs`: `CpioFs` read-only sobre una lista de `CpioEntrySpec` ya parseadas
   del initramfs; indexa un prefijo (`usr`, `lib`, `lib64`) y expone inodos con
   `lookup`/`readdir`/`read` sin copiar los datos.
@@ -95,22 +114,28 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `release_device_mapping` cuentan páginas por VMA y por copia de `fork`.
   También expone `CharDirEntry` para `readdir`. `Inode::char_device()` es el
   enlace entre devtmpfs y la capa de descriptores.
-- `devfs`: `DevFs`, devtmpfs con nodos de carácter fijos (`null`, `zero`,
-  `full`, `random`, `urandom`, `console`, `tty`, `ptmx`) y el directorio
-  `pts/`; `set_console_io` conecta la consola y `FileSystem::mount` construye
-  ese árbol. Los dispositivos de bloque viven en un registro global
-  independiente del montaje: `register_block_device`, `unregister_block_device`,
-  `block_device`, `block_device_names` y `reset_block_devices` publican nodos
-  `S_IFBLK | 0o660` en `/dev` con lectura alineada a 512 bytes, `EROFS` en
-  escritura/truncado y `readdir` dinámico. Los nodos de carácter dinámicos
-  (`register_char_device`, `unregister_char_device`, `char_device`,
-  `char_device_names`, `reset_char_devices`) son `S_IFCHR | 0o600`, admiten
-  nombres con `/` y aparecen/desaparecen en caliente en `lookup` y `readdir`.
-  Todos los nodos y directorios exponen `uid`/`gid` y aceptan `set_mode`/
-  `set_owner` con `DeviceMeta` atómico (`set_mode` conserva el tipo).
-  La apertura real de `/dev/ptmx` y `/dev/pts/N` la intercepta `kernel` para
-  crear pares PTY; `/dev/dri/card0` también la intercepta para crear el
-  `DrmFile` por descriptor.
+- `devfs`: `DevFs`, devtmpfs dividido en `devfs/{mod,nodes,block,links}.rs`:
+  nodos de carácter fijos (`null`, `zero`, `full`, `random`, `urandom`,
+  `console`, `tty`, `ttyS0`, `tty1`, `ptmx`) y los directorios `pts/` y `shm/`;
+  `set_console_io` conecta la consola y `FileSystem::mount` construye ese árbol.
+  Los dispositivos de bloque viven en un registro global independiente del
+  montaje: `register_block_device`, `unregister_block_device`, `block_device`,
+  `block_device_names` y `reset_block_devices` publican nodos `S_IFBLK | 0o660`
+  en `/dev` con lectura alineada a 512 bytes, `EROFS` en escritura/truncado y
+  `readdir` dinámico. Los nodos de carácter dinámicos (`register_char_device`,
+  `unregister_char_device`, `char_device`, `char_device_names`,
+  `reset_char_devices`) son `S_IFCHR | 0o600`, admiten nombres con `/` y
+  aparecen/desaparecen en caliente en `lookup` y `readdir`. Los symlinks
+  dinámicos (`Inode::symlink`, `size()` = target y `read` del payload, modo
+  `S_IFLNK | 0o777`) se guardan en una tabla global con inodos propios; el VFS
+  los sigue o los deja sin resolver con `nofollow` (`O_NOFOLLOW`/`readlink`) y
+  `Inode::unlink` los elimina (`rmdir` de un symlink da `ENOTDIR`;
+  `reset_symlinks()` limpia la tabla en tests). El registro rechaza colisiones
+  simétricas entre fijos, bloque, caracteres y symlinks. Todos los nodos,
+  symlinks y directorios exponen `uid`/`gid` y aceptan `set_mode`/`set_owner`
+  con `DeviceMeta` atómico (`set_mode` conserva el tipo). La apertura real de
+  `/dev/ptmx` y `/dev/pts/N` la intercepta `kernel` para crear pares PTY;
+  `/dev/dri/card0` también la intercepta para crear el `DrmFile` por descriptor.
 - `overlay`: `OverlayFs::new(lower, upper, work)` monta un overlay read/write
   sobre dos `InodeRef` de directorio; `lookup`/`read` leen upper y caen a lower,
   `create`/`mkdir`/`write`/`truncate` escriben en upper con copy-up, `unlink`/
@@ -123,18 +148,23 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   La implementación se divide en `overlay.rs`, `overlay/copy.rs`,
   `overlay/links.rs` y `overlay/xattr.rs`. `OverlayConfig` conserva el triple
   textual lower/upper/work para el futuro parser de datos de montaje.
-- `cgroup2`: `Cgroup2Fs` monta la jerarquía unificada en memoria. Expone los
-  atributos core (`cgroup.controllers`, `cgroup.subtree_control`,
-  `cgroup.procs`, `cgroup.threads`, `cgroup.events`, `cgroup.type`,
-  `cgroup.max.*`, `cgroup.stat`, `cgroup.kill`, `cgroup.freeze`,
-  `cgroup.pressure`) y los de systemd: `memory.current/max/high/low/min/peak`,
-  `memory.swap.current/max`, `memory.stat`, `memory.events`,
-  `memory.oom.group`, `pids.current/max`, `pids.events` y `pids.peak`. Los
+- `cgroup2`: `Cgroup2Fs` monta la jerarquía unificada en memoria y
+  `Cgroup2Mount`/`CgroupHandle` permiten conservar el árbol y sumar CPU
+  (`add_cpu_usage`/`add_cpu_time`). Expone los atributos core
+  (`cgroup.controllers`, `cgroup.subtree_control`, `cgroup.procs`,
+  `cgroup.threads`, `cgroup.events`, `cgroup.type`, `cgroup.max.*`,
+  `cgroup.stat`, `cgroup.kill`, `cgroup.freeze`, `cgroup.pressure`) y los de
+  systemd: `memory.current/max/high/low/min/peak`, `memory.swap.current/max`,
+  `memory.stat`, `memory.events`, `memory.oom.group`, `pids.current/max`,
+  `pids.events`, `pids.peak`, `cpu.stat`, `cpu.max` y `cpu.weight`. Los
   límites se guardan por nodo con `u64::MAX` para `max` y no se aplican; las
-  escrituras aceptan `max` o dígitos (`EINVAL` en otro caso) y los atributos de
-  solo lectura devuelven `EROFS`. `set_process_hooks(current_pid, pid_exists)`
-  y `clear_process_hooks()` conectan la validación de PIDs; `CONTROLLERS` es la
-  lista publicada por `cgroup.controllers`.
+  escrituras aceptan `max`/dígitos o rangos validados (`EINVAL` en otro caso) y
+  los atributos de solo lectura devuelven `EROFS`. `set_process_hooks`
+  conecta la validación de PIDs; `set_event_hook`/`clear_event_hook` notifican
+  `CgroupEvent { path, ino, kind: Populated|Frozen|Removed }` fuera del lock
+  del árbol; `set_cpu_stat_hook`/`clear_cpu_stat_hook` permiten un
+  `CpuTimes` en vivo para `cpu.stat`; `CONTROLLERS` es la lista publicada por
+  `cgroup.controllers`.
 - `sysfs`: `SysFs` monta un árbol sintético con
   `/sys/class/{tty,block,net,input}/<device>` como symlinks relativos a
   `/sys/devices/virtual/<class>/<device>`, `/sys/dev/{char,block}/MAJ:MIN`,

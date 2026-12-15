@@ -22,6 +22,37 @@ código de kernel. Una FIFO no tiene buffer en el inodo: `read`/`write`/`truncat
 directos devuelven `ENXIO`/`EINVAL` porque la E/S la resuelve la capa de
 descriptores del kernel.
 
+### Opciones de montaje `mode=` y `size=`
+
+`tmpfs/options.rs` parsea el `data` de `mount(2)`/`fsconfig` como lista
+separada por comas (tokens vacíos ignorados):
+
+- `mode=` acepta octal estricto (`0`–`7`, hasta `0o7777`; `0755`, `1777`);
+  vacío, `mode` sin `=`, dígitos no octales, `0x…`, negativos o > `0o7777`
+  devuelven `EINVAL`. Sin `mode=` la raíz usa `TMPFS_DEFAULT_ROOT_MODE =
+  0o755`; `root_permissions()` aplica el recorte `& 0o7777`.
+- `size=` acepta dígitos decimales con sufijo binario opcional `K`/`M`/`G`
+  (mayúscula o minúscula; `K=1024`, `M=1024²`, `G=1024³`) y sin sufijo bytes;
+  vacío, negativos, sufijos desconocidos (`T`, `KB`), no dígitos o overflow
+  devuelven `EINVAL`.
+- Opciones desconocidas o flags sueltos (`nr_inodes=`, `ro`, ...) se ignoran;
+  valores duplicados: gana el último. `TMPFS_UNLIMITED` (`u64::MAX`) representa
+  sin límite.
+- `Tmpfs::with_options`/`with_mount_data` construyen la instancia con opciones
+  ya aplicadas; `apply_mount_options`/`apply_mount_data` aplican `mode` a la
+  raíz y fijan el límite de tamaño, y `Tmpfs::mount_with_data` lo hace al
+  montar desde el VFS.
+
+La contabilidad (`TmpAccounting { used, limit }`) suma **solo los bytes vivos
+de ficheros regulares** (crecimientos por `write`/`truncate`/`fallocate`, menos
+shrink y datos liberados al morir el último `Arc` del inodo; hard links
+comparten el `Arc`). `write`/`truncate`/`fallocate` comprueban primero el tope
+por fichero (`TMPFS_MAX_FILE_SIZE`, `EFBIG`) y después reservan el crecimiento;
+si el límite `size=` se supera devuelve `ENOSPC` y no cambia los datos. Un
+`size=0` rechaza cualquier crecimiento (`ENOSPC`) salvo escrituras de longitud
+cero. `used_bytes()`/`size_limit()` exponen el estado; los metadatos y xattrs no
+consumen este cupo.
+
 `TmpInode` declara `cache_id = Some((fs_id, ino))` y `shared_writable = true`,
 pero conserva `cache_sharable = false`. Los mapeos `MAP_SHARED` de ficheros
 tmpfs (RO o RW) comparten las páginas pinneadas del page cache; el kernel
@@ -136,10 +167,17 @@ montaje. El `ino` y el `Pid:` sí son reales.
 
 ## 3. devtmpfs
 
-`DevFs::mount` reconstruye en cada llamada un árbol fijo de ocho nodos de
-carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1). Los
-dispositivos de bloque no están en ese árbol: se resuelven desde un registro
-global independiente del montaje.
+`DevFs::mount` reconstruye en cada llamada un árbol fijo de diez nodos de
+carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1), más los
+directorios estáticos `pts/` (`0o755`) y `shm/` (`0o1777`). Los dispositivos de
+bloque, los nodos de carácter dinámicos y los symlinks no están en ese árbol
+fijo: se resuelven desde registros globales independientes del montaje.
+
+El driver se reparte en `src/devfs/mod.rs` (fachada, `DeviceMeta`, consola,
+`DevFs` y re-exports), `src/devfs/nodes.rs` (árbol fijo, caracteres dinámicos,
+`lookup`/`readdir` y mutaciones de directorio), `src/devfs/block.rs` (registro
+global de bloque) y `src/devfs/links.rs` (tabla global de symlinks); los tests
+viven en `src/devfs/tests.rs` y `src/devfs/tests/symlink.rs`.
 
 | Nodo | Modo | `read` | `write` |
 |---|---|---|---|
@@ -150,18 +188,22 @@ global independiente del montaje.
 | `urandom` | `S_IFCHR \| 0o666` | xorshift64* | descarta, devuelve `len` |
 | `console` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `tty` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
+| `ttyS0` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
+| `tty1` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `ptmx` | `S_IFCHR \| 0o666` | `ENXIO` (la apertura real la intercepta `kernel`) | `ENXIO` |
 
 Cada nodo lleva su metadata en un `DeviceMeta` con `AtomicU32` para `mode`,
 `uid` y `gid` (inicialmente `0:0`). `set_mode` conserva los bits de tipo
-(`S_IFCHR`/`S_IFBLK`/`S_IFDIR`) y sustituye solo los permisos `0o7777`;
-`set_owner` guarda uid/gid; `mode()`/`uid()`/`gid()` los leen sin lock global.
-Los nodos fijos guardan su `DeviceMeta` en el propio `DevInode`; los nodos de
-bloque la comparten a través de `BlockEntry`; los nodos y directorios dinámicos
-de caracteres la conservan en los mapas `CHAR_META`/`CHAR_DIR_META`, que se
-limpian al retirar el nodo y en `reset_char_devices`. Así `fchown`/`fchmod`
-sobre `/dev/ttyS0` (y sobre cualquier nodo o directorio de devtmpfs) funcionan y
-persisten entre `lookup`s; el resto de mutaciones sigue siendo de solo lectura.
+(`S_IFCHR`/`S_IFBLK`/`S_IFDIR`/`S_IFLNK`) y sustituye solo los permisos
+`0o7777`; `set_owner` guarda uid/gid; `mode()`/`uid()`/`gid()` los leen sin
+lock global. Los nodos fijos guardan su `DeviceMeta` en el propio `DevInode`;
+los nodos de bloque la comparten a través de `BlockEntry`; los symlinks la
+guardan en su `SymlinkInode`; los nodos y directorios dinámicos de caracteres
+la conservan en los mapas `CHAR_META`/`CHAR_DIR_META`, que se limpian al
+retirar el nodo y en `reset_char_devices`. Así `fchown`/`fchmod` sobre
+`/dev/ttyS0` (y sobre cualquier nodo, symlink o directorio de devtmpfs)
+funcionan y persisten entre `lookup`s; el resto de mutaciones sigue siendo de
+solo lectura.
 
 Cada `DevInode` guarda además `ino`, `DevKind` y un `AtomicU64` de estado
 sembrado con `kernel_core::cpu::rdtsc() ^ ino`. El generador es xorshift64*:
@@ -177,20 +219,75 @@ implementa sobre `serial_read` (COM1, polling y drenaje de lo disponible). Los
 callbacks se copian fuera del `SpinLock` antes de invocarlos para no mantenerlo
 durante una lectura bloqueante.
 
-El directorio raíz solo implementa `lookup` y `readdir` (`.`/`..` más los
-nodos en orden de `BTreeMap`); `create`, `mkdir`, `unlink`, `rmdir`, `truncate`
-y las operaciones de lectura/escritura sobre directorios devuelven
-`NotSupported`.
+El directorio implementa `lookup`, `readdir` (`.`/`..` más los hijos en orden
+determinista), `symlink`, `unlink` para symlinks y `rmdir` con validación de
+tipo; `create`, `mkdir`, `truncate` y las operaciones de lectura/escritura
+sobre directorios devuelven `NotSupported`. `unlink` de un nodo fijo, de bloque
+o de carácter existente devuelve `NotSupported` (no se pueden retirar nodos del
+árbol fijo ni de los registros globales por esta vía); `rmdir` devuelve
+`ENOTDIR` para symlinks y nodos no directorio, `NotSupported` para directorios
+existentes y `NotFound` si el nombre no existe.
 
 Para login serie, `agetty` y `login` hacen `fchown(fd, 0, gid("tty")=5)` y
 `fchmod(fd, 0600)` sobre `/dev/ttyS0`: ambos pasan por `DeviceMeta` y ya no
 devuelven `NotSupported` (`ENOSYS`). Tests host en `devfs::tests` cubren nodos
-fijos, directorios, bloque y caracteres dinámicos, incluyendo la conservación
-de los bits de tipo y la persistencia entre búsquedas.
+fijos, directorios, bloque, caracteres dinámicos y symlinks, incluyendo la
+conservación de los bits de tipo, la persistencia entre búsquedas y la
+coherencia de nombres.
+
+### Symlinks dinámicos
+
+`DevDirectory::symlink(name, target)` implementa la creación de enlaces
+simbólicos en devtmpfs (por ejemplo `/dev/log` ->
+`/run/systemd/journal/dev-log`, que crea
+`systemd-journald-dev-log.socket`):
+
+- Valida el nombre con `path::validate_name` (`InvalidArgument` para vacío,
+  `.`, `..`, `/` o NUL; `ENAMETOOLONG` si supera `NAME_MAX`) y el target
+  (`InvalidArgument` si está vacío, contiene NUL o supera `MAX_PATH_LEN`).
+- Comprueba colisiones contra los hijos fijos (`null`, `pts`, `shm`, ...), los
+  nodos y directorios de caracteres dinámicos, los dispositivos de bloque en la
+  raíz y la propia tabla de symlinks (incluidos nombres padre/hijo); cualquier
+  colisión o duplicado devuelve `AlreadyExists`.
+- Inserta un `SymlinkInode` en la tabla global
+  `SYMLINKS: SpinLock<BTreeMap<String, Arc<SymlinkInode>>>` indexada por la ruta
+  relativa a `/dev`, con inodo propio desde `0x2000_0000`, modo
+  `S_IFLNK | 0o777` y `DeviceMeta` atómico. `size()` es la longitud del target y
+  `read(offset, buf)` devuelve el payload (respetando offset y longitud), que es
+  el contrato que usan el `readlink` genérico del VFS y el path walk;
+  `write`/`truncate` devuelven `EINVAL`.
+- `lookup` devuelve el inodo del enlace; el path walk del VFS sigue los
+  symlinks intermedios y finales, resuelve cadenas hasta `MAX_SYMLINKS`
+  (`ELOOP`), ancla los targets absolutos en la raíz lógica y mantiene el enlace
+  final sin resolver en `resolve_nofollow`/`walk_mount_nofollow`
+  (`O_NOFOLLOW`/`lstat`/`readlink`). Un enlace colgante da `NotFound` al
+  seguirlo y sigue siendo legible con `nofollow`.
+- `readdir` lista los symlinks directos como `FileType::Symlink`.
+- Los registros de bloque y de caracteres consultan la tabla de symlinks al
+  registrar (`conflicts_with_registration`): no se puede registrar un nodo de
+  bloque o de carácter con un nombre ya reservado por un symlink ni anidar un
+  nodo bajo un symlink. Al retirar el último nodo de un directorio dinámico
+  (`unregister_char_device`/`reset_char_devices`) se podan los symlinks que
+  vivían dentro; los de la raíz, `pts` y `shm` se conservan.
+- `unlink(name)` elimina un symlink y devuelve `Ok`; sobre un nombre ausente da
+  `NotFound` y sobre un nodo existente no-symlink da `NotSupported`. Para
+  reemplazar un enlace hay que hacer `unlink` y después `symlink` (crear sobre un
+  nombre existente da `AlreadyExists`). `rmdir` de un symlink da `ENOTDIR`.
+- `reset_symlinks()` vacía la tabla y reinicia el contador de inodos; está
+  pensado para tests host. El registro es global, como el de bloque y el de
+  caracteres, de modo que todos los montajes de `DevFs` ven los mismos
+  symlinks.
+
+Con este soporte `symlinkat(2)` sobre `/dev` deja de devolver `ENOSYS`,
+`readlinkat(2)` lee el target y el path walk sigue `/dev/log` hacia su destino
+en `/run`. Tests específicos en `devfs::tests::symlink` cubren creación y
+metadatos, lectura parcial, follow/nofollow y cadenas en el VFS, duplicados y
+colisiones en ambos sentidos, validación de nombres y targets, poda en
+directorios dinámicos, `unlink`/`rmdir` y `reset_symlinks`.
 
 ### Registro de dispositivos de bloque
 
-`devfs.rs` mantiene `BLOCK_DEVICES: SpinLock<BTreeMap<String, BlockEntry>>` y un
+`devfs/block.rs` mantiene `BLOCK_DEVICES: SpinLock<BTreeMap<String, BlockEntry>>` y un
 contador de inodos desde 256. El registro es global y no depende del montaje:
 registrar antes o después de `DevFs::mount` produce el mismo nodo, y retirar la
 entrada oculta el nodo de inmediato porque `lookup`/`readdir` consultan el mapa
@@ -220,9 +317,11 @@ registro es escribible; `truncate` devuelve `EROFS` en ambos casos. El nombre
 debe ser no vacío, de un solo componente (`/` y NUL prohibidos), distinto de `.`
 y `..`, de como mucho 255 bytes (`NAME_MAX`) y no puede coincidir con `pts` ni
 con los nodos fijos (`null`, `zero`, `full`, `random`, `urandom`, `console`,
-`tty`, `ptmx`). No hay major/minor reales (`rdev` no se modela), ni eventos
-hotplug/`uevent`, ni un modelo de dispositivos: el kernel publica `vda` y
-`vdaN` y el registro permanece de solo lectura.
+`tty`, `ttyS0`, `tty1`, `ptmx`), con un nodo o directorio de caracteres vivo ni
+con un symlink o un directorio implicado por symlinks. No hay major/minor
+reales (`rdev` no se modela), ni eventos hotplug/`uevent`, ni un modelo de
+dispositivos: el kernel publica `vda` y `vdaN` y el registro permanece de solo
+lectura.
 
 ## 4. overlay
 
@@ -565,6 +664,29 @@ escritura con `EROFS`.
 ## 8. cgroup2
 
 El driver `Cgroup2Fs` publica una jerarquía unificada de cgroup v2 en memoria.
+`Cgroup2Mount` permite conservar un árbol con `root()`/`handle(path)` y
+`CgroupHandle` expone `path()`, `ino()`, `lookup()`, `cpu_times()`,
+`add_cpu_usage(ns)` y `add_cpu_time(usage_ns, user_ns, system_ns)`; los handles
+sobreviven a `rmdir` y devuelven `NotFound` al tocar un nodo eliminado.
+
+**Eventos.** `set_event_hook(hook)` instala `CgroupEventHook = fn(&CgroupEvent)`;
+`CgroupEvent { path, ino, kind }` usa `CgroupEventKind::{Populated, Frozen,
+Removed}` y el `path` relativo a la raíz (`/`, `/a/b`), con el mismo `ino`
+sintético que el directorio. Los eventos se recogen bajo el lock del árbol y se
+emiten después de soltarlo (el hook puede leer atributos o reentrar); `rmdir`
+sigue el orden: desengancha del padre, emite `Removed` mientras el estado del
+nodo aún existe, libera el nodo y después emite los `Populated` del padre.
+`populated` es recursivo en nodos no raíz y la raíz conserva el valor histórico
+2; una escritura duplicada no emite evento. `cgroup.threads` puebla el cgroup
+sin contar en `pids.current` (que solo cuenta `cgroup.procs`), y `pids.events`
+es estable (`max 0\n`).
+
+**CPU.** `cpu.stat` informa `usage_usec`, `user_usec` y `system_usec` desde los
+contadores del nodo (`CpuTimes`, saturantes) o, si `set_cpu_stat_hook` devuelve
+`Some(CpuTimes)`, desde el hook sin lock; `cpu.max` usa `max <period>` con
+periodo por defecto 100000 µs y acepta periodo 1000..=1 000 000; `cpu.weight`
+acepta 1..=10 000 y por defecto es 100. Los límites se guardan pero no se
+aplican (no hay scheduler ni contabilidad real).
 Cada `mount` crea un árbol vacío con raíz en el inodo 1; `mkdir` y `rmdir`
 crean y retiran nodos, y cada directorio expone los atributos estándar. Los
 directorios son `0755`, los atributos `0644`, todos con owner `0:0`. Los inodos
@@ -586,7 +708,19 @@ tokens `+controlador`/`-controlador`, `procs`/`threads` validan PIDs contra los
 hooks, `freeze` acepta `0`/`1`, `kill` acepta `1` y los atributos de solo
 lectura devuelven `EROFS`.
 
+### Atributos cpu.*
+
+| Archivo | Lectura | Escritura |
+|---|---|---|
+| `cpu.max` | `max 100000` por defecto | `max <period>` o `<quota> <period>`; periodo 1000..=1 000 000 µs; formato inválido `EINVAL` |
+| `cpu.weight` | `100` por defecto | 1..=10 000; otro `EINVAL` |
+| `cpu.stat` | `usage_usec`, `user_usec`, `system_usec` del nodo o del hook | `EROFS` |
+
+Los valores son contadores de laboratorio (nanosegundos monótonos saturantes
+convertidos a microsegundos); no hay scheduler ni cuota aplicada.
+
 ### Atributos memory.*
+
 
 Todos los nodos exponen los mismos archivos; los valores siguen un modelo de
 laboratorio sin contabilidad:
@@ -631,11 +765,13 @@ El modelo de PIDs es local al nodo y no hay notificación de salida de procesos:
 - Una escritura en `cgroup.procs` valida cada PID (distinto de cero y aceptado
   por el hook `PidExists`) y luego lo inserta, ordenado y sin duplicados, en el
   nodo destino. La escritura es atómica: si un PID falla, no se registra
-  ninguno.
-- `cgroup.threads` comparte la validación pero no registra nada: los threads no
-  cuentan como procesos.
+  ninguno. `cgroup.threads` hace lo mismo en la lista de hilos del nodo.
+- `cgroup.threads` comparte la validación y registra los TIDs deduplicados por
+  nodo en su propia lista; un cgroup con solo hilos queda `populated 1` pero
+  `pids.current` sigue a `0` (solo cuenta `cgroup.procs`).
 - `pids.current` es el número de PIDs registrados en el propio nodo; no agrega
-  descendientes. `pids.peak` guarda el mayor valor que alcanzó ese contador.
+  descendientes. `pids.peak` guarda el mayor valor que alcanzó ese contador;
+  `pids.events` publica siempre `max 0\n` (estable).
 - `pids.max` se almacena pero no se aplica: se pueden registrar más PIDs que el
   límite, igual que el kernel permite `pids.current > pids.max` mediante
   migraciones, y `pids.events:max` permanece a `0`.
@@ -644,11 +780,12 @@ El modelo de PIDs es local al nodo y no hay notificación de salida de procesos:
   PIDs registrados y los descarta con el nodo.
 
 `cgroup.events:populated` es coherente con ese estado: en nodos no raíz vale
-`1` si el nodo o algún descendiente tiene PIDs registrados y `0` en caso
-contrario. La raíz conserva el valor histórico de laboratorio `2` para no
-romper a los consumidores existentes. `cgroup.procs` de lectura mantiene el
-contrato previo: con hook devuelve el PID actual; sin hook, vacío. No lista los
-PIDs registrados.
+`1` si el nodo o algún descendiente tiene PIDs o hilos registrados y `0` en caso
+contrario; `frozen` refleja `cgroup.freeze`. Los cambios de `populated` y
+`frozen` avisan al hook `CgroupEventHook` fuera del lock del árbol; la raíz
+conserva el valor histórico de laboratorio `2` y no emite eventos de población.
+`cgroup.procs` de lectura mantiene el contrato previo: con hook devuelve el PID
+actual; sin hook, vacío. No lista los PIDs registrados.
 
 ### Errores y hooks
 
@@ -663,11 +800,21 @@ PIDs registrados.
   gestionan el estado global. Sin hooks, `cgroup.procs` lee vacío y cualquier
   PID distinto de cero es válido; con hooks, la lectura devuelve el PID actual
   y la escritura exige que `pid_exists` lo acepte.
+- `set_event_hook`/`clear_event_hook` (eventos `Populated`/`Frozen`/`Removed`)
+  y `set_cpu_stat_hook`/`clear_cpu_stat_hook` (override de `cpu.stat`) son
+  opcionales; sin hook de eventos no se notifica a inotify y sin hook de CPU se
+  usan los contadores del nodo. `kernel` registra el hook de eventos al montar
+  `cgroup2` y encola `IN_MODIFY` sobre `cgroup.events` (los `Removed` los emite
+  el VFS con `rmdir`).
 
-Los tests de host cubren el inventario completo de atributos, lecturas por
-defecto, escrituras válidas e inválidas, aislamiento de límites por nodo,
-`EINVAL`/`EROFS`, PIDs deduplicados sin hooks, `populated` recursivo y el
-contrato de hooks.
+Los tests de host (`tests/{attributes,memory,pids,tree,events,cpu}.rs`, 23 en
+total) cubren el inventario completo de atributos, lecturas por defecto,
+escrituras válidas e inválidas, aislamiento de límites por nodo,
+`EINVAL`/`EROFS`, PIDs y hilos deduplicados sin hooks, `populated` recursivo,
+transiciones `populated`/`frozen` con hook sin locks, orden de `rmdir`
+(`Removed` antes de soltar el estado, `Populated` del padre después), `pids.events`
+estable, `cpu.stat`/`cpu.max`/`cpu.weight`, contadores `CgroupHandle` saturantes
+y override por `CpuStatHook`.
 
 ## 9. sysfs
 

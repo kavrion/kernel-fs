@@ -4,6 +4,7 @@
 //! reports `MAJOR:MINOR`, `uevent` the newline-terminated `KEY=VALUE` lines and
 //! `subsystem` is a symlink to `/sys/class/<class>`. `uevent` is writable
 //! (`0644`) to accept `udevadm trigger`; every other attribute stays `0444`.
+//! TPM devices also expose read-only `tpm_version_major`.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -31,6 +32,7 @@ pub(super) enum Attribute {
     IfIndex,
     Type,
     Address,
+    TpmVersionMajor,
 }
 
 static TTY_ATTRS: [Attribute; 3] = [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
@@ -48,6 +50,12 @@ static NET_ATTRS: [Attribute; 5] = [
     Attribute::Address,
 ];
 static INPUT_ATTRS: [Attribute; 3] = [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
+static TPM_ATTRS: [Attribute; 4] = [
+    Attribute::Dev,
+    Attribute::Uevent,
+    Attribute::Subsystem,
+    Attribute::TpmVersionMajor,
+];
 
 impl Attribute {
     /// Attributes listed by the canonical device directory.
@@ -60,6 +68,7 @@ impl Attribute {
             Class::Block => &BLOCK_ATTRS,
             Class::Net => &NET_ATTRS,
             Class::Input => &INPUT_ATTRS,
+            Class::Tpm => &TPM_ATTRS,
         }
     }
 
@@ -72,6 +81,7 @@ impl Attribute {
             "ifindex" => Some(Self::IfIndex),
             "type" => Some(Self::Type),
             "address" => Some(Self::Address),
+            "tpm_version_major" => Some(Self::TpmVersionMajor),
             _ => None,
         }
     }
@@ -85,6 +95,7 @@ impl Attribute {
             Self::IfIndex => "ifindex",
             Self::Type => "type",
             Self::Address => "address",
+            Self::TpmVersionMajor => "tpm_version_major",
         }
     }
 
@@ -98,6 +109,7 @@ impl Attribute {
             Self::IfIndex => 4,
             Self::Type => 5,
             Self::Address => 6,
+            Self::TpmVersionMajor => 3,
         }
     }
 
@@ -142,6 +154,12 @@ impl Attribute {
                 DeviceKind::Net { address, .. } => Some(format!("{address}\n").into_bytes()),
                 _ => None,
             },
+            Self::TpmVersionMajor => match device.kind {
+                DeviceKind::Tpm { version_major, .. } => {
+                    Some(format!("{version_major}\n").into_bytes())
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -171,5 +189,8 @@ fn uevent(device: &Device) -> Vec<u8> {
             label,
         } => format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={devname}\nNAME=\"{label}\"\n")
             .into_bytes(),
+        DeviceKind::Tpm { major, minor, .. } => {
+            format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={}\n", device.name).into_bytes()
+        }
     }
 }

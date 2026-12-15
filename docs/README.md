@@ -21,9 +21,9 @@ Rutas de lectura recomendadas:
 
 | Perfil | Orden |
 |---|---|
-| Consumir la API desde `kernel` | [`02-interfaz-publica.md`](02-interfaz-publica.md) → `tecnica/01-arquitectura-y-vfs.md` y `tecnica/02-filesystems.md` → `../src/vfs.rs` |
+| Consumir la API desde `kernel` | [`02-interfaz-publica.md`](02-interfaz-publica.md) → `tecnica/01-arquitectura-y-vfs.md` y `tecnica/02-filesystems.md` → `../src/vfs/mod.rs` |
 | Añadir un filesystem | `estructura.md` §4 → `tecnica/01-arquitectura-y-vfs.md` §arquitectura/§montajes → tests del módulo |
-| Depurar un montaje o un path | `tecnica/01-arquitectura-y-vfs.md` §paths/§montajes → `../src/vfs.rs`, `../src/path.rs` |
+| Depurar un montaje o un path | `tecnica/01-arquitectura-y-vfs.md` §paths/§montajes → `../src/vfs/`, `../src/mount/`, `../src/path.rs` |
 | Revisar límites y deuda | `tecnica/03-errores-tests-limites.md` → `estructura.md` §6-§7 |
 
 Convenciones: documentación en español, identificadores y comentarios de código
@@ -62,23 +62,26 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 
 | Quiero... | Documento y sección | Código | Verificación |
 |---|---|---|---|
-| Añadir un filesystem nuevo | `estructura.md` §4 «Nuevo filesystem»; [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §arquitectura | `../src/vfs.rs` (`FileSystem`, `Inode`), `../src/lib.rs` | Tests del módulo nuevo; `cargo test -p kernel-fs --offline` |
-| Entender cómo se resuelve un path | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §paths | `../src/path.rs`, `../src/vfs.rs` (`resolve`, `resolve_relative`, `mount_snapshot`) | `path::tests`, `vfs::tests` |
-| Montar o desmontar un filesystem | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §montajes | `../src/mount.rs`, `../src/vfs.rs` (`mount`, `mount_fs`, `umount`) | `mount::tests`, `vfs::tests` |
-| Añadir un nodo a `/dev` | `estructura.md` §4 «Nuevo nodo especial»; [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §devtmpfs | `../src/devfs.rs` (`NODES`, `DevKind`, `set_console_io`) | `devfs::tests`; `boot-smoke.sh`/`interactive-smoke.py` |
-| Registrar un dispositivo de bloque o depurar `/dev/vda1` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §devtmpfs y [`03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §límites | `../src/devfs.rs` (`register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`); publicación en `kernel/src/virtio_blk.rs` | `devfs::tests`; `partition-smoke.py` |
+| Añadir un filesystem nuevo | `estructura.md` §4 «Nuevo filesystem»; [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §arquitectura | `../src/vfs/node.rs`/`file.rs` (`FileSystem`, `Inode`), `../src/lib.rs` | Tests del módulo nuevo; `cargo test -p kernel-fs --offline` |
+| Entender cómo se resuelve un path | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §paths | `../src/path.rs`, `../src/vfs/walk.rs`, `../src/vfs/registry.rs` (`resolve`, `resolve_relative`, `mount_snapshot`) | `path::tests`, `vfs::tests` |
+| Montar o desmontar un filesystem | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §montajes | `../src/mount.rs`, `../src/mount/namespace.rs`, `../src/vfs/registry.rs` (`mount`, `mount_fs`, `umount`) | `mount::tests`, `vfs::tests` |
+| Definir o revisar un namespace o atributo de montaje | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §montajes | `../src/mount/namespace.rs` (`MountNamespace`, `MountNamespaceRegistry`, `unshare_mount_namespace`), `../src/mount/attrs.rs` (`MountAttrUpdate`), `../src/mount/tree.rs` (`DetachedMountTree`, `OpenTree`) | `mount/tests.rs`, `mount/attrs.rs`, `vfs/tests/mount_api.rs` |
+| Comprobar permisos POSIX o usar credenciales | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §permisos | `../src/vfs/permissions.rs` (`Credentials`, `AccessMode`, `InodeMeta`, `check_*`), variantes `*_as` en `../src/vfs/registry.rs`/`walk.rs` | `vfs/permissions.rs`, `vfs/tests/permissions.rs` |
+| Parsear o aplicar `tmpfs mode=`/`size=` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §tmpfs | `../src/tmpfs/options.rs`, `../src/tmpfs/mod.rs` (`TmpfsMountOptions`, `with_mount_data`, `apply_mount_options`) | `tmpfs/options.rs`, `tmpfs/tests/{options,size}.rs` |
+| Añadir un nodo a `/dev` | `estructura.md` §4 «Nuevo nodo especial»; [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §devtmpfs | `../src/devfs/nodes.rs` (`NODES`, `DevKind`) y `../src/devfs/mod.rs` (`set_console_io`); symlinks en `../src/devfs/links.rs` | `devfs::tests`; `boot-smoke.sh`/`interactive-smoke.py` |
+| Registrar un dispositivo de bloque o depurar `/dev/vda1` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §devtmpfs y [`03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §límites | `../src/devfs/block.rs` (`register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`); publicación en `kernel/src/virtio_blk.rs` | `devfs::tests`; `partition-smoke.py` |
 | Montar o escribir en un share 9P2000.L | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §9p | `../src/ninep.rs`, `../src/ninep/proto.rs` y `../src/ninep/inode.rs` (`NinePFs`, `NinePInode`, `NinePChannel`, `Qid`); transporte en `kernel/src/virtio_9p.rs` | `ninep::tests`; `9p-smoke.py` |
 | Exponer un dato nuevo en `/proc` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §procfs | `../src/procfs.rs` (`ProcBackend`, `ProcProcess`); `kernel/src/proc_backend.rs` | `procfs::tests`; `boot-smoke.sh` |
-| Montar un disco ext4 (RO o RW) | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4 | `../src/ext4_fs.rs`, `../src/ext4_fs/{device,block_cache,inode,inode_cache,meta}.rs` (`Ext4Fs`, `Ext4Device`, `Ext4Inode`); `../src/block.rs` (`write_blocks`); `kernel/src/virtio_blk.rs`, `kernel/src/vfs.rs` | `ext4_fs::tests`, `ext4_fs::block_cache::tests`, `ext4_fs::inode_cache::tests`, `ext4-smoke.py`, `ext4-rw-smoke.py`, `partition-smoke.py` |
+| Montar un disco ext4 (RO o RW) | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4 | `../src/ext4_fs.rs`, `../src/ext4_fs/{device,block_cache,inode,inode_cache,meta}.rs` (`Ext4Fs`, `Ext4Device`, `Ext4Inode`); `../src/block.rs` (`write_blocks`); `kernel/src/virtio_blk.rs`, `kernel/src/vfs/` | `ext4_fs::tests`, `ext4_fs::block_cache::tests`, `ext4_fs::inode_cache::tests`, `ext4-smoke.py`, `ext4-rw-smoke.py`, `partition-smoke.py` |
 | Parsear una tabla MBR o GPT | `estructura.md` §2; [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §módulos | `../src/partition.rs` (`read_partitions*`) | `partition::tests`; `partition-smoke.py` |
 | Leer o escribir una partición como dispositivo | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4; `estructura.md` §2 | `../src/block.rs` (`BlockDevice`, `write_blocks`, `PartitionDevice`) | `block::tests`; `partition-smoke.py`, `ext4-rw-smoke.py` |
 | Implementar copy-up, whiteouts, hard links, rename o xattrs de overlay | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §overlay | `../src/overlay.rs`, `../src/overlay/copy.rs`, `../src/overlay/links.rs`, `../src/overlay/xattr.rs`, `../src/overlay/tests.rs` | `overlay::tests`; `overlay-smoke.py` |
-| Crear symlinks, hard links, FIFOs, renombrar o cambiar metadatos | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §tmpfs y [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §contrato de Inode | `../src/tmpfs.rs` (`NodeData`, `FileMeta`), `../src/overlay.rs`, `../src/overlay/links.rs`, `../src/vfs.rs` (`Inode`) | `tmpfs::tests`, `overlay::tests`, `vfs::tests`; `fsmeta-smoke.py`, `mknod-smoke.py` y `overlay-smoke.py` |
+| Crear symlinks, hard links, FIFOs, renombrar o cambiar metadatos | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §tmpfs/§devtmpfs y [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §contrato de Inode | `../src/tmpfs/{node,inode}.rs` (`NodeData`, `FileMeta`), `../src/devfs/nodes.rs` y `../src/devfs/links.rs` (symlinks de `/dev`), `../src/overlay.rs`, `../src/overlay/links.rs`, `../src/vfs/node.rs` (`Inode`) | `tmpfs::tests`, `devfs::tests`, `overlay::tests`, `vfs::tests`; `fsmeta-smoke.py`, `mknod-smoke.py` y `overlay-smoke.py` |
 | Leer o escribir `memory.*`/`pids.*` de cgroup2 | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §cgroup2 | `../src/cgroup2/attr.rs` (`Attr`), `../src/cgroup2/state.rs` (`Limits`), `../src/cgroup2/inode.rs` (`Cgroup2Fs`) | `cgroup2::tests`; `boot-smoke.sh` |
-| Añadir o depurar xattrs | [`tecnica/02-filesystems.md#xattrs`](tecnica/02-filesystems.md#xattrs) | `../src/vfs.rs` (`get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`), `../src/tmpfs.rs`, `../src/overlay/xattr.rs` | `tmpfs::tests`, `overlay::tests`; `xattrflock-smoke.py` y `overlay-smoke.py` |
-| Servir el initramfs en `/usr`, `/lib` y `/lib64` | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §CpioFs | `../src/cpio_fs.rs`; `kernel/src/vfs.rs` (`setup_cpio`) | `cpio_fs::tests`; `filemap-smoke.py` |
-| Cambiar los flags de un montaje | `estructura.md` §4 «Nuevo flag de montaje» | `../src/mount.rs`; `kernel/src/vfs.rs` (traducción de `MS_*`) | `mount::tests`, `vfs::tests` |
-| Saber qué error devuelve una operación | [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §errores | `../src/vfs.rs`, `../src/mount.rs`, driver concreto | Tests del módulo; casos `EROFS`, `ENOTDIR`, `EISDIR`, `ENOENT` |
+| Añadir o depurar xattrs | [`tecnica/02-filesystems.md#xattrs`](tecnica/02-filesystems.md#xattrs) | `../src/vfs/node.rs` (`get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`), `../src/tmpfs/inode.rs`, `../src/overlay/xattr.rs` | `tmpfs::tests`, `overlay::tests`; `xattrflock-smoke.py` y `overlay-smoke.py` |
+| Servir el initramfs en `/usr`, `/lib` y `/lib64` | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §CpioFs | `../src/cpio_fs.rs`; `kernel/src/vfs/` (`setup_cpio`) | `cpio_fs::tests`; `filemap-smoke.py` |
+| Cambiar los flags de un montaje | `estructura.md` §4 «Nuevo flag de montaje» | `../src/mount.rs`; `kernel/src/vfs/` (traducción de `MS_*`) | `mount::tests`, `vfs::tests` |
+| Saber qué error devuelve una operación | [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §errores | `../src/vfs/`, `../src/mount/`, driver concreto | Tests del módulo; casos `EROFS`, `ENOTDIR`, `EISDIR`, `ENOENT` |
 | Añadir tests de host | `estructura.md` §4 «Nuevos tests» | `#[cfg(test)] mod tests` del módulo afectado | `cargo test -p kernel-fs --offline` |
 | Revisar límites de dependencia | `estructura.md` §6-§7 | `../Cargo.toml`, `../src/lib.rs` | `cargo check -p kernel-fs --offline` |
 
@@ -86,15 +89,15 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 
 | Módulo | Archivo | Responsabilidad | API pública principal | Tests host |
 |---|---|---|---|---:|
-| `vfs` | [`vfs.rs`](../src/vfs.rs) | Traits del VFS, `InodeFile`, registro de montajes, identidad de caché, `cache_sharable`/`shared_writable`, hook de modificación, getters de metadatos, operaciones de nodo/enlace/metadata y xattrs con defaults | `Inode`, `File`, `FileSystem`, `Mount`, `Vfs`, `InodeFile`, `DirEntry`, `StatFs`, `CacheId`, `next_fs_id`, `set_modify_hook` | 23 |
+| `vfs` | [`vfs/mod.rs`](../src/vfs/mod.rs), [`vfs/node.rs`](../src/vfs/node.rs), [`vfs/file.rs`](../src/vfs/file.rs), [`vfs/permissions.rs`](../src/vfs/permissions.rs), [`vfs/walk.rs`](../src/vfs/walk.rs), [`vfs/registry.rs`](../src/vfs/registry.rs) | Traits del VFS, `InodeFile`, registro de montajes (`Vfs` sobre `MountNamespace`), identidad de caché, `cache_sharable`/`shared_writable`, hook de modificación, getters de metadatos, operaciones de nodo/enlace/metadata y xattrs con defaults; permisos POSIX DAC con `Credentials`/`AccessMode`/`InodeMeta` (root, capabilities, sticky) y variantes `*_as` de `Vfs`/`walk_mount`; tests en `vfs/tests.rs` y `vfs/tests/{walk,permissions,mount_api}.rs` | `Inode`, `File`, `FileSystem`, `Mount`, `Vfs`, `InodeFile`, `DirEntry`, `StatFs`, `CacheId`, `next_fs_id`, `set_modify_hook`, `Credentials`, `AccessMode`, `InodeMeta`, `check_access`/`check_open`/`check_create`/`check_delete`/`check_rename`/`check_sticky_delete` | 45 |
 | `path` | [`path.rs`](../src/path.rs) | Normalización léxica, join contra `cwd`, split padre/hijo y validación de nombres | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH` | 5 |
-| `mount` | [`mount.rs`](../src/mount.rs) | Flags internos de montaje y punto de montaje con inodo raíz | `MountFlags`, `MountPoint` | 3 |
+| `mount` | [`mount.rs`](../src/mount.rs), [`mount/attrs.rs`](../src/mount/attrs.rs), [`mount/namespace.rs`](../src/mount/namespace.rs), [`mount/tree.rs`](../src/mount/tree.rs) | Flags internos de montaje, `MountPoint` con inodo raíz, `MountNamespace` clonable (`unshare`, registro inicial, propagación validada no-op), atención `MOUNT_ATTR_*` (`MountAttrUpdate`, `flags_from_mount_attrs`), `DetachedMountTree`/`OpenTree` y tests (`mount/tests.rs` + `attrs.rs`) | `MountFlags`, `MountPoint`, `MountNamespace`, `MountNamespaceRegistry`, `MountPropagation`, `initial_namespace`, `install_initial_namespace`, `set_initial_namespace`, `unshare_mount_namespace`, `MountAttrUpdate`, `apply_mount_attr_update`, `flags_from_mount_attrs`, `validate_mount_attrs`, `DetachedMountTree`, `OpenTree` | 19 |
 | `block` | [`block.rs`](../src/block.rs) | Contrato de dispositivo de bloques síncrono con escritura opcional; vista de partición | `BlockDevice`, `BLOCK_SIZE`, `SECTOR_SIZE`, `PartitionDevice` | 8 |
 | `partition` | [`partition.rs`](../src/partition.rs) | Parser de tabla primaria MBR/GPT con CRC32 y protective MBR | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind` | 13 |
-| `tmpfs` | [`tmpfs.rs`](../src/tmpfs.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado, rename vía take/put y opt-in `shared_writable` para mapeos compartidos | `Tmpfs`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 17 |
+| `tmpfs` | [`tmpfs/mod.rs`](../src/tmpfs/mod.rs), [`tmpfs/node.rs`](../src/tmpfs/node.rs), [`tmpfs/inode.rs`](../src/tmpfs/inode.rs), [`tmpfs/options.rs`](../src/tmpfs/options.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado, rename vía take/put, `shared_writable` y opciones `mode=`/`size=` (modo octal; tamaño con K/M/G binario; contabilidad de bytes vivos de ficheros regulares con `ENOSPC`, `EFBIG` antes del cargo; tests en `tmpfs/tests.rs` y `tests/{options,size}.rs`) | `Tmpfs`, `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 28 |
 | `cpio_fs` | [`cpio_fs.rs`](../src/cpio_fs.rs) | Vista read-only del initramfs indexada por prefijo; `cache_sharable` | `CpioFs`, `CpioEntrySpec` | 8 |
 | `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs con backend dinámico y fallback estático; control files `oom_score_adj`/`loginuid`/`uid_map`/`limits`/`proc_sys` | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 21 |
-| `devfs` | [`devfs.rs`](../src/devfs.rs) | devtmpfs con nodos de carácter, metadata mutable (`set_mode`/`set_owner`), callbacks de consola y registro global de dispositivos de bloque | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices` | 19 |
+| `devfs` | [`devfs/mod.rs`](../src/devfs/mod.rs), [`devfs/nodes.rs`](../src/devfs/nodes.rs), [`devfs/block.rs`](../src/devfs/block.rs), [`devfs/links.rs`](../src/devfs/links.rs) | devtmpfs con nodos de carácter fijos y dinámicos, metadata mutable (`set_mode`/`set_owner`), callbacks de consola, registro global de bloque y symlinks dinámicos (`/dev/log`) con colisiones coherentes, follow/nofollow en el VFS y `unlink` | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`, `register_char_device`, `unregister_char_device`, `reset_char_devices`, `reset_symlinks` | 26 |
 | `char` | [`char.rs`](../src/char.rs) | Contrato de dispositivo de carácter, registro de mappings y tokens de página | `CharDevice`, `DeviceMapping`, `CharDirEntry` | 2 |
 | `devpts` | [`devpts.rs`](../src/devpts.rs) | Vista de `devpts` sobre la capa PTY del kernel | `DevPtsFs` | 4 |
 | `ext4` | [`ext4.rs`](../src/ext4.rs) | Estructuras on-disk de ext4, validación de geometría y sonda | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4` | 7 |
@@ -103,10 +106,11 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `ninep` | [`ninep.rs`](../src/ninep.rs), [`ninep/proto.rs`](../src/ninep/proto.rs), [`ninep/inode.rs`](../src/ninep/inode.rs) | Cliente 9P2000.L read-write sobre `NinePChannel`: negociación, fids temporales, walk, read/readdir, getattr, clunk, create/mkdir/mknod/symlink/link/rename/unlink, write/truncate, setattr y mapeo de errores | `NinePFs`, `NinePInode`, `NinePChannel`, `Qid`, `MAX_MSIZE` | 22 |
 | `overlay` | [`overlay.rs`](../src/overlay.rs), [`overlay/copy.rs`](../src/overlay/copy.rs), [`overlay/links.rs`](../src/overlay/links.rs), [`overlay/xattr.rs`](../src/overlay/xattr.rs) | Overlay read/write sobre lower RO y upper RW con whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros | `OverlayFs`, `OverlayConfig`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG` | 39 |
 | `sysfs` | [`sysfs/mod.rs`](../src/sysfs/mod.rs), [`sysfs/catalog.rs`](../src/sysfs/catalog.rs), [`sysfs/attr.rs`](../src/sysfs/attr.rs), [`sysfs/node.rs`](../src/sysfs/node.rs), [`sysfs/uevent.rs`](../src/sysfs/uevent.rs), [`sysfs/replay_tests.rs`](../src/sysfs/replay_tests.rs) | sysfs sintético con clases tty/block/net/input como symlinks a `/sys/devices/virtual/...`, los cinco tty del replay, `dev`/`uevent`/`subsystem`, `/sys/dev/{char,block}/MAJ:MIN` y `uevent` escribible con hook | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook` | 26 |
-| `cgroup2` | [`cgroup2/mod.rs`](../src/cgroup2/mod.rs), [`cgroup2/attr.rs`](../src/cgroup2/attr.rs), [`cgroup2/hooks.rs`](../src/cgroup2/hooks.rs), [`cgroup2/inode.rs`](../src/cgroup2/inode.rs), [`cgroup2/state.rs`](../src/cgroup2/state.rs) | cgroup v2 en memoria: atributos core, `memory.*`/`pids.*`, límites por nodo, PIDs deduplicados y hooks de proceso | `Cgroup2Fs`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS` | 16 |
+| `cgroup2` | [`cgroup2/mod.rs`](../src/cgroup2/mod.rs), [`cgroup2/attr.rs`](../src/cgroup2/attr.rs), [`cgroup2/hooks.rs`](../src/cgroup2/hooks.rs), [`cgroup2/inode.rs`](../src/cgroup2/inode.rs), [`cgroup2/state.rs`](../src/cgroup2/state.rs) | cgroup v2 en memoria: atributos core, `memory.*`/`pids.*`/`cpu.*`, límites por nodo, PIDs/hilos deduplicados, `cgroup.events` (`populated`/`frozen`/`Removed`) con hook sin locks, `cpu.stat` con `CpuTimes` + hook, `Cgroup2Mount`/`CgroupHandle` con `add_cpu_usage`/`add_cpu_time`, `pids.events` estable, hooks de proceso y tests `tests/{attributes,memory,pids,tree,events,cpu}.rs` | `Cgroup2Fs`, `Cgroup2Mount`, `CgroupHandle`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS` | 23 |
 
-Total actual: **280 tests de host** en `src/` (los tests de imagen real de
-`ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace).
+Total actual: **330 tests de host** en `src/` (los tests de imagen real de
+`ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace). El
+cambio de VFS/mount/tmpfs/permisos sumó 36 tests y cgroup2 pasó de 16 a 23.
 
 ## Contratos con el kernel y reglas de dependencia
 
@@ -120,7 +124,7 @@ kernel-fs -> kernel-abi   (Errno, Ino, Mode, OpenFlags, Off)
 
 Puntos de integración con `kernel`:
 
-- `kernel/src/vfs.rs` monta `/` (tmpfs), `/dev` (devtmpfs), `/proc`,
+- `kernel/src/vfs/` monta `/` (tmpfs), `/dev` (devtmpfs), `/proc`,
   `/mnt` (ext4), `/host` (9p), `/overlay` y las vistas del initramfs en `/usr`,
   `/lib` y `/lib64`; `mount` resuelve `ext4` por nombre con
   `block_device_from_source` y `mount_9p` compone `NinePFs`.
@@ -163,7 +167,7 @@ Contratos que no deben romperse:
   los overrides).
 - `FileSystem::mount(source, flags)` devuelve el inodo raíz de una instancia.
   `MountFlags` es interno del kernel; la traducción desde `MS_*` se hace en
-  `kernel/src/vfs.rs`.
+  `kernel/src/vfs/`.
 - `BlockDevice`: lecturas síncronas y escritura opcional (`is_writable`,
   `write_blocks` con default `EROFS`, `flush` no-op); buffer no vacío y
   múltiplo del tamaño de bloque. El registro de devfs publica cada dispositivo
@@ -319,13 +323,18 @@ Límites actuales:
   que `dev_is_devtmpfs()` ya no es bloqueo. El diagnóstico de
   `dev-ttyS0.device` en systemd 262 y los bloqueos externos restantes están en
   `tecnica/02-filesystems.md` §9.
-- El VFS no tiene dentry cache, resolución de symlinks en el path walk
-  (`MAX_SYMLINKS` reservado) ni permisos POSIX por proceso; los locks POSIX y
-  `flock` los valida `kernel` (los POSIX como no-op sin conflictos).
+- El VFS no tiene dentry cache ni `openat2`; el path walk resuelve symlinks
+  (`MAX_SYMLINKS` = 40, `ELOOP`) y tiene variantes `nofollow`
+  (`lstat`/`readlink`/`O_NOFOLLOW`). Los permisos POSIX DAC existen en
+  `kernel-fs` (`Credentials`/`AccessMode`/`InodeMeta`, root/capabilities/sticky,
+  variantes `*_as`); `kernel` ya las usa mediante `src/vfs/permissions.rs`
+  (mapeo de credenciales del proceso), aunque el `umask` sigue pendiente. Los locks POSIX
+  y `flock` los valida `kernel` (los POSIX como no-op sin conflictos).
   tmpfs crea ficheros regulares/FIFOs con `mknod` y guarda xattrs `user.*`;
   `dirfd` y `flock` se implementan en `kernel` sobre `cache_id`/`FileObject`.
-  tmpfs crea symlinks y hard links, y `readlink` lo compone el kernel; el rename
-  usa `take_child`/`put_child` y no cruza filesystems.
+  tmpfs y devfs crean symlinks y hard links (tmpfs); `readlink` lo compone el
+  kernel con `size()` + `read`; el rename usa `take_child`/`put_child` y no
+  cruza filesystems.
 
 Deuda y próximos pasos coherentes con F3:
 
@@ -347,10 +356,12 @@ Deuda y próximos pasos coherentes con F3:
    (RO/RW) vía `shared_writable = true` y writeback al desmapear/`msync`; falta
    seguimiento fino de páginas sucias e invalidación atómica para `write(2)`
    concurrente, y `cache_sharable` sigue reservado a inodos inmutables.
-6. Resolución de symlinks (`MAX_SYMLINKS`) y permisos POSIX;
-   `mknod`/FIFOs, `dirfd`, xattrs y `flock` ya están cubiertos entre este crate
-   y `kernel`, igual que la creación de enlaces, el rename de ficheros y
-   `readlink`.
+6. Permisos POSIX: implementados en `kernel-fs` (helpers DAC y variantes
+   `*_as`); falta usarlos desde `kernel` y aplicar `umask`. La resolución de
+   symlinks (`MAX_SYMLINKS` = 40) ya está en el path walk, y `mknod`/FIFOs,
+   `dirfd`, xattrs y `flock` ya están cubiertos entre este crate y `kernel`,
+   igual que la creación de enlaces, el rename de ficheros y `readlink`
+   (incluidos los symlinks de devtmpfs).
 7. btrfs RO real (chunk tree, root tree y subvolúmenes) y sysfs conectado a
    los registros vivos de dispositivos/hotplug (el hook de `uevent` y los
    symlinks de clase ya están; falta registrar el hook en `kernel/src/net`).

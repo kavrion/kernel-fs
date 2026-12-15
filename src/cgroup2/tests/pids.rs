@@ -170,3 +170,57 @@ fn pid_writes_honor_the_process_hooks() {
     );
     clear_process_hooks();
 }
+
+#[test]
+fn pids_events_stays_coherent_and_threads_populate_without_counting_as_processes() {
+    let _guard = hook_guard();
+    clear_process_hooks();
+    clear_event_hook();
+    let root = mounted();
+    let scope = child(&root, "scope");
+    let events = attr(&scope, "cgroup.events");
+    let procs = attr(&scope, "cgroup.procs");
+    let threads = attr(&scope, "cgroup.threads");
+    let pids_events = attr(&scope, "pids.events");
+
+    assert_eq!(read_text(&pids_events), "max 0\n");
+    assert_eq!(read_text(&events), "populated 0\nfrozen 0\n");
+
+    // Threads populate the cgroup but do not count as processes.
+    assert_eq!(write_text(&threads, "11 11"), Ok(5));
+    assert_eq!(read_text(&events), "populated 1\nfrozen 0\n");
+    assert_eq!(read_text(&attr(&scope, "pids.current")), "0\n");
+    assert_eq!(read_text(&attr(&scope, "pids.peak")), "0\n");
+    assert_eq!(read_text(&pids_events), "max 0\n");
+
+    // PID and thread writes are validated atomically through the hooks.
+    set_process_hooks(|| 0, |pid| pid == 11 || pid == 12);
+    assert_eq!(
+        write_text(&threads, "12 99").err(),
+        Some(KernelError::InvalidArgument)
+    );
+    assert_eq!(
+        write_text(&procs, "12 99").err(),
+        Some(KernelError::InvalidArgument)
+    );
+    assert_eq!(read_text(&attr(&scope, "pids.current")), "0\n");
+    assert_eq!(write_text(&threads, "12"), Ok(2));
+    assert_eq!(read_text(&attr(&scope, "pids.current")), "0\n");
+    assert_eq!(write_text(&procs, "12"), Ok(2));
+    assert_eq!(read_text(&attr(&scope, "pids.current")), "1\n");
+    assert_eq!(read_text(&attr(&scope, "pids.peak")), "1\n");
+
+    // pids.max is stored but not enforced, so pids.events:max remains 0.
+    let max = attr(&scope, "pids.max");
+    assert_eq!(write_text(&max, "1"), Ok(1));
+    assert_eq!(write_text(&procs, "11 12"), Ok(5));
+    assert_eq!(read_text(&attr(&scope, "pids.current")), "2\n");
+    assert_eq!(read_text(&attr(&scope, "pids.peak")), "2\n");
+    assert_eq!(read_text(&max), "1\n");
+    assert_eq!(read_text(&pids_events), "max 0\n");
+    assert_eq!(
+        write_text(&pids_events, "1").err(),
+        Some(KernelError::Abi(Errno::EROFS))
+    );
+    clear_process_hooks();
+}

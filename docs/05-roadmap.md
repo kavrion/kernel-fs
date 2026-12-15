@@ -2,10 +2,10 @@
 
 Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §límites.
 
-1. Resolución de symlinks en el path walk (límite `MAX_SYMLINKS`), permisos
-   POSIX y `mknod` de char/block/socket; los FIFOs, `dirfd`, xattrs, `flock`,
+1. Permisos POSIX y `mknod` de char/block/socket; la resolución de symlinks en
+   el path walk (límite `MAX_SYMLINKS`), los FIFOs, `dirfd`, xattrs, `flock`,
    `readlink` y la creación de enlaces ya están cubiertos entre este crate y
-   `kernel`.
+   `kernel`, incluidos los symlinks dinámicos de devtmpfs.
 2. Permisos POSIX reales (`umask`, comprobación de uid/gid) y `setattr`
    completo; los campos ya se guardan y reportan en tmpfs.
 3. Dentry cache para ext4; la caché de bloques de 4 KiB con read-ahead y la
@@ -33,8 +33,9 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
 8. devtmpfs con hotplug real: eventos, registro de drivers y
    creación/eliminación de nodos en caliente; los nodos de bloque ya existen y
    son de solo lectura. La metadata mutable (`set_mode`/`set_owner` con
-   `DeviceMeta` atómico en nodos fijos, dinámicos, de bloque y directorios) ya
-   está cubierta para `agetty`/`login`.
+   `DeviceMeta` atómico en nodos fijos, dinámicos, de bloque, symlinks y
+   directorios) y los symlinks dinámicos (`/dev/log`) ya están cubiertos para
+   `agetty`/`login` y systemd.
 9. ext4 RW sin journal ya existe (ADR-0019) y sus metadatos mutables se
    guardan en memoria por montaje (`set_mode`/`set_owner`/`set_times`); faltan
    persistir esos cambios en disco con coherencia con `ext4-ro`, journal/replay,

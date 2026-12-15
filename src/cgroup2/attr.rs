@@ -7,8 +7,11 @@ use alloc::vec::Vec;
 use kernel_abi::Errno;
 use kernel_core::{KernelError, KernelResult};
 
-use super::hooks::pid_exists;
-use super::state::{Limits, State, UNLIMITED};
+use super::hooks::{CgroupEventKind, CpuTimes, PendingEvent, pid_exists};
+use super::state::{
+    DEFAULT_CPU_PERIOD_US, DEFAULT_CPU_WEIGHT, Limits, State, UNLIMITED, dir_ino, format_cpu_max,
+    format_cpu_stat, parse_cpu_max, parse_cpu_weight,
+};
 
 /// Controllers advertised by `cgroup.controllers`.
 pub const CONTROLLERS: [&str; 5] = ["cpuset", "cpu", "io", "memory", "pids"];
@@ -112,10 +115,13 @@ pub(crate) enum Attr {
     PidsMax,
     PidsEvents,
     PidsPeak,
+    CpuStat,
+    CpuMax,
+    CpuWeight,
 }
 
 impl Attr {
-    pub(crate) const ALL: [Self; 27] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::Controllers,
         Self::SubtreeControl,
         Self::Procs,
@@ -143,6 +149,9 @@ impl Attr {
         Self::PidsMax,
         Self::PidsEvents,
         Self::PidsPeak,
+        Self::CpuStat,
+        Self::CpuMax,
+        Self::CpuWeight,
     ];
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
@@ -174,6 +183,9 @@ impl Attr {
             "pids.max" => Some(Self::PidsMax),
             "pids.events" => Some(Self::PidsEvents),
             "pids.peak" => Some(Self::PidsPeak),
+            "cpu.stat" => Some(Self::CpuStat),
+            "cpu.max" => Some(Self::CpuMax),
+            "cpu.weight" => Some(Self::CpuWeight),
             _ => None,
         }
     }
@@ -207,6 +219,9 @@ impl Attr {
             Self::PidsMax => "pids.max",
             Self::PidsEvents => "pids.events",
             Self::PidsPeak => "pids.peak",
+            Self::CpuStat => "cpu.stat",
+            Self::CpuMax => "cpu.max",
+            Self::CpuWeight => "cpu.weight",
         }
     }
 
@@ -294,15 +309,39 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
             Self::PidsPeak => {
                 format!("{}\n", state.node(dir).map_or(0, |n| n.limits.pids_peak)).into_bytes()
             }
+            Self::CpuStat => {
+                let times = state
+                    .node(dir)
+                    .map_or_else(|_| CpuTimes::default(), |n| n.cpu.times());
+                format_cpu_stat(times)
+            }
+            Self::CpuMax => {
+                let (quota, period) = state
+                    .node(dir)
+                    .map_or((UNLIMITED, DEFAULT_CPU_PERIOD_US), |n| {
+                        (n.cpu.quota_us, n.cpu.period_us)
+                    });
+                format_cpu_max(quota, period)
+            }
+            Self::CpuWeight => format!(
+                "{}\n",
+                state.node(dir).map_or(DEFAULT_CPU_WEIGHT, |n| n.cpu.weight)
+            )
+            .into_bytes(),
         }
     }
 
-    /// Apply a userspace write to this attribute.
-    pub(crate) fn write(self, state: &mut State, dir: usize, data: &[u8]) -> KernelResult<()> {
+    /// Apply a userspace write to this attribute and return events to emit.
+    pub(crate) fn write(
+        self,
+        state: &mut State,
+        dir: usize,
+        data: &[u8],
+    ) -> KernelResult<Vec<PendingEvent>> {
         match self {
             // Controllers are fixed; accepting the write keeps tools that
             // probe the interface working.
-            Self::Controllers => Ok(()),
+            Self::Controllers => Ok(Vec::new()),
             Self::SubtreeControl => {
                 let text = text_of(data)?;
                 let current = state
@@ -328,7 +367,7 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                 if let Some(node) = state.nodes.get_mut(dir).and_then(Option::as_mut) {
                     node.subtree = mask;
                 }
-                Ok(())
+                Ok(Vec::new())
             }
             Self::Procs => {
                 let text = text_of(data)?;
@@ -336,15 +375,21 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                 for token in text.split_whitespace() {
                     pids.push(parse_pid(token)?);
                 }
+                state.node(dir)?;
+                let before = state.populated_snapshot(dir);
                 state.node_mut(dir)?.record_pids(&pids);
-                Ok(())
+                Ok(state.populated_events(&before))
             }
             Self::Threads => {
                 let text = text_of(data)?;
+                let mut threads = Vec::new();
                 for token in text.split_whitespace() {
-                    parse_pid(token)?;
+                    threads.push(parse_pid(token)?);
                 }
-                Ok(())
+                state.node(dir)?;
+                let before = state.populated_snapshot(dir);
+                state.node_mut(dir)?.record_threads(&threads);
+                Ok(state.populated_events(&before))
             }
             Self::Freeze => {
                 let frozen = match text_of(data)? {
@@ -352,13 +397,21 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                     "1" => true,
                     _ => return Err(KernelError::InvalidArgument),
                 };
-                if let Some(node) = state.nodes.get_mut(dir).and_then(Option::as_mut) {
-                    node.frozen = frozen;
+                state.node(dir)?;
+                if state.node(dir)?.frozen == frozen {
+                    return Ok(Vec::new());
                 }
-                Ok(())
+                let path = state.path_of(dir).ok_or(KernelError::NotFound)?;
+                let ino = dir_ino(dir);
+                state.node_mut(dir)?.frozen = frozen;
+                Ok(alloc::vec![PendingEvent::new(
+                    path,
+                    ino,
+                    CgroupEventKind::Frozen
+                )])
             }
             Self::Kill => match text_of(data)? {
-                "1" => Ok(()),
+                "1" => Ok(Vec::new()),
                 _ => Err(KernelError::InvalidArgument),
             },
             Self::MaxDepth | Self::MaxDescendants => {
@@ -366,7 +419,7 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                 if text == "max"
                     || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
                 {
-                    Ok(())
+                    Ok(Vec::new())
                 } else {
                     Err(KernelError::InvalidArgument)
                 }
@@ -387,7 +440,7 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                     return Err(KernelError::InvalidArgument);
                 }
                 state.node_mut(dir)?.limits.memory_peak = 0;
-                Ok(())
+                Ok(Vec::new())
             }
             Self::MemoryOomGroup => {
                 let group = match text_of(data)? {
@@ -396,7 +449,20 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                     _ => return Err(KernelError::InvalidArgument),
                 };
                 state.node_mut(dir)?.limits.oom_group = group;
-                Ok(())
+                Ok(Vec::new())
+            }
+            Self::CpuMax => {
+                let current_period = state.node(dir)?.cpu.period_us;
+                let (quota_us, period_us) = parse_cpu_max(data, current_period)?;
+                let cpu = &mut state.node_mut(dir)?.cpu;
+                cpu.quota_us = quota_us;
+                cpu.period_us = period_us;
+                Ok(Vec::new())
+            }
+            Self::CpuWeight => {
+                let weight = parse_cpu_weight(data)?;
+                state.node_mut(dir)?.cpu.weight = weight;
+                Ok(Vec::new())
             }
             Self::Events
             | Self::Kind
@@ -408,7 +474,8 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
             | Self::MemoryEvents
             | Self::PidsCurrent
             | Self::PidsEvents
-            | Self::PidsPeak => Err(KernelError::Abi(Errno::EROFS)),
+            | Self::PidsPeak
+            | Self::CpuStat => Err(KernelError::Abi(Errno::EROFS)),
         }
     }
 }
@@ -430,12 +497,8 @@ fn limit_text(value: u64) -> Vec<u8> {
     }
 }
 
-/// Parse a limit write: `max` or a decimal `u64`.
-fn parse_limit(data: &[u8]) -> KernelResult<u64> {
-    let text = text_of(data)?;
-    if text == "max" {
-        return Ok(UNLIMITED);
-    }
+/// Parse a non-empty decimal `u64`.
+fn parse_u64(text: &str) -> KernelResult<u64> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(KernelError::InvalidArgument);
     }
@@ -443,21 +506,28 @@ fn parse_limit(data: &[u8]) -> KernelResult<u64> {
         .map_err(|_| KernelError::InvalidArgument)
 }
 
+/// Parse a limit write: `max` or a decimal `u64`.
+fn parse_limit(data: &[u8]) -> KernelResult<u64> {
+    let text = text_of(data)?;
+    if text == "max" {
+        return Ok(UNLIMITED);
+    }
+    parse_u64(text)
+}
+
 fn write_limit(
     state: &mut State,
     dir: usize,
     data: &[u8],
     slot: fn(&mut Limits) -> &mut u64,
-) -> KernelResult<()> {
+) -> KernelResult<Vec<PendingEvent>> {
     let value = parse_limit(data)?;
     *slot(&mut state.node_mut(dir)?.limits) = value;
-    Ok(())
+    Ok(Vec::new())
 }
 
 fn parse_pid(token: &str) -> KernelResult<u64> {
-    let pid = token
-        .parse::<u64>()
-        .map_err(|_| KernelError::InvalidArgument)?;
+    let pid = parse_u64(token)?;
     if pid == 0 || !pid_exists(pid) {
         return Err(KernelError::InvalidArgument);
     }

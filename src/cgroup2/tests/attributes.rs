@@ -37,14 +37,22 @@ fn every_attribute_is_listed_readable_and_unique() {
     }
 
     assert_eq!(inos.len(), Attr::ALL.len());
-    assert_eq!(Attr::ALL.len(), 27);
+    assert_eq!(Attr::ALL.len(), 30);
 }
 
 #[test]
 fn new_attributes_exist_inside_child_cgroups() {
     let root = mounted();
     let child = root.mkdir("system.slice", Mode::new(0o755)).unwrap();
-    for name in ["memory.current", "memory.max", "pids.current", "pids.max"] {
+    for name in [
+        "memory.current",
+        "memory.max",
+        "pids.current",
+        "pids.max",
+        "cpu.stat",
+        "cpu.max",
+        "cpu.weight",
+    ] {
         let node = child.lookup(name).expect("child attribute");
         assert_eq!(node.file_type(), FileType::File);
         assert!(!read_all(&node).is_empty());
