@@ -11,13 +11,17 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `mtime`/`ctime`, operaciones `mknod`, `symlink`, `hard_link`, `take_child`,
   `put_child`, `set_parent`, `rename` (default take/put; 9p usa `Trenameat`),
   `materialize_upper`, `add_link`, `drop_link`, `set_mode`, `set_owner` y
-  `set_times`, identidad `cache_id`/`cache_sharable`/`filesystem_id`/
-  `relative_path`, y xattrs
+  `set_times`, identidad `cache_id`/`cache_sharable`/`shared_writable`/
+  `filesystem_id`/`relative_path`, y xattrs
   `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`, todos con defaults
   seguros para drivers read-only (`NotSupported` o `EOPNOTSUPP`).
 - `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name` y límites
   (`MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`).
 - `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...) y `MountPoint`.
+  Cada `MountPoint` recibe un `id` monotónico al construirse (nunca 0 y nunca
+  reutilizado); `covering_mount(mounts, path)` elige el target más largo y
+  `mount_id_for_path(mounts, path)` devuelve su identidad. El kernel usa esa
+  consulta para `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` y para `fdinfo`.
 - `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, symlinks y FIFOs;
   lectura, escritura, truncado, `lookup`, `readdir`, `unlink`, `rmdir`,
   `mknod` (`S_IFREG` vacío y `S_IFIFO`; char/block/socket `EOPNOTSUPP`),
@@ -29,14 +33,16 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   del initramfs; indexa un prefijo (`usr`, `lib`, `lib64`) y expone inodos con
   `lookup`/`readdir`/`read` sin copiar los datos.
 - Identidad de caché: `Inode::cache_id() -> Option<(u64, u64)>`,
-  `Inode::cache_sharable() -> bool` (por defecto `false`), `next_fs_id` y
+  `Inode::cache_sharable() -> bool` y `Inode::shared_writable() -> bool`
+  (ambos `false` por defecto), `next_fs_id` y
   `set_modify_hook`/`notify_modified` para invalidar el page cache de tmpfs.
   `Inode::filesystem_id()` identifica el montaje sin caché (9p lo expone) y
   `Inode::relative_path()` permite a los drivers nativos resolver el destino de
-  `rename`/`hard_link`. Solo `CpioInode` y `Ext4Inode` devuelven `true`; tmpfs,
-  overlay, devfs, procfs y 9p conservan copias privadas. La política es compartir
-  únicamente inodos inmutables: tmpfs tendría que invalidar y desmapear pins de
-  forma atómica y queda para más adelante.
+  `rename`/`hard_link`. `cache_sharable` es `true` en `CpioInode` y `Ext4Inode`
+  RO (compartición de solo lectura). `shared_writable` es `true` solo en tmpfs:
+  los mapeos `MAP_SHARED` comparten páginas del page cache y el kernel escribe
+  de vuelta al inodo al desmapear/`msync`; el resto de drivers conserva copias
+  privadas o rechaza `MAP_SHARED|PROT_WRITE` con `EINVAL`.
 - `block`: trait `BlockDevice` (`block_size`, `read_blocks` y, opcional,
   `write_blocks`/`is_writable`/`flush`) para dispositivos de bloques
   síncronos; `BLOCK_SIZE = 512` y `PartitionDevice` (vista de una partición,
@@ -50,8 +56,15 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   y `Ext4Device` (adaptador al trait de `ext4-ro`, incluido
   `WritableBlockDevice`). Expone la raíz como `InodeRef`, `lookup`/`readdir`/
   `read` y, si el bloque es escribible, `write/create/mkdir/unlink/rmdir/
-  rename/symlink/link/truncate`. El montaje de arranque sigue siendo RO; el RW
-  es explícito. Sin journal ni htree (ADR-0019).
+  rename/symlink/link/truncate`. También implementa los getters
+  `uid`/`gid`/`atime`/`mtime`/`ctime` y `set_mode`/`set_owner`/`set_times`
+  sobre una tabla de overrides en memoria compartida por montaje
+  (`ext4_fs/meta.rs`); no hay persistencia en disco y en RO esos setters
+  devuelven `EROFS`. `Ext4Device` incorpora una caché de bloques de 4 KiB por
+  montaje (2 MiB, read-ahead de 32 KiB e invalidación en `write_blocks`) y cada
+  `Ext4Inode` comparte un `InodeSlot` cacheado con su tamaño atómico,
+  actualizado tras `write`/`truncate`. El montaje de arranque sigue siendo RO;
+  el RW es explícito. Sin journal, dentry cache ni htree (ADR-0019).
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
 - `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L read-write
@@ -65,10 +78,14 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   implementa create/mkdir/mknod (REG/FIFO)/unlink/rmdir/symlink/hard_link/
   rename/write/truncate/set_mode/set_owner/set_times; los xattrs devuelven
   `NotSupported` y `cache_id` sigue siendo `None`.
-- `procfs`: `ProcFs` read-only con backend dinámico inyectable (`ProcBackend`):
+- `procfs`: `ProcFs` con backend dinámico inyectable (`ProcBackend`):
   `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
-  `/proc/<pid>/{stat,status,cmdline,maps,exe,fd}`, alias `/proc/self`; mantiene
-  un árbol estático de fallback si no hay backend.
+  `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fdinfo,loginuid,uid_map,limits}`,
+  alias `/proc/self`; mantiene un árbol estático de fallback si no hay backend.
+  `fdinfo/<fd>` usa `ProcBackend::fdinfo` y el snapshot `ProcFdInfo` (`pos`,
+  `flags`, `mnt_id`, `ino` y `pid` opcional para pidfds); `loginuid` admite
+  escritura/truncate validados, `uid_map` sirve el namespace inicial y `limits`
+  la tabla de rlimits.
 - `char`: contrato mínimo y object-safe `CharDevice`
   (`read`/`write`/`ioctl`/`poll`/`mmap`/`open`/`is_tty`) y `DeviceMapping`
   (`len`, `page_physical`, `retain`, `release`) para memoria de dispositivo
@@ -89,6 +106,8 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   (`register_char_device`, `unregister_char_device`, `char_device`,
   `char_device_names`, `reset_char_devices`) son `S_IFCHR | 0o600`, admiten
   nombres con `/` y aparecen/desaparecen en caliente en `lookup` y `readdir`.
+  Todos los nodos y directorios exponen `uid`/`gid` y aceptan `set_mode`/
+  `set_owner` con `DeviceMeta` atómico (`set_mode` conserva el tipo).
   La apertura real de `/dev/ptmx` y `/dev/pts/N` la intercepta `kernel` para
   crear pares PTY; `/dev/dri/card0` también la intercepta para crear el
   `DrmFile` por descriptor.
@@ -104,4 +123,29 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   La implementación se divide en `overlay.rs`, `overlay/copy.rs`,
   `overlay/links.rs` y `overlay/xattr.rs`. `OverlayConfig` conserva el triple
   textual lower/upper/work para el futuro parser de datos de montaje.
-- `sysfs`: placeholder que devuelve `NotSupported`.
+- `cgroup2`: `Cgroup2Fs` monta la jerarquía unificada en memoria. Expone los
+  atributos core (`cgroup.controllers`, `cgroup.subtree_control`,
+  `cgroup.procs`, `cgroup.threads`, `cgroup.events`, `cgroup.type`,
+  `cgroup.max.*`, `cgroup.stat`, `cgroup.kill`, `cgroup.freeze`,
+  `cgroup.pressure`) y los de systemd: `memory.current/max/high/low/min/peak`,
+  `memory.swap.current/max`, `memory.stat`, `memory.events`,
+  `memory.oom.group`, `pids.current/max`, `pids.events` y `pids.peak`. Los
+  límites se guardan por nodo con `u64::MAX` para `max` y no se aplican; las
+  escrituras aceptan `max` o dígitos (`EINVAL` en otro caso) y los atributos de
+  solo lectura devuelven `EROFS`. `set_process_hooks(current_pid, pid_exists)`
+  y `clear_process_hooks()` conectan la validación de PIDs; `CONTROLLERS` es la
+  lista publicada por `cgroup.controllers`.
+- `sysfs`: `SysFs` monta un árbol sintético con
+  `/sys/class/{tty,block,net,input}/<device>` como symlinks relativos a
+  `/sys/devices/virtual/<class>/<device>`, `/sys/dev/{char,block}/MAJ:MIN`,
+  `/sys/fs/cgroup` y los atributos `dev`/`uevent`/`subsystem` (más
+  `size`/`ifindex`/`type`/`address` según la clase). La clase `tty` publica
+  los cinco nodos del replay (`console`, `ptmx`, `tty`, `tty1`, `ttyS0`).
+  `uevent` es `0644` y
+  acepta `add`, `remove`, `change`, `move`, `online`, `offline`, `bind` y
+  `unbind`, con UUID y argumentos `KEY=VALUE` opcionales; `truncate` se acepta
+  como en kernfs y el resto de atributos y el árbol devuelven `EROFS`.
+  `set_uevent_hook`/`clear_uevent_hook`, `Uevent`, `UeventHook` y
+  `UeventAction` exponen la re-emisión hacia el productor de uevents del
+  kernel; los enlaces (`subsystem`, `/sys/dev/*`, `/sys/class/*`) se sirven con
+  `readlink`.

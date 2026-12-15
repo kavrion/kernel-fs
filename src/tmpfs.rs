@@ -186,6 +186,10 @@ impl Inode for TmpInode {
         Some((self.fs_id, self.ino.get()))
     }
 
+    fn shared_writable(&self) -> bool {
+        true
+    }
+
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
         if name.is_empty() || name == "." || name == ".." {
             return Err(KernelError::InvalidArgument);
@@ -924,6 +928,15 @@ mod tests {
         assert_eq!(other.1, id.1);
         assert_ne!(other.0, id.0);
         assert_eq!(other, (fs_b.fs_id(), other.1));
+    }
+
+    #[test]
+    fn shared_writable_opt_in_keeps_cache_sharable_false() {
+        let (_fs, root) = fresh();
+        let file = root.create("mapped", Mode::new(0o644)).unwrap();
+        assert!(file.shared_writable());
+        assert!(!file.cache_sharable());
+        assert!(root.shared_writable());
     }
 
     #[test]

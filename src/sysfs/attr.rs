@@ -2,7 +2,8 @@
 //!
 //! Attribute bytes are generated on every request; nothing is cached. `dev`
 //! reports `MAJOR:MINOR`, `uevent` the newline-terminated `KEY=VALUE` lines and
-//! `subsystem` is a symlink to `/sys/class/<class>`.
+//! `subsystem` is a symlink to `/sys/class/<class>`. `uevent` is writable
+//! (`0644`) to accept `udevadm trigger`; every other attribute stays `0444`.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -13,8 +14,10 @@ use crate::vfs::{FileType, S_IFLNK, S_IFREG};
 
 use super::catalog::{Class, Device, DeviceKind};
 
-/// Attribute file mode.
+/// Read-only attribute file mode.
 pub(super) const ATTR_MODE: u32 = S_IFREG | 0o444;
+/// Writable `uevent` attribute mode, matching Linux sysfs.
+pub(super) const WRITE_ATTR_MODE: u32 = S_IFREG | 0o644;
 /// Symlink mode.
 pub(super) const LINK_MODE: u32 = S_IFLNK | 0o777;
 
@@ -31,9 +34,7 @@ pub(super) enum Attribute {
 }
 
 static TTY_ATTRS: [Attribute; 3] = [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
-static BLOCK_CLASS_ATTRS: [Attribute; 3] =
-    [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
-static BLOCK_DEVICE_ATTRS: [Attribute; 4] = [
+static BLOCK_ATTRS: [Attribute; 4] = [
     Attribute::Dev,
     Attribute::Uevent,
     Attribute::Subsystem,
@@ -49,17 +50,16 @@ static NET_ATTRS: [Attribute; 5] = [
 static INPUT_ATTRS: [Attribute; 3] = [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
 
 impl Attribute {
-    /// Attributes listed by a device directory.
+    /// Attributes listed by the canonical device directory.
     ///
-    /// `size` is only meaningful for block devices and is published on the
-    /// `/sys/devices/virtual/block` side, matching Linux.
-    pub(super) fn list(class: Class, in_class: bool) -> &'static [Self] {
-        match (class, in_class) {
-            (Class::Tty, _) => &TTY_ATTRS,
-            (Class::Block, true) => &BLOCK_CLASS_ATTRS,
-            (Class::Block, false) => &BLOCK_DEVICE_ATTRS,
-            (Class::Net, _) => &NET_ATTRS,
-            (Class::Input, _) => &INPUT_ATTRS,
+    /// `/sys/class/<class>/<device>` is a symlink to this directory, so block
+    /// devices expose `size` through both paths, matching Linux.
+    pub(super) fn list(class: Class) -> &'static [Self] {
+        match class {
+            Class::Tty => &TTY_ATTRS,
+            Class::Block => &BLOCK_ATTRS,
+            Class::Net => &NET_ATTRS,
+            Class::Input => &INPUT_ATTRS,
         }
     }
 
@@ -104,6 +104,7 @@ impl Attribute {
     pub(super) fn mode(self) -> Mode {
         match self {
             Self::Subsystem => Mode::new(LINK_MODE),
+            Self::Uevent => Mode::new(WRITE_ATTR_MODE),
             _ => Mode::new(ATTR_MODE),
         }
     }

@@ -25,12 +25,24 @@ struct LabTty {
     minor: u32,
 }
 
-/// Terminals matched by the fixed devtmpfs nodes.
-const TTY_DEVICES: [LabTty; 3] = [
+/// Terminals matched by the fixed devtmpfs nodes and the uevent replay.
+///
+/// Sorted by name so class listings and inode slots are deterministic.
+const TTY_DEVICES: [LabTty; 5] = [
     LabTty {
         name: "console",
         major: 5,
         minor: 1,
+    },
+    LabTty {
+        name: "ptmx",
+        major: 5,
+        minor: 2,
+    },
+    LabTty {
+        name: "tty",
+        major: 5,
+        minor: 0,
     },
     LabTty {
         name: "tty1",
@@ -136,6 +148,9 @@ pub(super) enum Class {
 
 impl Class {
     pub(super) const ALL: [Self; 4] = [Self::Tty, Self::Block, Self::Net, Self::Input];
+    /// Classes that publish a `major:minor` pair and therefore appear under
+    /// `/sys/dev/char`.
+    pub(super) const CHAR: [Self; 2] = [Self::Tty, Self::Input];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -143,6 +158,18 @@ impl Class {
             Self::Block => "block",
             Self::Net => "net",
             Self::Input => "input",
+        }
+    }
+
+    /// Stable position of the class inside [`Self::ALL`].
+    ///
+    /// Used to reserve non-overlapping inode ranges for the `/sys/dev` links.
+    pub(super) fn index(self) -> u64 {
+        match self {
+            Self::Tty => 0,
+            Self::Block => 1,
+            Self::Net => 2,
+            Self::Input => 3,
         }
     }
 
@@ -180,7 +207,7 @@ impl Class {
     /// Maximum devices published for the class.
     pub(super) fn capacity(self) -> usize {
         match self {
-            Self::Tty => 3,
+            Self::Tty => 5,
             Self::Block => 64,
             Self::Net => 8,
             Self::Input => 8,
@@ -259,6 +286,16 @@ pub(super) enum DeviceKind {
         devname: &'static str,
         label: &'static str,
     },
+}
+
+impl Device {
+    /// Value published as `DEVNAME` in the uevent payload and hook event.
+    pub(super) fn devname(&self) -> &str {
+        match &self.kind {
+            DeviceKind::Input { devname, .. } => devname,
+            _ => self.name.as_str(),
+        }
+    }
 }
 
 impl DeviceKind {

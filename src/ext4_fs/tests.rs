@@ -1,6 +1,11 @@
 use super::*;
 use crate::block::test_support::VecBlockDevice;
-use core::sync::atomic::AtomicU32;
+use crate::vfs::FileType;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use ext4_ro::{Error as Ext4Error, WriteError};
+use kernel_abi::structs::Timespec;
+use kernel_abi::types::{Ino, Mode};
 
 #[derive(Default)]
 struct ZeroDevice {
@@ -132,4 +137,463 @@ fn child_paths_match_the_library_root_convention() {
     assert_eq!(child_path("/", "a"), "/a");
     assert_eq!(child_path("/a", "b"), "/a/b");
     assert_eq!(child_path("/a/b", "c"), "/a/b/c");
+}
+
+const TEST_FS_BLOCK: usize = 4096;
+const TEST_IMAGE_BLOCKS: usize = 128;
+const TEST_IMAGE_SIZE: usize = TEST_FS_BLOCK * TEST_IMAGE_BLOCKS;
+const TEST_DEVICE_BLOCK: u32 = 512;
+const TEST_INODE_SIZE: usize = 256;
+const TEST_INODES: u32 = 32;
+const TEST_ROOT_INO: u32 = 2;
+const TEST_CHILD_INO: u32 = 13;
+const TEST_INODE_TABLE_BLOCK: usize = 3;
+const TEST_ROOT_DIR_BLOCK: usize = 6;
+const TEST_ROOT_ATIME: u32 = 1_700_000_000;
+const TEST_ROOT_MTIME: u32 = 1_700_000_002;
+const TEST_ROOT_CTIME: u32 = 1_700_000_001;
+const TEST_CHILD_ATIME: u32 = 1_600_000_000;
+const TEST_CHILD_MTIME: u32 = 1_600_000_002;
+const TEST_CHILD_CTIME: u32 = 1_600_000_001;
+
+struct ReadOnlyDevice(Arc<VecBlockDevice>);
+
+impl BlockDevice for ReadOnlyDevice {
+    fn block_size(&self) -> u32 {
+        self.0.block_size()
+    }
+
+    fn read_blocks(&self, first: u64, buf: &mut [u8]) -> KernelResult<()> {
+        self.0.read_blocks(first, buf)
+    }
+}
+
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn extent_root(physical: u64) -> [u8; 60] {
+    let mut block = [0u8; 60];
+    put_u16(&mut block[..], 0, ext4_ro::EXTENT_MAGIC);
+    put_u16(&mut block[..], 2, 1);
+    put_u16(&mut block[..], 4, 4);
+    put_u16(&mut block[..], 6, 0);
+    put_u32(&mut block[..], 8, 0);
+    put_u32(&mut block[..], 12, 0);
+    put_u16(&mut block[..], 16, 1);
+    put_u16(&mut block[..], 18, (physical >> 32) as u16);
+    put_u32(&mut block[..], 20, physical as u32);
+    block
+}
+
+fn root_inode() -> ext4_ro::Inode {
+    ext4_ro::Inode {
+        ino: TEST_ROOT_INO,
+        mode: 0o040755,
+        uid: 0,
+        gid: 0,
+        size: TEST_FS_BLOCK as u64,
+        atime: TEST_ROOT_ATIME,
+        ctime: TEST_ROOT_CTIME,
+        mtime: TEST_ROOT_MTIME,
+        dtime: 0,
+        links_count: 2,
+        blocks: 8,
+        flags: ext4_ro::EXTENTS_FL,
+        generation: 0,
+        file_acl: 0,
+        block: extent_root(TEST_ROOT_DIR_BLOCK as u64),
+        extra_isize: 32,
+        projid: 0,
+    }
+}
+
+fn child_inode() -> ext4_ro::Inode {
+    ext4_ro::Inode {
+        ino: TEST_CHILD_INO,
+        mode: 0o100644,
+        uid: 1000,
+        gid: 1000,
+        size: 0,
+        atime: TEST_CHILD_ATIME,
+        ctime: TEST_CHILD_CTIME,
+        mtime: TEST_CHILD_MTIME,
+        dtime: 0,
+        links_count: 1,
+        blocks: 0,
+        flags: 0,
+        generation: 0,
+        file_acl: 0,
+        block: [0u8; 60],
+        extra_isize: 32,
+        projid: 0,
+    }
+}
+
+fn encode_inode(image: &mut [u8], ino: u32, inode: &ext4_ro::Inode) {
+    let offset = TEST_INODE_TABLE_BLOCK * TEST_FS_BLOCK + (ino as usize - 1) * TEST_INODE_SIZE;
+    let raw = &mut image[offset..offset + TEST_INODE_SIZE];
+    inode.encode(raw).unwrap();
+}
+
+fn write_dirent(block: &mut [u8], offset: usize, ino: u32, rec_len: u16, name: &[u8], kind: u8) {
+    put_u32(block, offset, ino);
+    put_u16(block, offset + 4, rec_len);
+    block[offset + 6] = u8::try_from(name.len()).unwrap();
+    block[offset + 7] = kind;
+    block[offset + 8..offset + 8 + name.len()].copy_from_slice(name);
+}
+
+/// Minimal clean ext4 image with one root directory and `hello.txt`.
+fn synthetic_image() -> Vec<u8> {
+    let mut image = vec![0u8; TEST_IMAGE_SIZE];
+    let sb = 1024usize;
+    put_u32(&mut image, sb, TEST_INODES);
+    put_u32(&mut image, sb + 4, TEST_IMAGE_BLOCKS as u32);
+    put_u32(&mut image, sb + 12, 100);
+    put_u32(&mut image, sb + 16, 20);
+    put_u32(&mut image, sb + 20, 0);
+    put_u32(&mut image, sb + 24, 2);
+    put_u32(&mut image, sb + 32, 32768);
+    put_u32(&mut image, sb + 40, TEST_INODES);
+    put_u16(&mut image, sb + 56, 0xEF53);
+    put_u16(&mut image, sb + 58, 1);
+    put_u32(&mut image, sb + 76, 1);
+    put_u16(&mut image, sb + 88, TEST_INODE_SIZE as u16);
+
+    let descriptor = TEST_FS_BLOCK;
+    put_u32(&mut image, descriptor, 4);
+    put_u32(&mut image, descriptor + 4, 5);
+    put_u32(&mut image, descriptor + 8, TEST_INODE_TABLE_BLOCK as u32);
+    put_u16(&mut image, descriptor + 12, 100);
+    put_u16(&mut image, descriptor + 14, 20);
+
+    // Mark the metadata and root-directory blocks (0..=6) allocated in the
+    // block bitmap so writes allocate from block 7 onward.
+    image[4 * TEST_FS_BLOCK] = 0b0111_1111;
+
+    encode_inode(&mut image, TEST_ROOT_INO, &root_inode());
+    encode_inode(&mut image, TEST_CHILD_INO, &child_inode());
+
+    let dir = TEST_ROOT_DIR_BLOCK * TEST_FS_BLOCK;
+    let block = &mut image[dir..dir + TEST_FS_BLOCK];
+    write_dirent(block, 0, TEST_ROOT_INO, 12, b".", 2);
+    write_dirent(block, 12, TEST_ROOT_INO, 12, b"..", 2);
+    write_dirent(
+        block,
+        24,
+        TEST_CHILD_INO,
+        (TEST_FS_BLOCK - 24) as u16,
+        b"hello.txt",
+        1,
+    );
+    image
+}
+
+fn writable_image() -> (Arc<VecBlockDevice>, Vec<u8>) {
+    let image = synthetic_image();
+    let device = Arc::new(VecBlockDevice::from_bytes(TEST_DEVICE_BLOCK, image.clone()));
+    (device, image)
+}
+
+#[test]
+fn metadata_overrides_survive_new_lookups_on_the_same_mount() {
+    let (device, _) = writable_image();
+    let fs = Ext4Fs::new(device).unwrap();
+    let root = fs.root();
+    assert_eq!(root.mode(), Mode::new(0o040755));
+    assert_eq!(root.uid(), 0);
+    assert_eq!(root.gid(), 0);
+    assert_eq!(root.atime(), Timespec::new(i64::from(TEST_ROOT_ATIME), 0));
+    assert_eq!(root.mtime(), Timespec::new(i64::from(TEST_ROOT_MTIME), 0));
+    assert_eq!(root.ctime(), Timespec::new(i64::from(TEST_ROOT_CTIME), 0));
+
+    let first = root.lookup("hello.txt").unwrap();
+    assert_eq!(first.ino(), Ino::new(u64::from(TEST_CHILD_INO)));
+    assert_eq!(first.mode(), Mode::new(0o100644));
+    assert_eq!(first.uid(), 1000);
+    assert_eq!(first.gid(), 1000);
+    assert_eq!(first.file_type(), FileType::File);
+    assert_eq!(first.atime(), Timespec::new(i64::from(TEST_CHILD_ATIME), 0));
+    assert_eq!(first.mtime(), Timespec::new(i64::from(TEST_CHILD_MTIME), 0));
+    assert_eq!(first.ctime(), Timespec::new(i64::from(TEST_CHILD_CTIME), 0));
+
+    first.set_mode(Mode::new(0o600)).unwrap();
+    assert_eq!(first.mode(), Mode::new(0o100600));
+    assert_eq!(first.uid(), 1000);
+    assert_eq!(first.file_type(), FileType::File);
+
+    first.set_owner(42, 43).unwrap();
+    assert_eq!(first.uid(), 42);
+    assert_eq!(first.gid(), 43);
+
+    let atime = Timespec::new(111, 0);
+    let mtime = Timespec::new(222, 0);
+    first.set_times(Some(atime), Some(mtime)).unwrap();
+    assert_eq!(first.atime(), atime);
+    assert_eq!(first.mtime(), mtime);
+
+    let second = root.lookup("hello.txt").unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(second.mode(), Mode::new(0o100600));
+    assert_eq!(second.uid(), 42);
+    assert_eq!(second.gid(), 43);
+    assert_eq!(second.atime(), atime);
+    assert_eq!(second.mtime(), mtime);
+    assert_eq!(
+        second.ctime(),
+        Timespec::new(i64::from(TEST_CHILD_CTIME), 0)
+    );
+
+    second.set_mode(Mode::new(0o040_640)).unwrap();
+    assert_eq!(second.mode(), Mode::new(0o100640));
+    assert_eq!(second.file_type(), FileType::File);
+
+    second.set_times(None, Some(Timespec::new(333, 0))).unwrap();
+    let third = root.lookup("hello.txt").unwrap();
+    assert_eq!(third.atime(), atime);
+    assert_eq!(third.mtime(), Timespec::new(333, 0));
+    assert_eq!(third.mode(), Mode::new(0o100640));
+
+    third.set_times(None, None).unwrap();
+    assert_eq!(third.atime(), atime);
+    assert_eq!(third.mtime(), Timespec::new(333, 0));
+
+    root.set_mode(Mode::new(0o700)).unwrap();
+    root.set_owner(1, 2).unwrap();
+    let root_again = root.lookup(".").unwrap();
+    assert_eq!(root_again.ino(), Ino::new(u64::from(TEST_ROOT_INO)));
+    assert_eq!(root_again.mode(), Mode::new(0o040700));
+    assert_eq!(root_again.uid(), 1);
+    assert_eq!(root_again.gid(), 2);
+}
+
+#[test]
+fn metadata_overrides_are_isolated_between_mounts() {
+    let (device_a, image) = writable_image();
+    let device_b = Arc::new(VecBlockDevice::from_bytes(TEST_DEVICE_BLOCK, image));
+    let fs_a = Ext4Fs::new(device_a).unwrap();
+    let fs_b = Ext4Fs::new(device_b).unwrap();
+
+    let child_a = fs_a.root().lookup("hello.txt").unwrap();
+    child_a.set_mode(Mode::new(0o600)).unwrap();
+    child_a.set_owner(7, 8).unwrap();
+    child_a
+        .set_times(Some(Timespec::new(10, 0)), Some(Timespec::new(20, 0)))
+        .unwrap();
+
+    let child_b = fs_b.root().lookup("hello.txt").unwrap();
+    assert_eq!(child_a.mode(), Mode::new(0o100600));
+    assert_eq!(child_a.uid(), 7);
+    assert_eq!(child_a.gid(), 8);
+    assert_eq!(child_b.mode(), Mode::new(0o100644));
+    assert_eq!(child_b.uid(), 1000);
+    assert_eq!(child_b.gid(), 1000);
+    assert_eq!(
+        child_b.atime(),
+        Timespec::new(i64::from(TEST_CHILD_ATIME), 0)
+    );
+    assert_eq!(
+        child_b.mtime(),
+        Timespec::new(i64::from(TEST_CHILD_MTIME), 0)
+    );
+}
+
+#[test]
+fn metadata_setters_leave_the_block_device_unchanged() {
+    let (device, image) = writable_image();
+    let before = device.snapshot(0, image.len());
+    let fs = Ext4Fs::new(device.clone()).unwrap();
+    let root = fs.root();
+    let child = root.lookup("hello.txt").unwrap();
+
+    child.set_mode(Mode::new(0o600)).unwrap();
+    child.set_owner(7, 8).unwrap();
+    child
+        .set_times(Some(Timespec::new(1, 0)), Some(Timespec::new(2, 0)))
+        .unwrap();
+    root.set_mode(Mode::new(0o700)).unwrap();
+    root.set_owner(1, 2).unwrap();
+
+    assert_eq!(device.snapshot(0, image.len()), before);
+}
+
+#[test]
+fn metadata_setters_fail_with_erofs_on_read_only_devices() {
+    let (device, _) = writable_image();
+    let read_only = Arc::new(ReadOnlyDevice(device));
+    let fs = Ext4Fs::new(read_only).unwrap();
+    assert!(!fs.is_writable());
+    assert_eq!(
+        fs.mount("", MountFlags::empty()).err(),
+        Some(KernelError::Abi(Errno::EROFS))
+    );
+
+    let root = fs.mount("", MountFlags::RDONLY).unwrap();
+    let child = root.lookup("hello.txt").unwrap();
+    assert_eq!(child.mode(), Mode::new(0o100644));
+    assert_eq!(
+        child.set_mode(Mode::new(0o600)),
+        Err(KernelError::Abi(Errno::EROFS))
+    );
+    assert_eq!(child.set_owner(7, 8), Err(KernelError::Abi(Errno::EROFS)));
+    assert_eq!(
+        child.set_times(Some(Timespec::new(1, 0)), Some(Timespec::new(2, 0))),
+        Err(KernelError::Abi(Errno::EROFS))
+    );
+    assert_eq!(child.mode(), Mode::new(0o100644));
+    assert_eq!(child.uid(), 1000);
+    assert_eq!(child.gid(), 1000);
+    assert_eq!(child.atime(), Timespec::new(i64::from(TEST_CHILD_ATIME), 0));
+}
+
+struct CountingDevice {
+    inner: VecBlockDevice,
+    reads: AtomicU32,
+    writes: AtomicU32,
+}
+
+impl CountingDevice {
+    fn new(block_size: u32, bytes: Vec<u8>) -> Self {
+        Self {
+            inner: VecBlockDevice::from_bytes(block_size, bytes),
+            reads: AtomicU32::new(0),
+            writes: AtomicU32::new(0),
+        }
+    }
+
+    fn reads(&self) -> u32 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    fn reset_reads(&self) {
+        self.reads.store(0, Ordering::Relaxed);
+    }
+}
+
+impl BlockDevice for CountingDevice {
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+
+    fn read_blocks(&self, first: u64, buf: &mut [u8]) -> KernelResult<()> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_blocks(first, buf)
+    }
+
+    fn is_writable(&self) -> bool {
+        true
+    }
+
+    fn write_blocks(&self, first: u64, buf: &[u8]) -> KernelResult<()> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.write_blocks(first, buf)
+    }
+}
+
+#[test]
+fn device_cache_serves_repeated_reads_and_invalidates_written_blocks() {
+    let inner = Arc::new(CountingDevice::new(512, vec![0xA5u8; 64 * 512]));
+    let mut device = Ext4Device::with_cache(inner.clone(), 16, 1);
+
+    let mut first = [0u8; 4096];
+    ext4_ro::BlockDevice::read_blocks(&mut device, 16, &mut first).unwrap();
+    assert_eq!(first, [0xA5u8; 4096]);
+    assert_eq!(inner.reads(), 1);
+
+    let mut second = [0u8; 4096];
+    ext4_ro::BlockDevice::read_blocks(&mut device, 16, &mut second).unwrap();
+    assert_eq!(second, [0xA5u8; 4096]);
+    assert_eq!(inner.reads(), 1);
+
+    let payload = [0x3Cu8; 512];
+    ext4_ro::WritableBlockDevice::write_blocks(&mut device, 20, &payload).unwrap();
+    assert_eq!(inner.inner.snapshot(20 * 512, 512), payload);
+    assert_eq!(inner.writes.load(Ordering::Relaxed), 1);
+
+    let mut refreshed = [0u8; 4096];
+    ext4_ro::BlockDevice::read_blocks(&mut device, 16, &mut refreshed).unwrap();
+    assert_eq!(inner.reads(), 2);
+    assert_eq!(&refreshed[4 * 512..5 * 512], &payload[..]);
+    assert_eq!(&refreshed[..4 * 512], &[0xA5u8; 4 * 512][..]);
+}
+
+#[test]
+fn file_reads_use_the_block_and_inode_caches() {
+    let (inner, _) = writable_image();
+    let counting = Arc::new(CountingDevice::new(512, inner.snapshot(0, TEST_IMAGE_SIZE)));
+    let device: Arc<dyn BlockDevice> = counting.clone();
+    let fs = Ext4Fs::new(device).unwrap();
+    let child = fs.root().lookup("hello.txt").unwrap();
+
+    let payload = b"cached ext4 contents";
+    assert_eq!(child.write(0, payload).unwrap(), payload.len());
+    assert_eq!(child.size(), payload.len() as u64);
+
+    counting.reset_reads();
+    let mut first = [0u8; 32];
+    let count = child.read(0, &mut first).unwrap();
+    assert_eq!(&first[..count], payload);
+    assert!(counting.reads() >= 1);
+
+    counting.reset_reads();
+    let mut again = [0u8; 32];
+    let count = child.read(0, &mut again).unwrap();
+    assert_eq!(&again[..count], payload);
+    assert_eq!(counting.reads(), 0);
+
+    let replacement = b"0123456789abcdefghij";
+    assert_eq!(replacement.len(), payload.len());
+    assert_eq!(child.write(0, replacement).unwrap(), replacement.len());
+    counting.reset_reads();
+    let mut updated = [0u8; 32];
+    let count = child.read(0, &mut updated).unwrap();
+    assert_eq!(count, replacement.len());
+    assert_eq!(&updated[..count], replacement);
+    assert!(counting.reads() >= 1);
+}
+
+#[test]
+fn cached_inode_updates_visible_across_handles_and_metadata() {
+    let (inner, _) = writable_image();
+    let counting = Arc::new(CountingDevice::new(512, inner.snapshot(0, TEST_IMAGE_SIZE)));
+    let device: Arc<dyn BlockDevice> = counting.clone();
+    let fs = Ext4Fs::new(device).unwrap();
+    let root = fs.root();
+    let first = root.lookup("hello.txt").unwrap();
+    let second = root.lookup("hello.txt").unwrap();
+
+    let initial_time = first.mtime();
+    let initial_ctime = first.ctime();
+    let payload = b"abcdef";
+    assert_eq!(first.write(0, payload).unwrap(), payload.len());
+
+    assert_eq!(first.size(), payload.len() as u64);
+    assert_eq!(second.size(), payload.len() as u64);
+    assert_ne!(first.mtime(), initial_time);
+    assert_eq!(first.mtime(), second.mtime());
+    assert_ne!(first.ctime(), initial_ctime);
+    assert_eq!(first.ctime(), second.ctime());
+
+    let mut buffer = [0u8; 16];
+    assert_eq!(second.read(0, &mut buffer).unwrap(), payload.len());
+    assert_eq!(&buffer[..payload.len()], payload);
+
+    first.truncate(3).unwrap();
+    assert_eq!(first.size(), 3);
+    assert_eq!(second.size(), 3);
+    let mut tail = [0u8; 16];
+    assert_eq!(second.read(0, &mut tail).unwrap(), 3);
+    assert_eq!(&tail[..3], b"abc");
+
+    // A fresh lookup sees the same size and reads the truncated contents.
+    let third = root.lookup("hello.txt").unwrap();
+    assert_eq!(third.size(), 3);
+    let mut fresh = [0u8; 16];
+    assert_eq!(third.read(0, &mut fresh).unwrap(), 3);
+    assert_eq!(&fresh[..3], b"abc");
 }

@@ -48,7 +48,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use kernel_abi::Errno;
 use kernel_abi::types::{Ino, Mode};
@@ -59,7 +59,9 @@ use kernel_core::{KernelError, KernelResult};
 use crate::block::{BlockDevice, SECTOR_SIZE};
 use crate::char::{self, CharDevice, CharDeviceEntry};
 use crate::mount::MountFlags;
-use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFBLK, S_IFCHR, S_IFDIR};
+use crate::vfs::{
+    DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT,
+};
 
 /// Inode number of the devtmpfs root.
 const ROOT_INO: u64 = 1;
@@ -117,6 +119,51 @@ struct ConsoleIo {
 
 static CONSOLE_IO: SpinLock<Option<ConsoleIo>> = SpinLock::new(None);
 
+/// Mutable metadata shared by devtmpfs nodes.
+///
+/// `set_mode` preserves the file-type bits of the node (`S_IFCHR`, `S_IFBLK`
+/// or `S_IFDIR`) and replaces the permission bits; `set_owner` stores the
+/// owner IDs. Atomics keep metadata reads lock-free so `stat` never takes a
+/// global devtmpfs lock.
+struct DeviceMeta {
+    mode: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
+}
+
+impl DeviceMeta {
+    fn new(mode: Mode) -> Self {
+        Self {
+            mode: AtomicU32::new(mode.get()),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+        }
+    }
+
+    fn mode(&self) -> Mode {
+        Mode::new(self.mode.load(Ordering::Relaxed))
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid.load(Ordering::Relaxed)
+    }
+
+    fn gid(&self) -> u32 {
+        self.gid.load(Ordering::Relaxed)
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        let current = self.mode.load(Ordering::Relaxed);
+        let updated = (current & S_IFMT) | (mode.get() & 0o7777);
+        self.mode.store(updated, Ordering::Relaxed);
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) {
+        self.uid.store(uid, Ordering::Relaxed);
+        self.gid.store(gid, Ordering::Relaxed);
+    }
+}
+
 /// Install the console callbacks used by `console` and `tty`.
 ///
 /// The kernel calls this once during VFS setup. A second call returns
@@ -135,6 +182,7 @@ pub fn set_console_io(write: ConsoleWrite, read: ConsoleRead) -> KernelResult<()
 #[derive(Clone)]
 struct BlockEntry {
     ino: Ino,
+    meta: Arc<DeviceMeta>,
     device: Arc<dyn BlockDevice>,
     size_bytes: u64,
     read_only: bool,
@@ -144,6 +192,32 @@ struct BlockEntry {
 static BLOCK_DEVICES: SpinLock<BTreeMap<String, BlockEntry>> = SpinLock::new(BTreeMap::new());
 /// Origen de números de inodo estables para los nodos de bloque.
 static NEXT_BLOCK_INO: AtomicU64 = AtomicU64::new(FIRST_BLOCK_INO);
+/// Metadata of dynamic character nodes keyed by their path relative to `/dev`.
+static CHAR_META: SpinLock<BTreeMap<String, Arc<DeviceMeta>>> = SpinLock::new(BTreeMap::new());
+/// Metadata of dynamic character directories keyed by their prefix under `/dev`.
+static CHAR_DIR_META: SpinLock<BTreeMap<String, Arc<DeviceMeta>>> = SpinLock::new(BTreeMap::new());
+
+/// Metadata of the dynamic character node registered as `name`.
+fn char_metadata(name: &str) -> Arc<DeviceMeta> {
+    let mut map = CHAR_META.lock();
+    if let Some(meta) = map.get(name) {
+        return Arc::clone(meta);
+    }
+    let meta = Arc::new(DeviceMeta::new(Mode::new(S_IFCHR | CHAR_PERMISSIONS)));
+    map.insert(String::from(name), Arc::clone(&meta));
+    meta
+}
+
+/// Metadata of the dynamic character directory `prefix`.
+fn char_dir_metadata(prefix: &str) -> Arc<DeviceMeta> {
+    let mut map = CHAR_DIR_META.lock();
+    if let Some(meta) = map.get(prefix) {
+        return Arc::clone(meta);
+    }
+    let meta = Arc::new(DeviceMeta::new(Mode::new(S_IFDIR | 0o755)));
+    map.insert(String::from(prefix), Arc::clone(&meta));
+    meta
+}
 
 /// Registra `device` como `/dev/<name>`.
 ///
@@ -174,6 +248,7 @@ pub fn register_block_device(
         String::from(name),
         BlockEntry {
             ino,
+            meta: Arc::new(DeviceMeta::new(Mode::new(S_IFBLK | BLOCK_PERMISSIONS))),
             device,
             size_bytes,
             read_only,
@@ -253,7 +328,11 @@ pub fn register_char_device(
 
 /// Retira el nodo de caracteres registrado como `name`.
 pub fn unregister_char_device(name: &str) -> KernelResult<()> {
-    char::unregister(name)
+    char::unregister(name)?;
+    CHAR_META.lock().remove(name);
+    let mut dirs = CHAR_DIR_META.lock();
+    dirs.retain(|prefix, _| char::directory(prefix).is_some());
+    Ok(())
 }
 
 /// Busca un nodo de caracteres registrado por su ruta relativa a `/dev`.
@@ -274,6 +353,8 @@ pub fn char_device_names() -> Vec<String> {
 /// inmediato porque las búsquedas consultan el registro vivo.
 pub fn reset_char_devices() {
     char::reset();
+    CHAR_META.lock().clear();
+    CHAR_DIR_META.lock().clear();
 }
 
 /// Verdadero si `name` ya pertenece al registro de bloque.
@@ -293,7 +374,7 @@ fn valid_block_name(name: &str) -> bool {
 
 /// Verdadero si `name` ya lo usa un nodo fijo (incluido `pts`).
 fn fixed_node_name(name: &str) -> bool {
-    name == "pts" || NODES.iter().any(|(fixed, _, _)| *fixed == name)
+    name == "pts" || name == "shm" || NODES.iter().any(|(fixed, _, _)| *fixed == name)
 }
 
 /// Linux `major:minor` pair of a fixed character node.
@@ -358,6 +439,7 @@ pub fn block_device_size(name: &str) -> Option<u64> {
 /// Inodo de un dispositivo de bloque respaldado por la entrada del registro.
 struct BlockInode {
     ino: Ino,
+    meta: Arc<DeviceMeta>,
     device: Arc<dyn BlockDevice>,
     size_bytes: u64,
     read_only: bool,
@@ -367,6 +449,7 @@ impl BlockInode {
     fn new(entry: BlockEntry) -> Self {
         Self {
             ino: entry.ino,
+            meta: entry.meta,
             device: entry.device,
             size_bytes: entry.size_bytes,
             read_only: entry.read_only,
@@ -380,7 +463,25 @@ impl Inode for BlockInode {
     }
 
     fn mode(&self) -> Mode {
-        Mode::new(S_IFBLK | BLOCK_PERMISSIONS)
+        self.meta.mode()
+    }
+
+    fn uid(&self) -> u32 {
+        self.meta.uid()
+    }
+
+    fn gid(&self) -> u32 {
+        self.meta.gid()
+    }
+
+    fn set_mode(&self, mode: Mode) -> KernelResult<()> {
+        self.meta.set_mode(mode);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
+        self.meta.set_owner(uid, gid);
+        Ok(())
     }
 
     fn size(&self) -> u64 {
@@ -427,11 +528,12 @@ impl Inode for BlockInode {
 /// Nodo de caracteres publicado por el registro dinámico.
 struct CharInode {
     entry: CharDeviceEntry,
+    meta: Arc<DeviceMeta>,
 }
 
 impl CharInode {
-    fn new(entry: CharDeviceEntry) -> Self {
-        Self { entry }
+    fn new(entry: CharDeviceEntry, meta: Arc<DeviceMeta>) -> Self {
+        Self { entry, meta }
     }
 }
 
@@ -441,7 +543,25 @@ impl Inode for CharInode {
     }
 
     fn mode(&self) -> Mode {
-        Mode::new(S_IFCHR | CHAR_PERMISSIONS)
+        self.meta.mode()
+    }
+
+    fn uid(&self) -> u32 {
+        self.meta.uid()
+    }
+
+    fn gid(&self) -> u32 {
+        self.meta.gid()
+    }
+
+    fn set_mode(&self, mode: Mode) -> KernelResult<()> {
+        self.meta.set_mode(mode);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
+        self.meta.set_owner(uid, gid);
+        Ok(())
     }
 
     fn size(&self) -> u64 {
@@ -494,7 +614,7 @@ enum DevKind {
 /// One character device inode.
 struct DevInode {
     ino: Ino,
-    mode: Mode,
+    meta: DeviceMeta,
     kind: DevKind,
     state: AtomicU64,
 }
@@ -505,7 +625,7 @@ impl DevInode {
         let seed = if seed == 0 { FALLBACK_SEED } else { seed };
         Self {
             ino,
-            mode: Mode::new(S_IFCHR | permissions),
+            meta: DeviceMeta::new(Mode::new(S_IFCHR | permissions)),
             kind,
             state: AtomicU64::new(seed),
         }
@@ -557,7 +677,25 @@ impl Inode for DevInode {
     }
 
     fn mode(&self) -> Mode {
-        self.mode
+        self.meta.mode()
+    }
+
+    fn uid(&self) -> u32 {
+        self.meta.uid()
+    }
+
+    fn gid(&self) -> u32 {
+        self.meta.gid()
+    }
+
+    fn set_mode(&self, mode: Mode) -> KernelResult<()> {
+        self.meta.set_mode(mode);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
+        self.meta.set_owner(uid, gid);
+        Ok(())
     }
 
     fn size(&self) -> u64 {
@@ -603,7 +741,7 @@ impl Inode for DevInode {
 /// `dri` para `/dev/dri`).
 struct DevDirectory {
     ino: Ino,
-    mode: Mode,
+    meta: Arc<DeviceMeta>,
     children: BTreeMap<String, InodeRef>,
     prefix: String,
 }
@@ -637,7 +775,25 @@ impl Inode for DevDirectory {
     }
 
     fn mode(&self) -> Mode {
-        self.mode
+        self.meta.mode()
+    }
+
+    fn uid(&self) -> u32 {
+        self.meta.uid()
+    }
+
+    fn gid(&self) -> u32 {
+        self.meta.gid()
+    }
+
+    fn set_mode(&self, mode: Mode) -> KernelResult<()> {
+        self.meta.set_mode(mode);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
+        self.meta.set_owner(uid, gid);
+        Ok(())
     }
 
     fn size(&self) -> u64 {
@@ -653,12 +809,14 @@ impl Inode for DevDirectory {
         }
         let full = self.char_name(name);
         if let Some(entry) = char::entry(&full) {
-            return Ok(Arc::new(CharInode::new(entry)) as InodeRef);
+            let meta = char_metadata(&full);
+            return Ok(Arc::new(CharInode::new(entry, meta)) as InodeRef);
         }
         if let Some(ino) = char::directory(&full) {
+            let meta = char_dir_metadata(&full);
             return Ok(Arc::new(DevDirectory {
                 ino,
-                mode: Mode::new(S_IFDIR | 0o755),
+                meta,
                 children: BTreeMap::new(),
                 prefix: full,
             }) as InodeRef);
@@ -726,14 +884,26 @@ impl DevFs {
             String::from("pts"),
             Arc::new(DevDirectory {
                 ino: pts_ino,
-                mode: Mode::new(S_IFDIR | 0o755),
+                meta: Arc::new(DeviceMeta::new(Mode::new(S_IFDIR | 0o755))),
                 children: BTreeMap::new(),
                 prefix: String::from("pts"),
             }) as InodeRef,
         );
+        // `/dev/shm` is a mount point for the tmpfs that the boot script
+        // mounts after devtmpfs; devtmpfs is read-only for mkdir.
+        let shm_ino = Ino::new(FIRST_NODE_INO + NODES.len() as u64 + 1);
+        children.insert(
+            String::from("shm"),
+            Arc::new(DevDirectory {
+                ino: shm_ino,
+                meta: Arc::new(DeviceMeta::new(Mode::new(S_IFDIR | 0o1777))),
+                children: BTreeMap::new(),
+                prefix: String::from("shm"),
+            }) as InodeRef,
+        );
         Arc::new(DevDirectory {
             ino: Ino::new(ROOT_INO),
-            mode: Mode::new(S_IFDIR | 0o755),
+            meta: Arc::new(DeviceMeta::new(Mode::new(S_IFDIR | 0o755))),
             children,
             prefix: String::new(),
         })
