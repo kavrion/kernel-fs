@@ -22,6 +22,16 @@ código de kernel. Una FIFO no tiene buffer en el inodo: `read`/`write`/`truncat
 directos devuelven `ENXIO`/`EINVAL` porque la E/S la resuelve la capa de
 descriptores del kernel.
 
+`TmpInode` declara `cache_id = Some((fs_id, ino))` y `shared_writable = true`,
+pero conserva `cache_sharable = false`. Los mapeos `MAP_SHARED` de ficheros
+tmpfs (RO o RW) comparten las páginas pinneadas del page cache; el kernel
+`kernel` hace el writeback al inodo en `munmap`, `exit`/`reset_slot` y `msync`,
+recortando cada página al tamaño actual del fichero. `write`/`truncate` siguen
+llamando `notify_modified`, que invalida el page cache saltando las páginas
+pinneadas; por eso el writeback se ejecuta antes de soltar los pins y se
+documentan los límites de coherencia con `write(2)`/`truncate(2)` concurrentes
+en la documentación de `kernel` (`tecnica/03-memoria-y-page-cache.md`).
+
 ### Metadatos y enlaces
 
 - **Metadatos**: `FileMeta::new` arranca con `uid = gid = 0`, `nlink = 1` y los
@@ -92,7 +102,8 @@ ausente), `ERANGE` (nombre largo), `E2BIG` (valor grande) y `ENOSPC`
 
 ## 2. procfs
 
-`ProcFs` expone un árbol read-only con contenido resuelto bajo demanda. El
+`ProcFs` expone un árbol de solo lectura salvo los ficheros de control
+validados, con contenido resuelto bajo demanda. El
 crate `kernel` registra un `ProcBackend` object-safe (`set_backend`) que
 suministra uptime, meminfo, mounts, ids de proceso, `ProcProcess` (estado,
 cmdline, maps, exe, fds), `self_pid` y `readlink`. Los inodos dinámicos
@@ -100,10 +111,16 @@ consultan el backend en `read`/`readdir`/`lookup`, mientras que
 `/proc/self` es un directorio alias resuelto al pid actual.
 
 Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
-`mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N,fdinfo,fdinfo/N}`
-y `/proc/self/...`. `fdinfo/N` es un fichero regular con `pos:`, `flags:`
+`mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N,fdinfo,fdinfo/N,
+oom_score,oom_score_adj,loginuid,uid_map,limits}` y `/proc/self/...`.
+`fdinfo/N` es un fichero regular con `pos:`, `flags:`
 (octal con prefijo 0), `mnt_id:`, `ino:` y, para pidfds, `Pid:\t<pid>`; el
-backend rellena `ProcFdInfo` y procfs solo formatea. Un descriptor ausente en
+backend rellena `ProcFdInfo` y procfs solo formatea. `loginuid` admite
+escritura decimal/`-1` (más `truncate(0)`) y recuerda el último PID escritor;
+`uid_map` sirve el texto exacto del namespace inicial
+(`         0          0 4294967295\n`) y `limits` genera las 16 filas de
+límites coherentes con `rlimit_for` (`RLIMIT_NOFILE = 512`, stack 8 MiB).
+Un descriptor ausente en
 `lookup` devuelve `NotFound` (`-ENOENT`); el backend devuelve `None` para un
 fd cerrado y el nivel de descriptores conserva `-EBADF`. Si no hay backend, se
 mantiene un árbol estático de fallback con el contenido anterior para no
@@ -135,7 +152,18 @@ global independiente del montaje.
 | `tty` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `ptmx` | `S_IFCHR \| 0o666` | `ENXIO` (la apertura real la intercepta `kernel`) | `ENXIO` |
 
-Cada `DevInode` guarda `ino`, `mode`, `DevKind` y un `AtomicU64` de estado
+Cada nodo lleva su metadata en un `DeviceMeta` con `AtomicU32` para `mode`,
+`uid` y `gid` (inicialmente `0:0`). `set_mode` conserva los bits de tipo
+(`S_IFCHR`/`S_IFBLK`/`S_IFDIR`) y sustituye solo los permisos `0o7777`;
+`set_owner` guarda uid/gid; `mode()`/`uid()`/`gid()` los leen sin lock global.
+Los nodos fijos guardan su `DeviceMeta` en el propio `DevInode`; los nodos de
+bloque la comparten a través de `BlockEntry`; los nodos y directorios dinámicos
+de caracteres la conservan en los mapas `CHAR_META`/`CHAR_DIR_META`, que se
+limpian al retirar el nodo y en `reset_char_devices`. Así `fchown`/`fchmod`
+sobre `/dev/ttyS0` (y sobre cualquier nodo o directorio de devtmpfs) funcionan y
+persisten entre `lookup`s; el resto de mutaciones sigue siendo de solo lectura.
+
+Cada `DevInode` guarda además `ino`, `DevKind` y un `AtomicU64` de estado
 sembrado con `kernel_core::cpu::rdtsc() ^ ino`. El generador es xorshift64*:
 **no es un CSPRNG** y solo sirve para datos de arranque que no deben repetirse
 (`getrandom` sigue teniendo su propio camino). `size()` es siempre 0 y
@@ -153,6 +181,12 @@ El directorio raíz solo implementa `lookup` y `readdir` (`.`/`..` más los
 nodos en orden de `BTreeMap`); `create`, `mkdir`, `unlink`, `rmdir`, `truncate`
 y las operaciones de lectura/escritura sobre directorios devuelven
 `NotSupported`.
+
+Para login serie, `agetty` y `login` hacen `fchown(fd, 0, gid("tty")=5)` y
+`fchmod(fd, 0600)` sobre `/dev/ttyS0`: ambos pasan por `DeviceMeta` y ya no
+devuelven `NotSupported` (`ENOSYS`). Tests host en `devfs::tests` cubren nodos
+fijos, directorios, bloque y caracteres dinámicos, incluyendo la conservación
+de los bits de tipo y la persistencia entre búsquedas.
 
 ### Registro de dispositivos de bloque
 
@@ -296,35 +330,81 @@ los extent headers validan magic, contadores y profundidad.
   escritura al dispositivo padre cuando este es escribible.
 - `Ext4Device` envuelve `Arc<dyn BlockDevice>` e implementa `BlockDevice` y
   `WritableBlockDevice` de `ext4-ro`; cualquier error del bloque se traduce a
-  `ext4_ro::Error::Io` (salvo `NoMemory`/`InvalidArgument`).
+  `ext4_ro::Error::Io` (salvo `NoMemory`/`InvalidArgument`). Vive en
+  `ext4_fs/device.rs` y posee la caché de bloques del montaje
+  (`ext4_fs/block_cache.rs`): tabla directa de 512 entradas de 4 KiB (2 MiB),
+  indexada por `offset / 4096`. Las lecturas de 4 KiB (o rangos mayores, que
+  se trocean en bloques de 4 KiB) se sirven de la caché; un fallo carga el
+  bloque pedido y hasta 8 bloques físicamente contiguos (32 KiB) en una sola
+  petición de read-ahead, con reintento de un solo bloque si el rango se sale
+  del dispositivo. Las lecturas más pequeñas (por ejemplo, 512 bytes de la
+  tabla de inodos) comparten la misma entrada de 4 KiB. `write_blocks` invalida
+  todas las entradas solapadas con el rango escrito tras un write correcto.
+  Con tamaños de bloque de dispositivo que no dividen 4 KiB o si falla una
+  reserva, el adaptador reenvía la lectura directamente al `BlockDevice`.
 - `Ext4Fs::new(device)`: llama `ext4_ro::Ext4::mount`, valida el inodo raíz
   (`ino` 2), guarda el parser y el dispositivo dentro de
-  `Arc<SpinLock<Ext4<Ext4Device>>>` y recuerda si el dispositivo es escribible.
+  `Arc<SpinLock<Ext4<Ext4Device>>>`, recuerda si el dispositivo es escribible
+  y crea una tabla de overrides de metadata por montaje,
+  `MetaOverrides = Arc<SpinLock<BTreeMap<u32, MetaOverride>>>` (en
+  `ext4_fs/meta.rs`), y la tabla de inodos vivos (`ext4_fs/inode_cache.rs`).
+  La raíz recibe los `Arc` compartidos y cada hijo los clona en
+  `Ext4Inode::from_inode`/`child`; como las tablas están indexadas por `ino`,
+  todos los `lookup`/`stat` del mismo inodo dentro del montaje ven los mismos
+  overrides y el mismo `InodeSlot`.
+- `ext4_fs/inode_cache.rs`: cada `Ext4Inode` guarda un `Arc<InodeSlot>` con el
+  último `ext4_ro::Inode` parseado y su `size` en un `AtomicU64`. Un `lookup`
+  nuevo actualiza el slot existente con el inodo on-disk; `write` y `truncate`
+  reemplazan el slot con el inodo devuelto por `ext4-ro` (extents, tamaño y
+  timestamps), de modo que todos los handles vivos del mismo inodo lo ven. El
+  slot se retira de la tabla cuando se suelta el último handle. Así `read`
+  evita `filesystem.inode(ino)` y los metadatos (`mode`/`uid`/`gid`/`mtime`/
+  `ctime`/`size`) salen del slot, con los overrides de `meta.rs` aplicados
+  encima.
+- `ext4_fs/inode.rs` contiene `Ext4Inode`; `ext4_fs/error.rs` concentra el
+  mapeo de `ext4_ro::Error`, `WriteError` y errores de bloque a `KernelError`.
 
-`Ext4Inode` guarda el `Arc` del estado, `writable`, la ruta absoluta dentro del
-sistema de ficheros (`/` es la raíz del montaje), `ino`, `mode` (incluye bits
-de tipo), `size` atómico y `FileType`. Las operaciones son:
+`Ext4Inode` guarda el `Arc` del estado, el `Arc` de la tabla de overrides, la
+tabla de inodos, `writable`, la ruta absoluta dentro del sistema de ficheros
+(`/` es la raíz del montaje), `ino`, `FileType` y el `Arc<InodeSlot>` con el
+inodo parseado y el tamaño atómico. `mode`, `uid`, `gid`, `atime` y `mtime`
+aplican el override del inodo si existe y si no el valor on-disk del slot. Las
+operaciones son:
 
 | Operación | Implementación |
 |---|---|
-| `ino`/`mode`/`size`/`file_type` | Metadatos capturados al crear el inodo; `size` se actualiza tras `write`/`truncate`. |
-| `lookup(name)` | `ext4.lookup(ino, name)` y ruta hija `parent/name`. |
+| `ino`/`mode`/`uid`/`gid`/`atime`/`mtime`/`ctime`/`size`/`file_type` | Valores base del `InodeSlot` (segundos convertidos a `Timespec`); `mode`/`uid`/`gid`/`atime`/`mtime` aplican el override por ino si existe; `size` sale del `AtomicU64` del slot, actualizado tras `write`/`truncate`; `nlink` sigue en el default 1. |
+| `lookup(name)` | `ext4.lookup(ino, name)` y ruta hija `parent/name`; el hijo adquiere/actualiza su slot con el inodo devuelto. |
 | `readdir()` | `ext4.readdir(path)` y mapeo de `DirEntry`/`FileType`. |
-| `read(offset, buf)` | `ext4.inode(ino)` y `ext4.read_at`; para symlinks, `ext4.readlink(path)`. |
-| `write(offset, data)` | Lee el contenido actual, hace splice (rellena huecos con cero) y reescribe con `set_len(0)` + `write_file_data`; O(size). |
+| `read(offset, buf)` | Toma una instantánea del `InodeSlot` (sin releer la tabla de inodos) y llama `ext4.read_at`; para symlinks, `ext4.readlink(path)`. |
+| `write(offset, data)` | Lee el contenido actual, hace splice (rellena huecos con cero) y reescribe con `set_len(0)` + `write_file_data`; O(size). Actualiza el slot con el inodo resultante (también si el `set_len(0)` deja el fichero vacío antes de un fallo) y notifica el page cache. |
 | `create`/`mkdir` | `create_file`/`mkdir` con `CreateOptions` (modo, uid/gid 0, timestamp real). |
 | `unlink`/`rmdir`/`rename` | `unlink`/`rmdir`/`rename` por ruta absoluta interna; `rename` valida `EXDEV` por `fs_id`. |
-| `symlink`/`hard_link` | `symlink` y `hardlink`; el hard link usa `relative_path()` del inodo destino. |
-| `truncate(size)` | `set_len(ino, size, time)` y actualización del tamaño. |
+| `symlink`/`hard_link` | `symlink` y `hardlink`; el hard link usa `relative_path()` del inodo destino y refresca el slot del inodo enlazado. |
+| `truncate(size)` | `set_len(ino, size, time)`, actualización del slot (tamaño/extents/tiempos) y notificación al page cache. |
+| `set_mode(mode)` | Exige `require_writable()` (`EROFS` si el dispositivo es RO); conserva `S_IFMT` del modo efectivo actual y aplica `mode & 0o7777` en la tabla de overrides. |
+| `set_owner(uid, gid)` | Exige `require_writable()`; guarda `uid`/`gid` en la tabla de overrides. |
+| `set_times(atime, mtime)` | Exige `require_writable()`; guarda los `Some` en la tabla; `None` es `UTIME_OMIT` y conserva el valor efectivo. |
 | `cache_id`/`cache_sharable` | `(fs_id, ino)`; compartible solo en montajes de solo lectura. |
-| `mknod`/`take_child`/`put_child`/`set_mode`/`set_owner`/`set_times` | heredan el default `NotSupported` (`ENOSYS`). |
+| `mknod`/`take_child`/`put_child` | heredan el default `NotSupported` (`ENOSYS`). |
 | `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr` | heredan el default `EOPNOTSUPP`. |
 
-Los getters `uid`/`gid`/`nlink`/`atime`/`mtime`/`ctime` también heredan los
-defaults (`0/0/1/cero`), así que `stat`/`statx` sobre ext4 siguen mostrando esos
-valores hasta que el adaptador lea los metadatos on-disk. Las rutas de mutación
-sobre un montaje `RDONLY` se cortan en el VFS con `EROFS` antes de llegar al
-inodo; además, `Ext4Inode` comprueba `writable` como segunda barrera.
+Los overrides de metadata son solo en memoria: `set_mode`/`set_owner`/
+`set_times` no escriben en el dispositivo de bloques porque `ext4-ro` no expone
+mutación de metadata de inodo. Sobreviven a nuevos `lookup`/`stat` del mismo
+inodo (incluidos hard links y `.`) dentro del mismo montaje por el `Arc`
+compartido, y desaparecen al desmontar o crear otro `Ext4Fs`; la coherencia con
+`ext4-ro` y la persistencia en disco quedan pendientes. `ctime` se toma del
+inodo ext4 y no cambia con estas mutaciones.
+
+Las rutas de mutación de metadata del kernel (`chmod`/`chown`/`set_times`, y
+`utimensat`) pasan por `target_for_mutation`, que devuelve `EROFS` en montajes
+`RDONLY` antes de llamar a `Inode::set_*`; las variantes por descriptor
+(`fchmod`/`fchown`/`futimens`, incluido `fchmodat2` con `AT_EMPTY_PATH`) llaman
+directamente al inodo, que vuelve a exigir `require_writable()` contra
+`BlockDevice::is_writable`. El modo de `set_mode` conserva los bits de tipo y
+mascara los permisos con `0o7777`; `set_owner` no altera el modo y `set_times`
+acepta `None` como omisión (el kernel lo usa para `UTIME_OMIT`).
 
 El lock del ext4 cubre dispositivo y parser y se toma durante el I/O; el VFS
 no se toca desde los inodos. `Ext4Fs` implementa `FileSystem` con nombre
@@ -340,13 +420,26 @@ escritura añaden `ENOSPC`, `EEXIST`, `EFBIG`, `ENOTEMPTY`, `EMLINK` y `EINVAL`
 (rename inválido).
 
 Limitaciones: sin journal replay ni consistencia ante caídas (la librería no
-escribe el journal), sin page cache ni caché de inodos/extents, sin xattrs,
-ACLs ni `mknod`; los directorios htree se rechazan con `NotSupported`; un solo
-dispositivo por montaje; cada lectura vuelve al disco. Las escrituras offset
-son reescrituras completas. El `barrier` del bloque es no-op en virtio-blk
-legacy porque no se negocia `VIRTIO_BLK_F_FLUSH`. El path walk del VFS no
-resuelve los symlinks on-disk al recorrer componentes. El overlay es un driver
-independiente y no envuelve a ext4.
+escribe el journal), sin xattrs, ACLs ni `mknod`; los directorios htree se
+rechazan con `NotSupported`; un solo dispositivo por montaje. La caché de
+bloques es directa y acotada a 2 MiB por montaje (las colisiones se resuelven
+releyendo) con read-ahead de 32 KiB; la caché de inodos solo conserva los
+inodos con handles vivos y no hay dentry cache (cada `lookup` recorre el
+directorio y sus bloques de extent a través de la caché de bloques). Las
+lecturas de ficheros regulares por descriptor pasan además por el page cache
+read-through de `kernel` (`fd_read`/`fd_pread` -> `page_cache::read_page`),
+que es LRU de 2048 páginas y se invalida con `notify_modified` en
+`write`/`truncate`; `pread`/`read` de inodos sin `cache_id` siguen el camino
+directo. Las escrituras offset son reescrituras completas. Los cambios de
+`mode`/`owner`/`atime`/`mtime` son overrides en memoria por montaje que no se
+persisten en disco (el rootfs Arch del laboratorio es RW, pero el driver
+subyacente no tiene primitiva de escritura de metadata de inodo); `nlink`
+sigue en el default 1 y `ctime` no se actualiza con esas mutaciones, aunque
+`write`/`truncate` sí actualizan `mtime`/`ctime` del inodo ext4 y del slot. El
+`barrier` del bloque es no-op en virtio-blk legacy porque no se negocia
+`VIRTIO_BLK_F_FLUSH`. El path walk del VFS no resuelve los symlinks on-disk al
+recorrer componentes. El overlay es un driver independiente y no envuelve a
+ext4.
 
 ## 6. btrfs
 
@@ -448,12 +541,26 @@ léxico.
   legacy, con una petición en vuelo y polling. No hay virtio-fs.
 - `statfs` es nominal; no hay capacidad real del share.
 
-## 7.1 procfs: credenciales y OOM
+## 7.1 procfs: credenciales, login y OOM
 
 `/proc/<pid>/oom_score` y `/proc/<pid>/oom_score_adj` existen para el backend
 real y el fallback: se leen como `0\n` y `oom_score_adj` acepta escrituras
-entre -1000 y 1000 (el valor no se persiste todavía). El montaje de `proc` ya
-no fuerza `RDONLY`; el resto de nodos rechazan la escritura con `EROFS`.
+entre -1000 y 1000 (el valor no se persiste todavía). Para el login serie se
+añadieron tres nodos sintéticos que no dependen del snapshot `ProcProcess`:
+
+- `/proc/<pid>/loginuid`: lectura `4294967295` (sin newline) si no está fijado;
+  escritura decimal de un `u32`, `-1`/`4294967295` para limpiar y
+  `truncate(0)` permitido; guarda el último PID escritor y otro PID lee el
+  valor sin fijar. Es el contrato que necesita `pam_loginuid` (lee, hace
+  `lseek(0)`, `ftruncate(0)` y escribe el uid).
+- `/proc/<pid>/uid_map`: texto exacto del namespace inicial usado por
+  `pam_loginuid` para detectar si está en un user namespace.
+- `/proc/<pid>/limits`: cabecera Linux y 16 filas con los valores de
+  `rlimit_for` (`Max open files 512`, `Max stack size 8388608`, CPU/core/etc a
+  0, address/data/processes `unlimited`), leído por `pam_limits`.
+
+El montaje de `proc` ya no fuerza `RDONLY`; el resto de nodos rechazan la
+escritura con `EROFS`.
 
 ## 8. cgroup2
 
@@ -564,32 +671,46 @@ contrato de hooks.
 
 ## 9. sysfs
 
-`SysFs` publica un modelo de dispositivos sintético y de solo lectura. El árbol
-completo se deriva del inventario fijo de `catalog.rs` y, para bloque, del
-registro vivo de devtmpfs: un nombre registrado con
+`SysFs` publica un modelo de dispositivos sintético para el laboratorio de
+systemd/udev. El árbol se deriva del inventario fijo de `catalog.rs` y, para
+bloque, del registro vivo de devtmpfs: un nombre registrado con
 `register_block_device` cambia el `major:minor` y el tamaño que sysfs publica
-sin remontar. No hay hotplug ni atributos mutables.
+sin remontar. No hay hotplug ni modelo de buses; el único atributo escribible es
+`uevent`, que valida la acción y llama al hook de re-emisión del kernel.
 
 ### Árbol e inodos
 
 ```text
 /sys
-├── class/{tty,block,net,input}/<device>/{dev,uevent,subsystem,...}
+├── class/{tty,block,net,input}/<device> -> ../../devices/virtual/<class>/<device>
 ├── dev
 │   ├── char/<major:minor>   -> ../../devices/virtual/<class>/<device>
 │   └── block/<major:minor>  -> ../../devices/virtual/block/<device>
-├── devices/virtual/{tty,block,net,input}/<device>/{...}
+├── devices/virtual/{tty,block,net,input}/<device>/{dev,uevent,subsystem,...}
 └── fs/cgroup
 ```
 
-Los directorios `/sys/class/<class>/<device>` y
-`/sys/devices/virtual/<class>/<device>` comparten el mismo inodo: son dos
-vistas del mismo nodo, no dos objetos distintos. Cada clase reserva un rango
-de inodos de ocho posiciones por dispositivo (directorio, `dev`, `uevent`,
-`subsystem`, `size`, `ifindex`, `type` y `address`). Los enlaces de `/sys/dev`
-usan un rango propio a partir de 1024; `/sys/dev`, `/sys/dev/char` y
-`/sys/dev/block` usan 15, 16 y 17. La tabla de tests verifica que ningún inodo
-se repite ni comparte valor con el objetivo del enlace.
+Los directorios canónicos son los de `/sys/devices/virtual/<class>/<device>` y
+son los dueños de los inodos de atributos. `/sys/class/<class>/<device>` es un
+symlink con payload relativo `../../devices/virtual/<class>/<device>`, igual que
+en Linux. Esto hace que libudev pueda canonicalizar la enumeración de
+`/sys/class` y el `DEVPATH` del replay netlink a la misma ruta
+`/sys/devices/virtual/...`, y evita que `sd_device_get_parent()` acepte
+`/sys/class/<class>` como si fuera un dispositivo padre. En el modelo virtual,
+`/sys/devices/virtual/<class>` no tiene `uevent`, así que el walk de padres
+termina en `ENOENT` como en Linux; un `tty` virtual no publica `device` ni
+`driver` y la regla de udev que degrada `SYSTEMD_READY` solo se aplica si
+`DRIVERS=="serial8250"`.
+
+Cada clase reserva un rango de inodos de ocho posiciones por dispositivo
+(directorio, `dev`, `uevent`, `subsystem`, `size`, `ifindex`, `type` y
+`address`; `size` se publica en todos los block y queda visible a través del
+symlink de clase). Los symlinks de clase usan un rango propio en 768..967
+(`CLASS_LINK_INO_BASE = 768`, paso 64 por clase) y los enlaces `/sys/dev` su
+rango desde 1024 (`DEV_LINK_INO_BASE`). `/sys/dev`, `/sys/dev/char`,
+`/sys/dev/block` usan 15, 16 y 17. El test de inodos recorre el árbol completo
+y verifica que ningún inodo se repite y que cada symlink tiene un inodo
+distinto del directorio canónico al que apunta.
 
 `/sys/dev` es el mapa inverso que libudev usa en
 `sd_device_new_from_devnum()`: dado `stat("/dev/ttyS0")` (`4:64`), abre
@@ -600,10 +721,10 @@ cuando el VFS camina un montaje o un chroot cuyo root lógico no es `/`. Sin
 `/sys/dev`, `udevadm info /dev/ttyS0` y cualquier consumidor que parta del
 `st_rdev` fallan con `ENOENT` aunque existan `/dev/ttyS0` y la vista de clase.
 
-Los enlaces `subsystem` y los de `/sys/dev` son inodos `S_IFLNK | 0777` cuyo
-payload genera `Node::read`; el `readlink` genérico del VFS los resuelve con
-`size()` y una lectura. Los atributos son ficheros regulares `0444`; `size` de
-bloque es un atributo adicional sólo en la vista `devices/virtual/block`.
+Los enlaces `subsystem`, `/sys/dev/*` y `/sys/class/*` son inodos
+`S_IFLNK | 0777` cuyo payload genera `Node::read`; el `readlink` genérico del
+VFS los resuelve con `size()` y una lectura. Los atributos de solo lectura son
+ficheros regulares `0444` y `uevent` es `0644`.
 
 ### Contrato de atributos
 
@@ -614,14 +735,64 @@ bloque es un atributo adicional sólo en la vista `devices/virtual/block`.
 | net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `INTERFACE=eth0\n` |
 | input | `dev`, `uevent`, `subsystem` | major 13 y `DEVNAME=input/event0` |
 
-Cualquier mutación (`create`, `mkdir`, `unlink`, `rmdir`, `write`, `truncate`)
-devuelve `EROFS`. Leer un directorio devuelve `EISDIR`; navegar dentro de un
-atributo o de un enlace devuelve `ENOTDIR`; un `major:minor` que no pertenece
-al inventario devuelve `ENOENT`. El registro de bloque puede colisionar en
-teoría con un fallback del inventario; `readdir` deduplica por número y gana
-el primer dispositivo en orden de clase.
+En el modelo actual la clase `tty` publica los cinco nodos del replay de
+`kernel/src/net/uevent.rs`: `console` (5:1), `ptmx` (5:2), `tty` (5:0),
+`tty1` (4:1) y `ttyS0` (4:64). Para cada uno, el `DEVPATH` del replay
+`/devices/virtual/tty/<name>` coincide con el directorio canónico
+`/sys/devices/virtual/tty/<name>`, su symlink `/sys/class/tty/<name>` resuelve
+al mismo inodo y `/sys/dev/char/MAJOR:MINOR` apunta también allí. `ttyS0`
+publica `dev=4:64`, `uevent` con `MAJOR=4`, `MINOR=64` y `DEVNAME=ttyS0`, y
+`subsystem` enlazando a `/sys/class/tty`; `device` y `driver` devuelven `ENOENT`
+de forma deliberada, igual que en un tty virtual de Linux. `udevadm info -a
+/sys/class/tty/ttyS0` resuelve el conjunto completo.
 
-### Consumidores: systemd 262 y udev
+### Escritura de `uevent` y hook de re-emisión
+
+`uevent` es un atributo regular `0644`. `SysNode::write` valida el buffer como
+lo hace `kobject_synth_uevent()`:
+
+- acepta una acción exacta en minúsculas: `add`, `remove`, `change`, `move`,
+  `online`, `offline`, `bind` o `unbind`;
+- admite un único `\n` o `\0` final; rechaza NUL embebidos, caracteres de
+  control, texto no UTF-8 y acciones desconocidas con `EINVAL`;
+- si hay espacio tras la acción, exige un UUID `8-4-4-4-12` hexadecimal y, si
+  continúa, argumentos `KEY=VALUE` con bytes alfanuméricos o `_ - . :`;
+- una escritura válida devuelve `data.len()` sin modificar el contenido legible
+  de `uevent`; `truncate` se acepta como no-op en `uevent` (kernfs ignora
+  `O_TRUNC` en ficheros de control), mientras el resto de atributos devuelven
+  `EROFS` en `write` y `truncate`.
+
+Tras validar, `uevent.rs` construye un `Uevent` y llama al hook global si está
+registrado:
+
+```rust
+pub struct Uevent<'a> {
+    pub action: UeventAction,
+    pub devpath: &'a str,       // "/devices/virtual/tty/ttyS0"
+    pub subsystem: &'a str,     // "tty"
+    pub devname: &'a str,       // "ttyS0" o "input/event0"
+    pub major: Option<u32>,
+    pub minor: Option<u32>,
+    pub uuid: Option<&'a str>,
+}
+
+pub type UeventHook = fn(&Uevent<'_>);
+pub fn set_uevent_hook(hook: UeventHook);
+pub fn clear_uevent_hook();
+```
+
+El hook es un puntero a función sin capturas, protegido por un `SpinLock`; se
+copia fuera del lock antes de invocarlo. Sin hook, la escritura sigue
+devolviendo éxito y no emite nada. El kernel lo registrará desde su capa
+netlink (por ejemplo en `kernel/src/net/uevent.rs`) con
+`kernel_fs::sysfs::set_uevent_hook(on_uevent)`; el callback formatea
+`ACTION`/`DEVPATH`/`SUBSYSTEM`/`DEVNAME`/`MAJOR`/`MINOR` (y `SEQNUM`) y llama a
+`kernel_net::netlink::broadcast_uevent` o al productor equivalente sin bloquear
+ni reentrar en sysfs. `kernel-fs` no depende de `kernel-net` y no toca
+`kernel/src/net`: hasta que otro agente registre el hook, el coldplug sigue
+apoyándose en el replay del inventario al enlazar el socket kernel.
+
+### Consumidores: systemd 262, udev y `path_is_mount_point`
 
 systemd crea unidades `.device` a partir de dos fuentes:
 
@@ -630,14 +801,9 @@ systemd crea unidades `.device` a partir de dos fuentes:
 
 El kernel reproduce el inventario actual cuando un socket se enlaza al grupo
 kernel 1 (`kernel/src/net/uevent.rs`), con `DEVPATH` de la forma
-`/devices/virtual/<class>/<name>`. Por eso el árbol de sysfs debe servir
-exactamente esa ruta; las rutas reales de Linux
-(`/sys/devices/platform/serial8250/tty/ttyS0`) no aplican al modelo de
-laboratorio y el replay del net agent las desconoce. La ausencia de
-`/sys/class/tty/ttyS0/device` y de `/sys/bus` es coherente con ese modelo: el
-tty es virtual, no cuelga de un bus, y las reglas de udev para `ttyS0` no
-necesitan padre (la regla que degrada `SYSTEMD_READY` exige
-`DRIVERS=="serial8250"`, que no existe sin enlace `driver`).
+`/devices/virtual/<class>/<name>`. Con los symlinks de clase, la enumeración de
+`/sys/class/<class>/<name>` resuelve a la misma ruta canónica, de modo que
+systemd no ve dos syspaths para el mismo dispositivo.
 
 Al abrir un dispositivo por syspath, libsystemd exige:
 
@@ -647,57 +813,33 @@ Al abrir un dispositivo por syspath, libsystemd exige:
 - que `uevent` contenga `MAJOR`, `MINOR` y `DEVNAME`;
 - que `subsystem` sea un enlace cuyo último componente sea la clase.
 
-Estas cuatro condiciones se cumplen con el árbol actual más `/sys/dev`. La
-carga de `uevent` no depende de que el atributo sea escribible; `udevadm
-trigger` sí lo intenta, y en este driver recibe `EROFS`.
+Estas cuatro condiciones se cumplen con el árbol actual más `/sys/dev` y
+`/sys/class`. La carga de `uevent` es de lectura; `udevadm trigger` y
+`sd_device_trigger_with_uuid()` escriben en cambio `add <uuid>` o `change` y
+ahora reciben éxito.
 
-### Por qué `dev-ttyS0.device` resulta `unsupported` en F6
-
-El fallo observado en `cache/f6/logs/f6-systemd-nocontainer-{final,debug3}.log`
-no viene de los atributos de `ttyS0`. La cadena exacta en systemd 262 es:
-
-1. `kernel/src/vfs.rs` monta `sysfs` con
-   `mount_flags | MountFlags::RDONLY`, siempre, aunque el llamante no pase
-   `MS_RDONLY`.
-2. `fstatfs("/sys")` publica `ST_RDONLY`
-   (`kernel/src/syscall/fs.rs::statfs_for_name`).
-3. `path_is_read_only_fs("/sys")` devuelve verdadero y
-   `udev_available()` (`src/shared/udev-util.c`) devuelve falso.
-4. El vtable de `.device` usa `.supported = udev_available`
-   (`src/core/device.c`), así que `unit_type_supported(UNIT_DEVICE)` es falso
-   y `unit_start()` rechaza el job con `-EOPNOTSUPP`: de ahí
-   `dev-ttyS0.device: ... result=unsupported` y
-   `[UNSUPP] Starting of /dev/ttyS0 unsupported.`
-5. La misma comprobación explica
-   `systemd-udevd-kernel.socket: ConditionPathIsReadWrite=/sys failed.` y que
-   udev no llegue a arrancar.
-
-El cambio mínimo está fuera de `kernel-fs`: montar `sysfs` respetando los flags
-del llamante en lugar de forzar `RDONLY`:
-
-```rust
-// kernel/src/vfs.rs, rama "sysfs"
-mount_flags   // antes: mount_flags | MountFlags::RDONLY
-```
-
-El driver sigue devolviendo `EROFS` en todas las mutaciones y el VFS sigue
-aplicando `RDONLY` cuando el montaje lo pide; sólo cambia el flag que ve
-`fstatfs`. Linux monta sysfs read-write por la misma razón. El test
-`kernel/src/vfs/tests.rs::mount_sysfs_exposes_class_tty_and_devpts_aliases_the_pty_layer`
-afirma hoy `Some(MountFlags::RDONLY)` y debe pasar a comprobar que no está
-`RDONLY` (o que el flag es el solicitado).
+`udev_available()` en systemd 262 comprueba
+`path_is_read_only_fs("/sys/") <= 0`. El kernel ya monta sysfs respetando los
+flags del llamante (sin forzar `RDONLY`), de modo que `fstatfs("/sys")` no
+publica `ST_RDONLY`, `.device` deja de ser `unsupported` y
+`ConditionPathIsReadWrite=/sys` de `systemd-udevd-kernel.socket` se cumple.
+`path_is_mount_point("/sys")` no depende de ningún nodo extra de sysfs: usa
+`statx(..., STATX_ATTR_MOUNT_ROOT)` y el kernel ya anuncia y marca
+`STATX_ATTR_MOUNT_ROOT` para el objetivo de cada montaje
+(`apply_statx_mount` en `kernel/src/syscall/fs.rs`). Esa parte está fuera de
+`kernel-fs`; los tests host de sysfs verifican el árbol, la resolución de
+symlinks y la escritura de `uevent` a través de un montaje VFS RW.
 
 ### Bloqueos posteriores (fuera de kernel-fs)
 
-Con `/sys` en read-write, el device unit deja de ser `unsupported`, pero la
-activación real requiere udev y el monitor de systemd. Hoy faltan tres piezas
+Con `/sys` en read-write, los symlinks de clase y `uevent` escribible, la
+activación real de `dev-ttyS0.device` y el login siguen dependiendo de piezas
 ajenas a este crate:
 
 - **Grupo netlink 2.** `kernel-net` sólo acepta el grupo kernel 1
-  (`KOBJECT_UEVENT_GROUPS`); systemd abre su monitor con
-  `MONITOR_GROUP_UDEV` (grupo 2) y `bind` devolvería `EINVAL`, mientras que el
-  broadcast de udev a ese grupo devuelve `EPERM` porque `send_to` rechaza
-  grupos no nulos.
+  (`KOBJECT_UEVENT_GROUPS`); systemd abre su monitor con `MONITOR_GROUP_UDEV`
+  (grupo 2) y `bind` devolvería `EINVAL`, mientras que el broadcast de udev a
+  ese grupo devuelve `EPERM` porque `send_to` rechaza grupos no nulos.
 - **Credenciales SCM y unicast.** `recvmsg` de netlink no entrega
   `SCM_CREDENTIALS` (`kernel/src/syscall/net.rs`);
   `sd_device_monitor_receive()` descarta todo datagrama sin credenciales. Esto
@@ -706,35 +848,32 @@ ajenas a este crate:
   entre manager y workers con envíos unicast (`nl_pid` no nulo, `nl_groups`
   cero) y `NetlinkSocket::send_to` sólo los valida y los descarta, así que el
   worker no llega a procesar el dispositivo.
-- **Escritura de `uevent`.** `udevadm trigger --type=devices` escribe `add` en
-  `/sys/.../uevent`; el atributo es `0444` y el driver devuelve `EROFS`.
-  Mientras no exista un hook de escritura hacia `kernel/net`, el smoke debe
-  apoyarse en el replay que ya ocurre al enlazar el socket kernel; el trigger
-  aborta en el primer dispositivo.
+- **Hook de re-emisión.** `kernel-fs` expone `set_uevent_hook`; falta que
+  `kernel/src/net/uevent.rs` registre un hook que formatee y difunda el evento
+  sintético. Sin él, `udevadm trigger` ya no recibe `EROFS`, pero los eventos
+  sintéticos no salen al netlink; el replay al enlazar el socket kernel cubre
+  el coldplug de los dispositivos existentes.
+- **Login y servicios.** Después de activar el device unit, journald/logind y
+  el arranque del getty dependen de la API nueva de montaje para credenciales
+  (`fsopen`/`fsconfig`/`fsmount`/`move_mount`), de `prctl(PR_CAP_AMBIENT, ...)`
+  y de `clone3` para el executor, y del acceso a `/dev/ttyS0` por el TTY
+  real.
 
-Después de activar el device unit, el arranque del getty sigue dependiendo de
-`prctl(PR_CAP_AMBIENT, ...)` y `clone3`, ya documentados en
-`kernel-tests/docs/matriz-y-variables.md`.
+El antiguo desajuste del monitor de udev ya está resuelto en el kernel:
+`format_mountinfo` (`kernel/src/proc_backend.rs`) publica como primer campo
+`MountPoint::id()`, el mismo valor que `statx(STATX_MNT_ID)`/`statx(
+STATX_MNT_ID_UNIQUE)` y `fdinfo`; los padres apuntan al montaje visible que
+cubre cada entrada y los montajes ocultos por el `chroot` o por
+`mount_table`/`mount_table_try` no aparecen. `dev_is_devtmpfs()` compara el ID
+de `statx("/dev")` con el primer campo de `/proc/self/mountinfo` y ahora
+coincide también después de remontar `/mnt`. Los tests host de
+`proc_backend/tests.rs` comparan el primer campo de `mountinfo` con el lookup
+de montaje que usa `statx` (`covering_mount`/`mount_id_for_path`) para el mismo
+path en `/`, `/dev`, `/sys` y `/sys/fs/cgroup`, incluido el caso de `chroot`.
 
-Tampoco basta con el rootfs. systemd sólo habilita el monitor de udev si
-`access("/run/udev/control", F_OK)` funciona o `dev_is_devtmpfs()` devuelve
-verdadero. Esa función compara `statx(STATX_MNT_ID)` de `/dev` con el primer
-campo de `/proc/self/mountinfo`; hoy `apply_statx_mount`
-(`kernel/src/syscall/fs.rs`) publica `MountPoint::id()` (monotónico, nunca
-reutilizado) mientras que `format_mountinfo`
-(`kernel/src/proc_backend.rs`) publica `index + 1`. El `umount /mnt` y el
-remontaje del script F6 desplazan ambos valores y la comprobación falla, así
-que systemd crea el monitor con `MONITOR_GROUP_NONE` y registra
-`The udev service seems not to be active, disabling the monitor.` aunque
-`mountinfo` diga `- devtmpfs devtmpfs`. Hay que unificar el ID: emitir
-`mount.id()` en `format_mountinfo` (con un parent/root coherente en las
-columnas 2 y 3) o hacer que `statx` devuelva el índice de tabla. Es un cambio
-pequeño fuera de este crate, pero sin él ningún evento de udev llega al
-manager aunque netlink soporte el grupo 2. Precrear `/run/udev/control` en el
-rootfs no es un sustituto estable: el socket unit de udevd necesita enlazar
-ese path y un fichero previo provoca `EADDRINUSE`. Como ajuste de laboratorio,
-evitar el `umount /mnt`/remontaje del script F6 mantiene los IDs alineados si
-no hay otros desmontajes, pero es frágil; la corrección debe ir en mountinfo.
+`kernel-tests/docs/matriz-y-variables.md` §Variables de los smokes
+F6/systemd mantiene la lista de verificación en QEMU (no ejecutada en este
+cambio: el operador del smoke es otro agente).
 
 ### Verificación
 
@@ -742,22 +881,33 @@ Host:
 
 ```bash
 cargo test -p kernel-fs --offline
+cargo clippy -p kernel-fs --all-targets --offline -- -D warnings
+cargo fmt --check
 ```
 
-Los tests de `sysfs` cubren el árbol, los atributos, los enlaces
-`/sys/dev/{char,block}` (tipo, modo, tamaño, payload, inodo distinto del
-objetivo), la resolución de un enlace por el VFS, la unicidad de inodos y los
-errores `EROFS`/`EISDIR`/`ENOTDIR`/`ENOENT`.
+Los tests de `sysfs` (20 en `tests.rs`, 4 en `uevent.rs` y 2 en
+`replay_tests.rs`, 26 en total) cubren el árbol, los atributos, los symlinks
+de clase y `/sys/dev/{char,block}` (tipo, modo, tamaño, payload, inodo distinto
+del objetivo, resolución por el VFS), los cinco tty del replay con su `dev`,
+`uevent` y `subsystem`, `ttyS0` (`dev`/`uevent`/`subsystem` y ausencia de
+`device`/`driver`), la escritura de `uevent` con acciones/UUID/argumentos
+válidos e inválidos, el hook y su ausencia, el evento canónico al escribir por
+`/sys/class/tty/ttyS0/uevent`, `truncate`, `EROFS` en nodos que no deben
+escribirse, la unicidad de inodos y la escritura VFS en montaje RW.
 
 QEMU, en orden (sólo el operador del smoke):
 
-1. Con el cambio de montaje, comprobar que arrancan
-   `systemd-udevd-kernel.socket` y `systemd-udevd.service` y que
-   `systemctl status dev-ttyS0.device` ya no dice `unsupported`.
+1. Comprobar que arrancan `systemd-udevd-kernel.socket` y
+   `systemd-udevd.service` y que `systemctl status dev-ttyS0.device` no dice
+   `unsupported`.
 2. `udevadm info -a /sys/class/tty/ttyS0` y `udevadm info /dev/ttyS0`: el
-   segundo ejercita `/sys/dev/char/4:64` y la comprobación `SYSFS_MAGIC`.
-3. Tras el soporte de credenciales y grupo 2, `udevadm monitor` debe mostrar
-   el `add` de `ttyS0`; `systemctl show -p ActiveState dev-ttyS0.device` debe
-   pasar a `active` y el job de `serial-getty@ttyS0.service` debe arrancar.
-4. Buscar en el log `[UNSUPP]`/`Starting of /dev/ttyS0 unsupported`; no debe
-   aparecer. `ConditionPathIsReadWrite=/sys` tampoco debe fallar.
+   segundo ejercita `/sys/dev/char/4:64`, el symlink de clase y
+   `SYSFS_MAGIC`; `udevadm trigger --type=all --action=add` no debe devolver
+   `EROFS`.
+3. Tras el soporte de grupo 2, `SCM_CREDENTIALS` y los envíos unicast,
+   `udevadm monitor` debe mostrar el `add` de `ttyS0`;
+   `systemctl show -p ActiveState dev-ttyS0.device` debe pasar a `active` y el
+   job de `serial-getty@ttyS0.service` debe usar los bloqueos de login descritos
+   arriba.
+4. Buscar en el log `[UNSUPP]`/`Starting of /dev/ttyS0 unsupported` y
+   `ConditionPathIsReadWrite=/sys failed`; no deben aparecer.

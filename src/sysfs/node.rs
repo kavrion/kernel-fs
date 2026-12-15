@@ -1,15 +1,16 @@
 //! Synthetic sysfs node tree: lookup, readdir, attributes and inodes.
 //!
 //! Every node is derived from the fixed tree below, the class inventories and,
-//! for block devices, the live devfs snapshot. Device directories share their
-//! inode between `/sys/class/<class>/<name>` and
-//! `/sys/devices/virtual/<class>/<name>`; each class reserves an inode range so
-//! no two devices collide.
+//! for block devices, the live devfs snapshot. Canonical device directories
+//! live under `/sys/devices/virtual/<class>/<name>` and own the attribute
+//! inodes; each class reserves an inode range so no two devices collide.
 //!
-//! `/sys/dev/char` and `/sys/dev/block` publish the Linux reverse mapping from
-//! `major:minor` to the canonical device directory. The entries are symlinks
-//! whose payload is resolved by the generic VFS `readlink` path, matching the
-//! existing `subsystem` links.
+//! `/sys/class/<class>/<name>` and `/sys/dev/{char,block}/MAJOR:MINOR` are
+//! symlinks whose relative payload points at the canonical device directory.
+//! The VFS resolves them with the generic `readlink` path, matching Linux so
+//! libudev canonicalizes enumeration and uevent paths identically. `uevent`
+//! attributes accept synthetic action writes; the rest of the tree is
+//! read-only.
 
 use alloc::format;
 use alloc::string::String;
@@ -24,6 +25,7 @@ use crate::vfs::{DirEntry, FileType, Inode, InodeRef, S_IFDIR};
 
 use super::attr::{Attribute, LINK_MODE};
 use super::catalog::{Class, Device};
+use super::uevent::{self, Uevent};
 
 /// Root inode number.
 pub(super) const ROOT_INO: u64 = 1;
@@ -50,12 +52,20 @@ pub(super) const DIR_MODE: u32 = S_IFDIR | 0o555;
 const DEVICE_INO_STRIDE: u64 = 8;
 /// First inode of the `/sys/dev/{char,block}` symlinks.
 ///
-/// The last class device range ends at 767 (input slot 7, attribute index 6),
-/// so 1024 leaves room for future classes without overlapping the tree.
+/// The class link range occupies 768..967, so 1024 keeps both link families
+/// separate from the device tree and leaves room for future classes.
 const DEV_LINK_INO_BASE: u64 = 1024;
 /// Inode gap between the link ranges of two classes. It is larger than the
 /// 64-device capacity of the block class.
 const DEV_LINK_CLASS_STRIDE: u64 = 128;
+/// First inode of the `/sys/class/<class>/<device>` symlinks.
+///
+/// The device ranges end at 767 (input slot 7, attribute index 6) and the
+/// `/sys/dev` links start at 1024; 768 leaves 256 slots, enough for the
+/// 3 + 64 + 8 + 8 class links with a 64-slot stride.
+const CLASS_LINK_INO_BASE: u64 = 768;
+/// Inode gap between the class link ranges of two classes.
+const CLASS_LINK_CLASS_STRIDE: u64 = 64;
 
 /// One node of the synthetic tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,11 +86,15 @@ enum Node {
         slot: usize,
         device: Device,
     },
+    ClassLink {
+        class: Class,
+        slot: usize,
+        device: Device,
+    },
     Device {
         class: Class,
         slot: usize,
         device: Device,
-        in_class: bool,
     },
     Attr {
         class: Class,
@@ -105,6 +119,7 @@ impl Node {
             Self::DevChar => DEV_CHAR_INO,
             Self::DevBlock => DEV_BLOCK_INO,
             Self::DevLink { class, slot, .. } => dev_link_ino(*class, *slot),
+            Self::ClassLink { class, slot, .. } => class_link_ino(*class, *slot),
             Self::Device { class, slot, .. } => device_ino(*class, *slot),
             Self::Attr {
                 class, slot, attr, ..
@@ -114,7 +129,7 @@ impl Node {
 
     fn mode(&self) -> Mode {
         match self {
-            Self::DevLink { .. } => Mode::new(LINK_MODE),
+            Self::DevLink { .. } | Self::ClassLink { .. } => Mode::new(LINK_MODE),
             Self::Attr { attr, .. } => attr.mode(),
             _ => Mode::new(DIR_MODE),
         }
@@ -122,7 +137,7 @@ impl Node {
 
     fn file_type(&self) -> FileType {
         match self {
-            Self::DevLink { .. } => FileType::Symlink,
+            Self::DevLink { .. } | Self::ClassLink { .. } => FileType::Symlink,
             Self::Attr { attr, .. } => attr.file_type(),
             _ => FileType::Dir,
         }
@@ -130,7 +145,9 @@ impl Node {
 
     fn size(&self) -> u64 {
         match self {
-            Self::DevLink { class, device, .. } => link_target(*class, device).len() as u64,
+            Self::DevLink { class, device, .. } | Self::ClassLink { class, device, .. } => {
+                link_target(*class, device).len() as u64
+            }
             Self::Attr {
                 class,
                 device,
@@ -169,16 +186,15 @@ impl Node {
                 .find(|class| class.name() == name)
                 .map(|class| Self::DevicesVirtualClass(*class))
                 .ok_or(KernelError::NotFound)?,
-            Self::ClassDir(class) => Self::lookup_device(*class, name, true)?,
-            Self::DevicesVirtualClass(class) => Self::lookup_device(*class, name, false)?,
+            Self::ClassDir(class) => Self::lookup_class_link(*class, name)?,
+            Self::DevicesVirtualClass(class) => Self::lookup_device(*class, name)?,
             Self::Device {
                 class,
                 slot,
                 device,
-                in_class,
             } => {
                 let attr = Attribute::from_name(name)
-                    .filter(|attr| Attribute::list(*class, *in_class).contains(attr))
+                    .filter(|attr| Attribute::list(*class).contains(attr))
                     .ok_or(KernelError::NotFound)?;
                 Self::Attr {
                     class: *class,
@@ -187,7 +203,9 @@ impl Node {
                     attr,
                 }
             }
-            Self::Attr { .. } => return Err(KernelError::Abi(Errno::ENOTDIR)),
+            Self::Attr { .. } | Self::ClassLink { .. } => {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            }
             Self::Fs => match name {
                 "cgroup" => Self::FsCgroup,
                 _ => return Err(KernelError::NotFound),
@@ -205,7 +223,23 @@ impl Node {
         Ok(Arc::new(SysNode::new(node)))
     }
 
-    fn lookup_device(class: Class, name: &str, in_class: bool) -> KernelResult<Self> {
+    fn lookup_class_link(class: Class, name: &str) -> KernelResult<Self> {
+        let devices = class.devices();
+        let Some((slot, device)) = devices
+            .iter()
+            .enumerate()
+            .find(|(_, device)| device.name == name)
+        else {
+            return Err(KernelError::NotFound);
+        };
+        Ok(Self::ClassLink {
+            class,
+            slot,
+            device: device.clone(),
+        })
+    }
+
+    fn lookup_device(class: Class, name: &str) -> KernelResult<Self> {
         let devices = class.devices();
         let Some((slot, device)) = devices
             .iter()
@@ -218,7 +252,6 @@ impl Node {
             class,
             slot,
             device: device.clone(),
-            in_class,
         })
     }
 
@@ -260,7 +293,7 @@ impl Node {
             }
             Self::ClassDir(class) => {
                 push_dots(&mut entries, self.ino(), CLASS_INO);
-                push_devices(&mut entries, *class);
+                push_class_links(&mut entries, *class);
             }
             Self::Devices => {
                 push_dots(&mut entries, self.ino(), ROOT_INO);
@@ -292,21 +325,13 @@ impl Node {
                 push_dots(&mut entries, self.ino(), DEV_INO);
                 push_dev_links(&mut entries, &[Class::Block]);
             }
-            Self::DevLink { .. } => return Err(KernelError::Abi(Errno::ENOTDIR)),
-            Self::Device {
-                class,
-                slot,
-                in_class,
-                ..
-            } => {
-                let parent = if *in_class {
-                    class.class_ino()
-                } else {
-                    class.devices_ino()
-                };
-                push_dots(&mut entries, self.ino(), parent);
+            Self::DevLink { .. } | Self::ClassLink { .. } => {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            }
+            Self::Device { class, slot, .. } => {
+                push_dots(&mut entries, self.ino(), class.devices_ino());
                 let base = device_ino(*class, *slot) + 1;
-                for attr in Attribute::list(*class, *in_class) {
+                for attr in Attribute::list(*class) {
                     entries.push(entry(attr.name(), base + attr.index(), attr.file_type()));
                 }
             }
@@ -317,11 +342,9 @@ impl Node {
 
     fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         match self {
-            Self::DevLink { class, device, .. } => Ok(copy_out(
-                link_target(*class, device).as_bytes(),
-                offset,
-                buffer,
-            )),
+            Self::DevLink { class, device, .. } | Self::ClassLink { class, device, .. } => Ok(
+                copy_out(link_target(*class, device).as_bytes(), offset, buffer),
+            ),
             Self::Attr {
                 class,
                 device,
@@ -371,6 +394,11 @@ fn dev_link_ino(class: Class, slot: usize) -> u64 {
     DEV_LINK_INO_BASE + class.index() * DEV_LINK_CLASS_STRIDE + slot as u64
 }
 
+/// Inode of one `/sys/class/<class>/<device>` link.
+fn class_link_ino(class: Class, slot: usize) -> u64 {
+    CLASS_LINK_INO_BASE + class.index() * CLASS_LINK_CLASS_STRIDE + slot as u64
+}
+
 /// List the `MAJOR:MINOR` links of `classes`, sorted and deduplicated.
 ///
 /// Numbers are unique per class in the lab model, but a live block registry can
@@ -407,6 +435,16 @@ fn entry(name: &str, ino: u64, file_type: FileType) -> DirEntry {
 fn push_devices(entries: &mut Vec<DirEntry>, class: Class) {
     for (slot, device) in class.devices().iter().enumerate() {
         entries.push(entry(&device.name, device_ino(class, slot), FileType::Dir));
+    }
+}
+
+fn push_class_links(entries: &mut Vec<DirEntry>, class: Class) {
+    for (slot, device) in class.devices().iter().enumerate() {
+        entries.push(entry(
+            &device.name,
+            class_link_ino(class, slot),
+            FileType::Symlink,
+        ));
     }
 }
 
@@ -497,11 +535,39 @@ impl Inode for SysNode {
         self.node.read(offset, buf)
     }
 
-    fn write(&self, _offset: u64, _data: &[u8]) -> KernelResult<usize> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn write(&self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
+        let Node::Attr {
+            class,
+            device,
+            attr: Attribute::Uevent,
+            ..
+        } = &self.node
+        else {
+            return Err(KernelError::Abi(Errno::EROFS));
+        };
+        let parsed = uevent::parse(data)?;
+        let devpath = format!("/devices/virtual/{}/{}", class.name(), device.name.as_str());
+        let numbers = device.kind.numbers();
+        let event = Uevent {
+            action: parsed.action,
+            devpath: &devpath,
+            subsystem: class.name(),
+            devname: device.devname(),
+            major: numbers.map(|(major, _)| major),
+            minor: numbers.map(|(_, minor)| minor),
+            uuid: parsed.uuid,
+        };
+        uevent::emit(&event);
+        Ok(data.len())
     }
 
     fn truncate(&self, _size: u64) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+        match &self.node {
+            Node::Attr {
+                attr: Attribute::Uevent,
+                ..
+            } => Ok(()),
+            _ => Err(KernelError::Abi(Errno::EROFS)),
+        }
     }
 }

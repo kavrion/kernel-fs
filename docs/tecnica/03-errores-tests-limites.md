@@ -15,23 +15,27 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `path::tests::*` | 5 | normalización, join, límites, split |
 | `vfs::tests::*` | 30 | resolución, symlinks y chroot, montajes anidados, `ro`, sobremontaje, bind de directorio/fichero y recursivo, `MS_REMOUNT`/`MS_MOVE`, umount normal y detach, identidad de caché y snapshots |
 | `mount::tests::*` | 9 | flags y máscara mutable, cobertura de prefijos y de componentes, IDs únicos, bind/move sobre `MountPoint` y montajes anidados |
-| `tmpfs::tests::*` | 16 | crear/leer/escribir, sparse, truncate, readdir, errores, identidad de caché, `mknod` de ficheros/FIFOs y xattrs (`user.*`, flags, límites, hard links y `ENODATA`); los symlinks/hard links/rename se cubren desde `vfs/tests` del kernel |
+| `tmpfs::tests::*` | 17 | crear/leer/escribir, sparse, truncate, readdir, errores, identidad de caché, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs (`user.*`, flags, límites, hard links y `ENODATA`); los symlinks/hard links/rename se cubren desde `vfs/tests` del kernel |
 | `cpio_fs::tests::*` | 8 | índice por prefijo, inos deterministas, `cache_id`, symlinks, `EROFS` |
-| `procfs::tests::*` | 11 | backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro` |
+| `procfs::tests::*` | 13 | backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `proc_sys` |
 | `procfs::fdinfo_tests::*` | 4 | formato `pos:`/`flags:`/`mnt_id:`/`ino:`/`Pid:`, listado dinámico, `lookup` de fd cerrado y contenido del backend |
-| `devfs::tests::*` | 15 | árbol y modos de nodos, null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, `readdir` dinámico y validación de nombres |
+| `procfs::login_node_tests::*` | 4 | `uid_map` del namespace inicial, filas de `limits`, ciclo leer/truncate/escribir de `loginuid` y `EROFS` del resto |
+| `devfs::tests::*` | 19 | árbol y modos de nodos, null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, `readdir` dinámico, validación de nombres y metadata mutable (`set_mode`/`set_owner`) |
 | `devpts::tests::*` | 4 | montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS` |
 | `char::tests::*` | 2 | tokens de mapping (retain/release por página) y validación de nombres |
 | `ext4::tests::*` | 7 | magic, geometría, offsets, extents, `mount_ro` |
-| `ext4_fs::tests::*` | 8 | adaptador de dispositivo, modos de montaje, mapeo de errores de lectura/escritura |
+| `ext4_fs::tests::*` | 15 | adaptador de dispositivo, caché de bloques del dispositivo (aciertos, read-ahead, fallback y invalidación por escritura), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, overrides persistentes, aislamiento entre montajes, `EROFS`, dispositivo sin cambios, lecturas cacheadas y coherencia de inodo/tamaño/metadatos entre handles tras `write`/`truncate` |
+| `ext4_fs::block_cache::tests::*` | 6 | aciertos y read-ahead de bloques contiguos, lecturas sub-bloque, fallback al final del dispositivo, invalidación exacta por rangos y troceo de rangos mayores |
+| `ext4_fs::inode_cache::tests::*` | 3 | slots compartidos/refrescados por inodo, visibilidad de actualizaciones con tamaño atómico y retirada al soltar el último handle |
+| `ext4_fs::meta::tests::*` | 3 | merge de modo conservando `S_IFMT`, actualizaciones parciales de metadata y aislamiento de tablas por montaje |
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
 | `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
 | `overlay::tests::*` | 39 | lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY` |
-| `sysfs::tests::*` | 19 | clases tty/block/net/input, atributos `dev`/`uevent`/`subsystem`, mapa `/sys/dev/{char,block}`, inventario y errores |
+| `sysfs::tests::*` + `sysfs::uevent::tests::*` + `sysfs::replay_tests::*` | 26 | clases tty/block/net/input, symlinks de clase y `/sys/dev/{char,block}`, atributos y los cinco tty del replay, escritura/validación de `uevent` y hook, evento canónico, `EROFS`, inodos únicos y VFS |
 | `cgroup2::tests::*` | 16 | inventario de atributos, `memory.*`/`pids.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs deduplicados, `populated` recursivo, hooks y VFS |
 | `block::tests::*` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura reenviada y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
-| **Total** | **243** | |
+| **Total** | **280** | |
 
 ## 3. Limitaciones y próximos pasos
 
@@ -61,13 +65,25 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   por proceso.
 - Sin dentry cache ni writeback; el page cache y los pins de `mmap` viven en
   `kernel`.
-- tmpfs sin cuotas globales, swap ni páginas compartidas: `cache_sharable`
-  devuelve `false` hasta que exista invalidación atómica de pins.
+- tmpfs sin cuotas globales ni swap. `cache_sharable` sigue en `false`, pero
+  `shared_writable = true` habilita la compartición de páginas en mapeos
+  `MAP_SHARED` con writeback al inodo al desmapear o en `msync`; no hay
+  seguimiento de páginas sucias ni coherencia fuerte con `write(2)`/`truncate(2)`
+  concurrentes sobre páginas pinneadas.
 - btrfs solo sonda; falta el recorrido real.
-- ext4 es read-only y sin caché; no hay escritura, journal, xattrs ni ACLs. Las
-  nuevas operaciones de `Inode`, los xattrs y los getters de metadata heredan
-  los defaults (`ENOSYS`/`EOPNOTSUPP`/`0/0/1/cero`); el kernel devuelve `EROFS`
-  en las rutas `RDONLY`.
+- ext4 escribe datos y namespace sobre dispositivos escribibles y guarda
+  `mode`/`uid`/`gid`/`atime`/`mtime` en un mapa en memoria por montaje
+  (`Ext4Fs::new` crea la tabla compartida que heredan los `Ext4Inode`); los
+  cambios no se persisten en disco y la coherencia con `ext4-ro` queda
+  pendiente. `set_mode` conserva `S_IFMT`, `set_times` trata `None` como
+  `UTIME_OMIT` y los tres setters devuelven `EROFS` si el dispositivo es de
+  solo lectura; el kernel corta antes las rutas `RDONLY` con `EROFS`. El
+  adaptador tiene caché de bloques directa de 2 MiB (512 entradas de 4 KiB,
+  read-ahead de 8 bloques/32 KiB, invalidación en `write_blocks`) y caché de
+  inodos por handles vivos (`InodeSlot` compartido con `size` atómico), sin
+  dentry cache; `write`/`truncate` actualizan el slot y notifican el page
+  cache. Sin journal, xattrs, ACLs ni `mknod`; `nlink` sigue en el default 1 y
+  `ctime` no cambia con las mutaciones de metadata (sí con `write`/`truncate`).
 - overlay funciona sobre dos `InodeRef` y soporta whiteouts, copy-up de datos/
   metadatos/xattrs, symlink, hard links, rename de ficheros y
   `chmod`/`chown`/`utimensat`; le faltan workdir transaccional, ACLs, opaque
@@ -81,6 +97,9 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   bloque del registro global se publican y retiran de inmediato, pero sin
   major/minor reales y siempre de solo lectura. `random`/`urandom` no son
   criptográficos. Los PTY reales viven en `kernel` (`pty`), no en este driver.
+  Los nodos fijos, dinámicos, de bloque y directorios implementan
+  `set_mode`/`set_owner` sobre `DeviceMeta` atómico (el tipo se conserva); el
+  resto de mutaciones sigue en solo lectura.
 - 9p es read-write desde F3.3-c: cubre create/mkdir/mknod (REG/FIFO),
   unlink/rmdir, symlink/readlink, hard links, rename (`Trenameat`), write,
   truncate, metadatos y `Tfsync`. Siguen sin soporte los xattrs, `mknod` de
@@ -89,15 +108,22 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   `Twalk` de 16 componentes, `cache_id = None` y sin page cache. El transporte
   virtio-9p legacy vive en `kernel`; no hay virtio-fs. El montaje se hace en
   `/host` al arrancar, no desde `mount(2)`.
-- Próximos pasos: ext4 RW con journal replay, integración `xpm`/`xpm-aur` y
-  virtio-fs. F3.3-a/b/c ya cerraron los nodos de bloque, el 9p RO y el 9p RW;
-  queda la deuda de servidor TCP y red externa en `kernel-tests`.
-- `sysfs` es de solo lectura: todas las mutaciones devuelven `EROFS` y el
-  driver no implementa `statfs`/`sync` dinámicos (`NotSupported`, igual que el
-  resto de drivers sintéticos). Publica `/sys/dev/{char,block}/MAJ:MIN` como
-  enlaces relativos, pero no modela `/sys/bus`, `device` ni hotplug; el
-  diagnóstico de unidades `.device` de systemd está en
-  `02-filesystems.md` §9.
+- Próximos pasos: ext4 RW con persistencia de metadata y coherencia con
+  `ext4-ro`, journal replay, dentry cache, integración `xpm`/`xpm-aur` y
+  virtio-fs.
+  F3.3-a/b/c ya cerraron los nodos de bloque, el 9p RO y el 9p RW; queda la
+  deuda de servidor TCP y red externa en `kernel-tests`.
+- `sysfs` publica un inventario sintético con `/sys/class/<class>/<device>` y
+  `/sys/dev/{char,block}/MAJ:MIN` como symlinks relativos, incluidos los cinco
+  tty del replay; solo `uevent` es escribible (`0644`, acciones validadas,
+  `truncate` no-op y hook `set_uevent_hook`), y el resto de mutaciones devuelve
+  `EROFS` o `EINVAL`. No implementa `statfs`/`sync` dinámicos
+  (`NotSupported`, igual que el resto de drivers sintéticos), no modela
+  `/sys/bus`, `device` ni hotplug, y el hook de re-emisión aún debe registrarlo
+  `kernel/src/net/uevent.rs`. El desajuste de IDs entre `statx` y
+  `/proc/self/mountinfo` ya está resuelto en `kernel/src/proc_backend.rs`; los
+  bloqueos externos restantes para `dev-ttyS0.device` (grupo netlink 2,
+  `SCM_CREDENTIALS`, unicast y login) están en `02-filesystems.md` §9.
 - cgroup2 es un árbol en memoria sin controladores reales: `memory.current`,
   `memory.peak`, `memory.stat`, `memory.events`, `pids.events` y `pids.peak`
   son constantes o contadores de laboratorio; `memory.max`/`high`/`low`/`min`,

@@ -400,3 +400,33 @@ fn oom_score_files_are_readable_and_adj_accepts_writes() {
     assert_eq!(adj.write(0, b"1001\n"), Err(KernelError::InvalidArgument));
     assert_eq!(adj.write(0, b"abc\n"), Err(KernelError::InvalidArgument));
 }
+
+#[test]
+fn proc_sys_exposes_kernel_identity_and_writable_hostname() {
+    let _lock = TEST_LOCK.lock();
+    let root = mount_ro();
+    let sys = root.lookup("sys").expect("sys");
+    assert_eq!(sys.file_type(), FileType::Dir);
+    let kernel = sys.lookup("kernel").expect("kernel");
+    let hostname = kernel.lookup("hostname").expect("hostname");
+    assert!(read_all(&hostname).ends_with(b"\n"));
+    assert_eq!(hostname.write(0, b"labhost\n"), Ok(8));
+    assert_eq!(read_all(&hostname), b"labhost\n");
+    assert_eq!(hostname.write(0, b"\n"), Err(KernelError::InvalidArgument));
+    assert_eq!(hostname.write(0, b"kavrion\n"), Ok(8));
+    let cap = kernel.lookup("cap_last_cap").expect("cap_last_cap");
+    assert_eq!(read_all(&cap), b"40\n");
+    let random = kernel.lookup("random").expect("random");
+    let boot_id = random.lookup("boot_id").expect("boot_id");
+    assert_eq!(read_all(&boot_id).len(), 37);
+    let osrelease = kernel.lookup("osrelease").expect("osrelease");
+    assert_eq!(read_all(&osrelease), b"0.1.0\n");
+    assert!(kernel.lookup("missing").is_err());
+    let fs = sys.lookup("fs").expect("fs");
+    let file_max = fs.lookup("file-max").expect("file-max");
+    assert_eq!(file_max.write(0, b"1048576\n"), Ok(8));
+    assert_eq!(
+        file_max.write(0, b"zero\n"),
+        Err(KernelError::InvalidArgument)
+    );
+}

@@ -18,7 +18,7 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
    ├── CpioFs (initramfs read-only por prefijo)
    ├── ProcFs (backend dinámico con fallback estático)
    ├── DevFs (devtmpfs con nodos char y registro de bloque)
-   ├── Ext4Fs (ext4 read-only sobre BlockDevice)
+   ├── Ext4Fs (ext4 RO/RW sobre BlockDevice; metadata mutable en memoria)
    ├── NinePFs (9P2000.L read-write sobre NinePChannel)
    ├── OverlayFs (lower RO + upper RW con whiteouts y copy-up)
    ├── Ext4 (probe)
@@ -45,12 +45,12 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 | `tmpfs` | Driver en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadata mutable, rename vía take/put y xattrs `user.*` |
 | `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
 | `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
-| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device`, inodos |
+| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device` con caché de bloques por montaje, `Ext4Inode` con caché de inodo compartida (`inode_cache.rs`) y overrides de metadata en memoria (`meta.rs`) |
 | `ninep` | Cliente 9P2000.L read-write: `NinePFs`, `NinePInode`, `NinePChannel`, fids y mensajes (`ninep/proto.rs`, `ninep/inode.rs`) |
 | `btrfs` | Superbloque, `probe`/`mount_ro` |
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
-| `procfs` | procfs read-only con backend dinámico (`ProcBackend`), `fdinfo` y fallback estático |
-| `sysfs` | Esqueleto del FS de dispositivos |
+| `procfs` | procfs con backend dinámico (`ProcBackend`), `fdinfo`, nodos de login (`loginuid`/`uid_map`/`limits`) y fallback estático |
+| `sysfs` | Árbol sintético de dispositivos con symlinks de clase, `/sys/dev`, atributos y `uevent` escribible con hook |
 | `devfs` | devtmpfs con nodos de carácter, callbacks de consola y registro global de dispositivos de bloque (`S_IFBLK`) |
 
 ### Contrato de `Inode`
@@ -58,7 +58,7 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 El trait `Inode` expone tres capas:
 
 - **Lectura y recorrido**: `ino`, `mode`, `size`, `file_type`, `lookup`,
-  `readdir`, `read`, `cache_id` y `cache_sharable`.
+  `readdir`, `read`, `cache_id`, `cache_sharable` y `shared_writable`.
 - **Metadatos**: getters `uid`, `gid`, `nlink`, `atime`, `mtime` y `ctime`.
   Los defaults son `0/0/1/{0,0}`; el kernel compone `Metadata` con ellos.
 - **Mutaciones**: `create`, `mkdir`, `mknod`, `unlink`, `rmdir`, `write`,
@@ -72,10 +72,15 @@ El trait `Inode` expone tres capas:
   sí los soporta devuelve `ENODATA`.
 
 `tmpfs` implementa las mutaciones (incluido `mknod` de `S_IFREG`/`S_IFIFO`),
-los getters y los xattrs (`user.*`); `cpio` y `ext4` conservan los defaults
-read-only; `overlay` implementa los getters, `materialize_upper`, `symlink`,
-`hard_link`, `take_child`/`put_child` y `set_mode`/`set_owner`/`set_times`/
-xattrs con copy-up, pero el rename de directorios devuelve `EXDEV`. El kernel
+los getters y los xattrs (`user.*`); `cpio` conserva los defaults read-only;
+`ext4` implementa getters sobre el `InodeSlot` cacheado (refrescado en
+`lookup` y tras `write`/`truncate`) y `set_mode`/`set_owner`/`set_times` sobre una tabla
+de overrides en memoria por montaje (`set_mode` conserva `S_IFMT`, `set_times`
+trata `None` como `UTIME_OMIT` y los setters devuelven `EROFS` si el bloque no
+es escribible), sin persistirla en disco; `overlay` implementa los getters,
+`materialize_upper`, `symlink`, `hard_link`, `take_child`/`put_child` y
+`set_mode`/`set_owner`/`set_times`/xattrs con copy-up, pero el rename de
+directorios devuelve `EXDEV`. El kernel
 traduce `NotSupported` a `ENOSYS` y corta antes con `EROFS` cuando la ruta cae
 en un montaje `RDONLY`. `NinePInode` implementa `lookup`, `readdir`, `read`,
 `create`, `mkdir`, `mknod` (REG/FIFO), `unlink`, `rmdir`, `symlink`/`readlink`,
@@ -100,17 +105,52 @@ entre montajes. `devfs`, `procfs`, `sysfs`, overlay y 9p devuelven `None`.
 `Inode::cache_sharable()` decide si un mapeo de solo lectura puede apuntar al
 frame del page cache o necesita una copia privada:
 
-| Driver | `cache_sharable` | Motivo |
-|---|---|---|
-| `CpioFs` (`CpioInode`) | `true` | initramfs inmutable; los datos son `&'static [u8]` |
-| `Ext4Fs` (`Ext4Inode`) | `true` | montaje siempre read-only |
-| `tmpfs` (`TmpInode`) | `false` (default) | mutable; invalidar exigiría desmapear pins atómicamente |
-| `ninep` (`NinePInode`) | `false` | `cache_id = None`; cada lectura/escritura vuelve al share |
-| `overlay`, `devfs`, `procfs`, `sysfs` | `false` (default) | contenido mutable o sin identidad de caché |
+| Driver | `cache_sharable` | `shared_writable` | Motivo |
+|---|---|---|---|
+| `CpioFs` (`CpioInode`) | `true` | `false` (default) | initramfs inmutable; los datos son `&'static [u8]` |
+| `Ext4Fs` (`Ext4Inode`) | `true` en RO | `false` (default) | montaje read-only para compartir; el kernel no escribe de vuelta |
+| `tmpfs` (`TmpInode`) | `false` (default) | `true` | mutable; el kernel comparte páginas y hace writeback al desmapear/`msync` |
+| `ninep` (`NinePInode`) | `false` | `false` (default) | `cache_id = None`; cada lectura/escritura vuelve al share |
+| `overlay`, `devfs`, `procfs`, `sysfs` | `false` (default) | `false` (default) | contenido mutable o sin identidad de caché |
 
-La política es compartir solo inodos inmutables. Un fallo de `cache_sharable`
-no invalida `cache_id`: el kernel puede cachear la página y aun así materializar
-una copia privada para el mapeo.
+`cache_sharable` decide la compartición de páginas en mapeos de solo lectura.
+`shared_writable` decide si un mapeo `MAP_SHARED` puede ser escribible; su
+default es `false` y el kernel rechaza `MAP_SHARED|PROT_WRITE` con `EINVAL`.
+Solo `TmpInode` devuelve `true` hoy, y mantiene `cache_sharable = false`.
+
+Para un inodo `shared_writable`, los mapeos `MAP_SHARED` (también los de solo
+lectura) fijan las páginas del page cache con `pin_page` y las mapean con PTE
+`SHARED`; los `MAP_PRIVATE` siguen usando copia privada. El kernel marca la VMA
+con `shared_dirty` si alguna vez tuvo `PROT_WRITE` y, al desmapear/`exit` o en
+`msync`, escribe cada página pinneada de vuelta con `Inode::write(offset,
+data)`, limitada al tamaño actual del inodo (no extiende el fichero). El
+writeback ocurre antes de `unpin_range` porque `write`/`truncate` de tmpfs
+llaman `notify_modified` y la invalidación salta las páginas pinneadas; tras
+soltar el pin se invalida el inodo para no dejar páginas obsoletas sin pin.
+
+Coherencia y límites de los mapeos `MAP_SHARED` escribibles:
+
+- Varios mapeos `MAP_SHARED` del mismo `(fs_id, ino)` comparten la misma página
+  física del page cache y ven las escrituras entre sí.
+- `mprotect` RO->RW sobre una VMA `MAP_SHARED` de un inodo `shared_writable`
+  conserva el pin y el PTE `SHARED` y solo cambia los bits de protección. En
+  inodos que no declaran `shared_writable`, `PROT_WRITE` sigue devolviendo
+  `EINVAL` (o privatizando una VMA privada pinned, como antes).
+- Un `write(2)` o `ftruncate(2)` concurrente actualiza los datos de tmpfs e
+  invalida el page cache saltando las páginas pinneadas: el mapeo puede seguir
+  viendo la página antigua hasta desmapear, y el writeback posterior puede
+  sobrescribir el cambio hecho por `write(2)`. No hay seguimiento de páginas
+  sucias ni bloqueo por página; el truncado sí se respeta porque el writeback
+  se recorta al tamaño actual del inodo.
+- `msync` es síncrono para `MS_SYNC` y `MS_ASYNC`, valida flags/alineación y
+  hace el writeback del rango; `MS_INVALIDATE` se acepta sin efecto porque las
+  páginas pinneadas por VMAs vivas no se pueden invalidar.
+- No hay demanda de páginas: `mmap` materializa y fija todo el rango al crear
+  la VMA o al pasar de `PROT_NONE` en `mprotect`.
+
+Un fallo de `cache_sharable` o de `shared_writable` no invalida `cache_id`: el
+kernel puede cachear la página y materializar una copia privada o rechazar la
+escritura compartida según la política.
 
 `set_modify_hook(hook)` instala un callback global que se invoca tras
 `write`/`truncate` de tmpfs y antes de eliminar un hijo con `unlink`/`rmdir`.

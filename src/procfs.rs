@@ -8,7 +8,9 @@
 //! [`set_backend`] installs the kernel implementation once during boot. If no
 //! backend is registered the same nodes serve the static fallback contents the
 //! driver used before Block 5, which keeps early boot and host tests working.
-//! Every inode is read-only and rejects mutations with `EROFS`.
+//! The tree is read-only except for the validated control files:
+//! `oom_score_adj`, `loginuid` (write and zero truncate) and the synthetic
+//! login metadata (`uid_map`, `limits`). Other mutations return `EROFS`.
 //!
 //! The backend is copied out of its lock before any method runs, so callbacks
 //! may take process, VMA, frame or VFS locks without inverting the procfs
@@ -68,6 +70,18 @@ Cached:            32768 kB\n";
 const MOUNTS: &[u8] = b"proc /proc proc ro 0 0\n";
 /// Fixed fallback `status` for the synthetic process directory.
 const STATUS: &[u8] = b"Name:\tbusybox\nPid:\t1\nUid:\t0\nGid:\t0\n";
+/// Exact `/proc/self/uid_map` text of the initial user namespace.
+const UID_MAP: &[u8] = b"         0          0 4294967295\n";
+/// Unset audit loginuid value (`(uid_t)-1`).
+const LOGINUID_UNSET: u32 = u32::MAX;
+
+/// Per-process audit loginuid written through `/proc/<pid>/loginuid`.
+///
+/// Only the most recent writer is retained: `pam_loginuid` writes the login
+/// process UID and the shell keeps the same PID across `execve`, so the
+/// common single-console session reads back the value it wrote. Unrelated
+/// PIDs keep reporting the Linux unset value.
+static LOGINUID: SpinLock<Option<(u64, u32)>> = SpinLock::new(None);
 
 /// Root inode number.
 const ROOT_INO: u64 = 1;
@@ -84,6 +98,12 @@ const PID_INO_STRIDE: u64 = 4096;
 const FD_DIR_OFFSET: u64 = 8;
 /// Offset of the `/proc/<pid>/fdinfo` directory inside the PID range.
 const FDINFO_DIR_OFFSET: u64 = 9;
+/// Offset of `/proc/<pid>/loginuid` inside the PID range.
+const LOGINUID_FILE_OFFSET: u64 = 60;
+/// Offset of `/proc/<pid>/uid_map` inside the PID range.
+const UID_MAP_FILE_OFFSET: u64 = 61;
+/// Offset of `/proc/<pid>/limits` inside the PID range.
+const LIMITS_FILE_OFFSET: u64 = 62;
 /// Offset of `/proc/<pid>/exe` inside the PID range.
 const EXE_LINK_OFFSET: u64 = 48;
 /// Base offset of `/proc/<pid>/fd/<fd>` links inside the PID range.
@@ -326,6 +346,9 @@ enum ProcessFile {
     Cgroup,
     OomScore,
     OomScoreAdj,
+    LoginUid,
+    UidMap,
+    Limits,
 }
 
 impl ProcessFile {
@@ -339,6 +362,9 @@ impl ProcessFile {
             Self::Cgroup => "cgroup",
             Self::OomScore => "oom_score",
             Self::OomScoreAdj => "oom_score_adj",
+            Self::LoginUid => "loginuid",
+            Self::UidMap => "uid_map",
+            Self::Limits => "limits",
         }
     }
     fn offset(self) -> u64 {
@@ -351,6 +377,9 @@ impl ProcessFile {
             Self::Cgroup => 6,
             Self::OomScore => 7,
             Self::OomScoreAdj => 8,
+            Self::LoginUid => LOGINUID_FILE_OFFSET,
+            Self::UidMap => UID_MAP_FILE_OFFSET,
+            Self::Limits => LIMITS_FILE_OFFSET,
         }
     }
 }
@@ -376,6 +405,7 @@ impl ProcPid {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Node {
     Root,
+    Sys(sysctl::SysNode),
     StaticFile(StaticFile),
     Process(ProcPid),
     ProcessFile { pid: ProcPid, file: ProcessFile },
@@ -390,6 +420,7 @@ impl Node {
     fn ino(self) -> u64 {
         match self {
             Self::Root => ROOT_INO,
+            Self::Sys(node) => node.ino(),
             Self::StaticFile(file) => file.ino(),
             Self::Process(pid) => pid_ino(pid.fallback()),
             Self::ProcessFile { pid, file } => pid_ino(pid.fallback()).wrapping_add(file.offset()),
@@ -407,11 +438,12 @@ impl Node {
             Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => {
                 Mode::new(ROOT_MODE)
             }
+            Self::Sys(node) => node.mode(),
             Self::StaticFile(_) | Self::FdInfoFile { .. } => Mode::new(FILE_MODE),
             Self::ProcessFile {
-                file: ProcessFile::OomScoreAdj,
+                file: ProcessFile::OomScoreAdj | ProcessFile::LoginUid,
                 ..
-            } => Mode::new(0o100644),
+            } => Mode::new(S_IFREG | 0o644),
             Self::ProcessFile { .. } => Mode::new(FILE_MODE),
             Self::FdLink { .. } | Self::ExeLink(_) => Mode::new(LINK_MODE),
         }
@@ -419,6 +451,9 @@ impl Node {
     fn size(self) -> u64 {
         match self {
             Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => 0,
+            Self::Sys(node) => node
+                .content()
+                .map_or(0, |data| u64::try_from(data.len()).unwrap_or(u64::MAX)),
             Self::StaticFile(file) => file.content().len() as u64,
             Self::ProcessFile { pid, file } => process_content(pid, file)
                 .map_or(0, |data| u64::try_from(data.len()).unwrap_or(u64::MAX)),
@@ -439,6 +474,10 @@ impl Node {
             Self::Process(pid) => process_lookup(pid, name),
             Self::FdDir(pid) => fd_lookup(pid, name),
             Self::FdInfoDir(pid) => fdinfo_lookup(pid, name),
+            Self::Sys(node) => node
+                .lookup(name)
+                .map(|child| wrap(Node::Sys(child)))
+                .ok_or(KernelError::NotFound),
             Self::StaticFile(_)
             | Self::ProcessFile { .. }
             | Self::FdLink { .. }
@@ -452,6 +491,7 @@ impl Node {
             Self::Process(pid) => process_entries(pid),
             Self::FdDir(pid) => fd_entries(pid),
             Self::FdInfoDir(pid) => fdinfo_entries(pid),
+            Self::Sys(node) => node.entries(),
             Self::StaticFile(_)
             | Self::ProcessFile { .. }
             | Self::FdLink { .. }
@@ -461,6 +501,7 @@ impl Node {
     }
     fn read(self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
         let data = match self {
+            Self::Sys(node) => return node.read(offset, buf),
             Self::StaticFile(file) => file.content(),
             Self::ProcessFile { pid, file } => {
                 process_content(pid, file).ok_or(KernelError::NotFound)?
@@ -480,6 +521,7 @@ impl Node {
 
     fn write(self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
         match self {
+            Self::Sys(node) => node.write(data),
             Self::ProcessFile {
                 file: ProcessFile::OomScoreAdj,
                 ..
@@ -493,6 +535,13 @@ impl Node {
                 if !(-1000..=1000).contains(&value) {
                     return Err(KernelError::InvalidArgument);
                 }
+                Ok(data.len())
+            }
+            Self::ProcessFile {
+                pid,
+                file: ProcessFile::LoginUid,
+            } => {
+                write_loginuid(pid.fallback(), data)?;
                 Ok(data.len())
             }
             _ => Err(KernelError::Abi(Errno::EROFS)),
@@ -556,8 +605,17 @@ impl Inode for ProcNode {
     fn write(&self, offset: u64, data: &[u8]) -> KernelResult<usize> {
         self.node.write(offset, data)
     }
-    fn truncate(&self, _size: u64) -> KernelResult<()> {
-        Err(KernelError::Abi(Errno::EROFS))
+    fn truncate(&self, size: u64) -> KernelResult<()> {
+        match self.node {
+            Node::ProcessFile {
+                pid,
+                file: ProcessFile::LoginUid,
+            } if size == 0 => {
+                clear_loginuid(pid.fallback());
+                Ok(())
+            }
+            _ => Err(KernelError::Abi(Errno::EROFS)),
+        }
     }
 }
 fn root_lookup(name: &str) -> KernelResult<InodeRef> {
@@ -566,6 +624,9 @@ fn root_lookup(name: &str) -> KernelResult<InodeRef> {
     }
     if name == "self" {
         return Ok(wrap(Node::Process(ProcPid::SelfRef)));
+    }
+    if name == "sys" {
+        return Ok(wrap(Node::Sys(sysctl::SysNode::Root)));
     }
     if let Some(file) = StaticFile::from_name(name) {
         return Ok(wrap(Node::StaticFile(file)));
@@ -596,6 +657,11 @@ fn root_entries() -> Vec<DirEntry> {
     entries.push(DirEntry::new(
         String::from("self"),
         Ino::new(self_ino),
+        FileType::Dir,
+    ));
+    entries.push(DirEntry::new(
+        String::from("sys"),
+        Ino::new(sysctl::SysNode::Root.ino()),
         FileType::Dir,
     ));
     match backend() {
@@ -664,6 +730,18 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
                     pid,
                     file: ProcessFile::OomScoreAdj,
                 },
+                "loginuid" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::LoginUid,
+                },
+                "uid_map" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::UidMap,
+                },
+                "limits" => Node::ProcessFile {
+                    pid,
+                    file: ProcessFile::Limits,
+                },
                 "exe" => Node::ExeLink(pid),
                 "fd" => Node::FdDir(pid),
                 "fdinfo" => Node::FdInfoDir(pid),
@@ -682,6 +760,9 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
                 "cgroup" => ProcessFile::Cgroup,
                 "oom_score" => ProcessFile::OomScore,
                 "oom_score_adj" => ProcessFile::OomScoreAdj,
+                "loginuid" => ProcessFile::LoginUid,
+                "uid_map" => ProcessFile::UidMap,
+                "limits" => ProcessFile::Limits,
                 _ => return Err(KernelError::NotFound),
             };
             Ok(wrap(Node::ProcessFile { pid, file }))
@@ -711,6 +792,9 @@ fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
             ProcessFile::Cgroup,
             ProcessFile::OomScore,
             ProcessFile::OomScoreAdj,
+            ProcessFile::LoginUid,
+            ProcessFile::UidMap,
+            ProcessFile::Limits,
         ]
     } else {
         &[
@@ -720,6 +804,9 @@ fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
             ProcessFile::Cgroup,
             ProcessFile::OomScore,
             ProcessFile::OomScoreAdj,
+            ProcessFile::LoginUid,
+            ProcessFile::UidMap,
+            ProcessFile::Limits,
         ]
     };
     for file in files {
@@ -873,6 +960,14 @@ fn process_exists(pid: u64) -> bool {
     }
 }
 fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
+    // Login/session metadata is synthetic and does not depend on a live
+    // `ProcProcess` snapshot, so it works with or without a backend.
+    match file {
+        ProcessFile::LoginUid => return Some(loginuid_bytes(pid.fallback())),
+        ProcessFile::UidMap => return Some(UID_MAP.to_vec()),
+        ProcessFile::Limits => return Some(limits_text()),
+        _ => {}
+    }
     let Some(backend) = backend() else {
         return match file {
             ProcessFile::Status => Some(STATUS.to_vec()),
@@ -880,6 +975,9 @@ fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
             ProcessFile::Mountinfo => Some(MOUNTINFO.to_vec()),
             ProcessFile::Cgroup => Some(CGROUP.to_vec()),
             ProcessFile::OomScore | ProcessFile::OomScoreAdj => Some(b"0\n".to_vec()),
+            ProcessFile::LoginUid => Some(loginuid_bytes(pid.fallback())),
+            ProcessFile::UidMap => Some(UID_MAP.to_vec()),
+            ProcessFile::Limits => Some(limits_text()),
             ProcessFile::Stat | ProcessFile::Maps => None,
         };
     };
@@ -893,6 +991,9 @@ fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
         ProcessFile::Mountinfo => backend.mountinfo(),
         ProcessFile::Cgroup => backend.cgroup(),
         ProcessFile::OomScore | ProcessFile::OomScoreAdj => b"0\n".to_vec(),
+        ProcessFile::LoginUid => loginuid_bytes(pid),
+        ProcessFile::UidMap => UID_MAP.to_vec(),
+        ProcessFile::Limits => limits_text(),
     })
 }
 fn link_content(pid: ProcPid, name: &str) -> Option<Vec<u8>> {
@@ -1005,6 +1106,88 @@ fn state_letter(state: u8) -> u8 {
         _ => b'?',
     }
 }
+/// Current audit loginuid of `pid`, or the Linux unset value.
+fn loginuid_value(pid: u64) -> u32 {
+    match *LOGINUID.lock() {
+        Some((stored_pid, uid)) if stored_pid == pid => uid,
+        _ => LOGINUID_UNSET,
+    }
+}
+
+/// Format `/proc/<pid>/loginuid` without a trailing newline, as Linux does.
+fn loginuid_bytes(pid: u64) -> Vec<u8> {
+    format!("{}", loginuid_value(pid)).into_bytes()
+}
+
+/// Validate and store a `/proc/<pid>/loginuid` write.
+///
+/// `pam_loginuid` writes the account UID in decimal (`%lu`) after truncating
+/// the file; `-1` or `4294967295` reset the value to unset. Whitespace is
+/// accepted so shell `echo <uid> > loginuid` behaves the same.
+fn write_loginuid(pid: u64, data: &[u8]) -> KernelResult<()> {
+    let text = core::str::from_utf8(data)
+        .map_err(|_| KernelError::InvalidArgument)?
+        .trim();
+    let value = if text == "-1" || text == "4294967295" {
+        LOGINUID_UNSET
+    } else {
+        text.parse::<u32>()
+            .map_err(|_| KernelError::InvalidArgument)?
+    };
+    let mut state = LOGINUID.lock();
+    if value == LOGINUID_UNSET {
+        if let Some((stored_pid, _)) = *state
+            && stored_pid == pid
+        {
+            *state = None;
+        }
+    } else {
+        *state = Some((pid, value));
+    }
+    Ok(())
+}
+
+/// Forget `pid`'s loginuid when `ftruncate(..., 0)` resets the proc file.
+fn clear_loginuid(pid: u64) {
+    let mut state = LOGINUID.lock();
+    if let Some((stored_pid, _)) = *state
+        && stored_pid == pid
+    {
+        *state = None;
+    }
+}
+
+/// Rows of `/proc/<pid>/limits`, matching the kernel's `rlimit_for` table.
+const LIMIT_ROWS: [(&str, &str, &str, &str); 16] = [
+    ("Max cpu time", "0", "0", "seconds"),
+    ("Max file size", "0", "0", "bytes"),
+    ("Max data size", "unlimited", "unlimited", "bytes"),
+    ("Max stack size", "8388608", "8388608", "bytes"),
+    ("Max core file size", "0", "0", "bytes"),
+    ("Max resident set", "0", "0", "bytes"),
+    ("Max processes", "unlimited", "unlimited", "processes"),
+    ("Max open files", "512", "512", "files"),
+    ("Max locked memory", "0", "0", "bytes"),
+    ("Max address space", "unlimited", "unlimited", "bytes"),
+    ("Max file locks", "0", "0", "locks"),
+    ("Max pending signals", "0", "0", "signals"),
+    ("Max msgqueue size", "0", "0", "bytes"),
+    ("Max nice priority", "0", "0", ""),
+    ("Max realtime priority", "0", "0", ""),
+    ("Max realtime timeout", "0", "0", "us"),
+];
+
+/// Text for `/proc/<pid>/limits`.
+fn limits_text() -> Vec<u8> {
+    let mut text = String::from(
+        "Limit                     Soft Limit           Hard Limit           Units     \n",
+    );
+    for (name, soft, hard, units) in LIMIT_ROWS {
+        text.push_str(&format!("{name:<26}{soft:<21}{hard:<21}{units:<10}\n"));
+    }
+    text.into_bytes()
+}
+
 fn state_word(letter: u8) -> &'static str {
     match letter {
         b'R' => "running",
@@ -1042,6 +1225,7 @@ fn comm(process: &ProcProcess) -> String {
     name
 }
 
+mod sysctl;
 #[cfg(test)]
 mod tests;
 
@@ -1194,5 +1378,103 @@ mod fdinfo_tests {
         );
         assert_eq!(fdinfo_content_with(&MOCK, ProcPid::Fixed(7), 9), None);
         assert_eq!(fdinfo_content_with(&MOCK, ProcPid::Fixed(8), 3), None);
+    }
+}
+
+#[cfg(test)]
+mod login_node_tests {
+    use super::*;
+
+    fn read_all(node: Node) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        loop {
+            let mut chunk = [0u8; 32];
+            let read = node.read(offset, &mut chunk).expect("read");
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            offset += read as u64;
+        }
+        bytes
+    }
+
+    fn process_node(pid: u64, file: ProcessFile) -> Node {
+        Node::ProcessFile {
+            pid: ProcPid::Fixed(pid),
+            file,
+        }
+    }
+
+    fn inode(node: Node) -> ProcNode {
+        ProcNode { node }
+    }
+
+    #[test]
+    fn uid_map_matches_initial_namespace_layout() {
+        let node = process_node(9001, ProcessFile::UidMap);
+        assert_eq!(node.mode(), Mode::new(S_IFREG | 0o444));
+        assert_eq!(node.size(), 33);
+        let content = read_all(node);
+        assert_eq!(content, UID_MAP);
+        assert_eq!(content, b"         0          0 4294967295\n");
+        assert_eq!(
+            node.write(0, b"x").unwrap_err(),
+            KernelError::Abi(Errno::EROFS)
+        );
+    }
+
+    #[test]
+    fn limits_match_the_kernel_rlimit_table() {
+        let node = process_node(9002, ProcessFile::Limits);
+        assert_eq!(node.mode(), Mode::new(S_IFREG | 0o444));
+        let text = String::from_utf8(read_all(node)).expect("utf-8 limits");
+        assert!(text.starts_with("Limit "));
+        assert!(text.contains("Max open files"));
+        assert!(text.contains("512"));
+        assert!(text.contains("Max stack size"));
+        assert!(text.contains("8388608"));
+        assert!(text.contains("Max processes"));
+        assert!(text.len() > 512);
+    }
+
+    #[test]
+    fn loginuid_accepts_the_pam_read_truncate_write_sequence() {
+        let pid = 9010;
+        let node = process_node(pid, ProcessFile::LoginUid);
+        assert_eq!(node.mode(), Mode::new(S_IFREG | 0o644));
+        assert_eq!(read_all(node), b"4294967295");
+        assert_eq!(inode(node).truncate(0), Ok(()));
+        assert_eq!(node.write(0, b"0"), Ok(1));
+        assert_eq!(read_all(node), b"0");
+        assert_eq!(node.write(0, b"1000\n"), Ok(5));
+        assert_eq!(read_all(node), b"1000");
+        // Another PID still reports the unset value.
+        assert_eq!(
+            read_all(process_node(pid + 1, ProcessFile::LoginUid)),
+            b"4294967295"
+        );
+        assert_eq!(
+            node.write(0, b"not-a-uid").unwrap_err(),
+            KernelError::InvalidArgument
+        );
+        assert_eq!(node.write(0, b"-1"), Ok(2));
+        assert_eq!(read_all(node), b"4294967295");
+        assert_eq!(inode(node).truncate(1), Err(KernelError::Abi(Errno::EROFS)));
+    }
+
+    #[test]
+    fn other_process_files_remain_read_only() {
+        let node = process_node(9020, ProcessFile::UidMap);
+        assert_eq!(
+            inode(node).truncate(0).unwrap_err(),
+            KernelError::Abi(Errno::EROFS)
+        );
+        let version = Node::StaticFile(StaticFile::Version);
+        assert_eq!(
+            version.write(0, b"x").unwrap_err(),
+            KernelError::Abi(Errno::EROFS)
+        );
     }
 }

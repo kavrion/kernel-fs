@@ -3,7 +3,7 @@
 Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md).
 
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
-  política `cache_sharable`: implementados; la suite de host suma 243 tests.
+  política `cache_sharable`/`shared_writable`: implementados; la suite de host suma 280 tests.
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -38,12 +38,14 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `set_times` y `Tfsync` en `NinePFs::sync`; los xattrs siguen en
   `NotSupported`. `cache_id` es `None`, `filesystem_id` es el `fs_id` del
   cliente y `msize` máximo 8192.
-- procfs: árbol read-only con backend dinámico opcional (`ProcBackend`) y
-  fallback estático; expone `uptime`, `meminfo`, `mounts`, `/proc/<pid>`,
-  `/proc/self`, `/proc/<pid>/fd` y `/proc/<pid>/fdinfo/<fd>` (contenido
-  `pos:`, `flags:`, `mnt_id:`, `ino:` y `Pid:` para pidfds), y sin backend
-  mantiene el contenido fijo anterior. `MountPoint::id` da identidad estable
-  a cada montaje para `statx` y `fdinfo`.
+- procfs: árbol de solo lectura salvo ficheros de control con backend dinámico
+  opcional (`ProcBackend`) y fallback estático; expone `uptime`, `meminfo`,
+  `mounts`, `/proc/<pid>`, `/proc/self`, `/proc/<pid>/fd`,
+  `/proc/<pid>/fdinfo/<fd>` (contenido `pos:`, `flags:`, `mnt_id:`, `ino:` y
+  `Pid:` para pidfds), `oom_score`/`oom_score_adj`, `loginuid` (escritura y
+  truncate), `uid_map` y `limits`; sin backend mantiene el contenido fijo
+  anterior. `MountPoint::id` da identidad estable a cada montaje para `statx` y
+  `fdinfo`.
 - devtmpfs: árbol estático de nodos de carácter más los dispositivos de bloque
   y los nodos de carácter dinámicos de sus registros globales. No hay hotplug
   ni `uevent`, pero registrar o retirar un bloque o un carácter cambia
@@ -53,16 +55,35 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   crean/retiran con el último hijo. `random`/`urandom` usan xorshift64* (no son
   CSPRNG); `console`/`tty` dependen de callbacks instalados por el kernel y
   devuelven `ENXIO` si faltan. `full` responde `ENOSPC` en escritura. Los nodos
-  de bloque no tienen major/minor reales y solo permiten lectura.
+  de bloque no tienen major/minor reales y solo permiten lectura. Los nodos
+  fijos, dinámicos, de bloque y directorios guardan `mode`/`uid`/`gid` en un
+  `DeviceMeta` atómico e implementan `set_mode`/`set_owner` (los bits de tipo
+  se conservan y la metadata de caracteres se limpia al retirar el nodo), lo
+  que desbloquea `fchown`/`fchmod` de `agetty`/`login` sobre `/dev/ttyS0`.
 - ext4: recorrido y mutación reales mediante `libs/ext4-ro`; `Ext4Fs::new`
   valida superbloque/descriptores y expone raíz (`ino` 2), `lookup`,
   `readdir`, `read`, `write`, creación de ficheros/directorios/symlinks,
   hardlinks, rename, unlink/rmdir y truncate. Montado por el kernel en `/mnt`
   (ver `kernel`); el arranque usa `RDONLY` y el RW se pide explícitamente.
-  Sin journal/replay, htree, xattrs ni page cache; un solo dispositivo por
-  montaje. `flush` es no-op en el driver legacy. El overlay es un driver
-  aparte (`overlay.rs` y sus módulos) que compone dos árboles ya resueltos, no
-  una capa de ext4.
+  El adaptador (`ext4_fs.rs`, `ext4_fs/device.rs`, `ext4_fs/inode.rs`) tiene
+  caché de bloques por montaje (`ext4_fs/block_cache.rs`, directa de 512
+  entradas de 4 KiB, read-ahead de 32 KiB, invalidación por `write_blocks`) y
+  caché de inodos por handles vivos (`ext4_fs/inode_cache.rs`, `InodeSlot`
+  compartido con `size` atómico, refrescado en `lookup` y tras
+  `write`/`truncate`). Las lecturas regulares por descriptor pasan por el page
+  cache read-through de `kernel` (invalidado con `notify_modified`).
+  Los metadatos mutables (`set_mode`/`set_owner`/`set_times`, además de los
+  getters `uid`/`gid`/`atime`/`mtime`/`ctime`) se guardan en una tabla
+  compartida en memoria por montaje (`ext4_fs/meta.rs`), clave por inodo: los
+  overrides sobreviven a nuevos `lookup`/`stat` del mismo inodo y desaparecen al
+  crear otro `Ext4Fs`; `set_mode` conserva `S_IFMT` y los setters devuelven
+  `EROFS` si el dispositivo no es escribible. Los cambios no se persisten en
+  disco (el rootfs Arch del laboratorio es RW pero el driver subyacente
+  `ext4-ro` no tiene mutación de metadata de inodo) y la coherencia con
+  `ext4-ro` queda pendiente. Sin journal/replay, htree, xattrs ni dentry cache;
+  un solo dispositivo por montaje. `flush` es no-op en el driver legacy. El
+  overlay es un driver aparte (`overlay.rs` y sus módulos) que compone dos
+  árboles ya resueltos, no una capa de ext4.
 - btrfs: superbloque y sonda; árboles chunk/root/extent pendientes.
 - overlay: funcional read/write sobre dos `InodeRef` (lower RO + upper RW) con
   whiteouts `.wh.<name>` y copy-up de ficheros; crea los directorios upper que
@@ -74,14 +95,25 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   redirect_dir ni workdir real. La implementación se reparte entre
   `overlay.rs`, `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. El
   prefijo `.wh.` queda reservado en upper.
-- sysfs: árbol de solo lectura con `/sys/class/{tty,block,net,input}`,
-  `/sys/devices/virtual/...` y el mapa inverso `/sys/dev/{char,block}/MAJ:MIN`
-  (enlace relativo al directorio canónico); cada nodo publica `dev`, `uevent` y
-  `subsystem` (más `size`/`ifindex`/`type`/`address` según la clase). El
-  inventario de block sale de devfs y `eth0`/`event0` son fijos de laboratorio.
-  `/sys/dev/char/4:64` existe para que libudev resuelva `/dev/ttyS0` y
-  `udevadm info`; la causa del `dev-ttyS0.device` unsupported y el cambio de
-  montaje necesario están en `tecnica/02-filesystems.md` §9.
+- sysfs: árbol sintético con `/sys/class/{tty,block,net,input}/<device>` como
+  symlinks relativos a `/sys/devices/virtual/<class>/<device>` y el mapa
+  inverso `/sys/dev/{char,block}/MAJ:MIN`. Cada dispositivo publica `dev`,
+  `uevent` y `subsystem` (más `size`/`ifindex`/`type`/`address` según la clase);
+  `size` de bloque queda visible también a través del symlink de clase. `uevent`
+  es `0644`: valida acciones/UUID/argumentos, acepta `truncate` y llama al hook
+  `set_uevent_hook` con `Uevent { action, devpath, subsystem, devname, major,
+  minor, uuid }`; el resto de mutaciones devuelve `EROFS`. El inventario de
+  block sale de devfs y `eth0`/`event0` son fijos de laboratorio; la clase
+  `tty` cubre los cinco nodos del replay (`console`, `ptmx`, `tty`, `tty1`,
+  `ttyS0`), con DEVPATH canónico `/devices/virtual/tty/<name>`. `/sys/dev` y
+  los symlinks de clase usan destinos relativos para que libudev canonicalice
+  igual la enumeración y el replay netlink; `ttyS0` virtual no publica `device`
+  ni `driver`, como en Linux. El montaje RW de `/sys` y `statx` con
+  `STATX_ATTR_MOUNT_ROOT` viven en `kernel`; faltan el registro del hook en
+  `kernel/src/net/uevent.rs`, el grupo netlink 2, `SCM_CREDENTIALS` y el resto
+  del login (ver `tecnica/02-filesystems.md` §9). El kernel ya publica en
+  `/proc/self/mountinfo` el mismo `MountPoint::id()` que usa `statx`, por lo
+  que `dev_is_devtmpfs()` queda alineado fuera de este crate.
 - cgroup2: árbol en memoria con `mkdir`/`rmdir`, `cgroup.procs`/`threads`
   validados contra la tabla de procesos y `subtree_control` estilo systemd;
   `chmod`/`chown`/`utimensat` y `O_TRUNC` se aceptan como en kernfs. Expone
@@ -95,13 +127,15 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   y `cgroup.events:populated` (recursivo en nodos no raíz; la raíz conserva
   `2`); no hay notificación de salida y las entradas viven hasta el `rmdir`.
 - El page cache y sus pins viven en `kernel`; este crate solo expone
-  `cache_id` y `cache_sharable`. Sin dentry cache ni resolución de symlinks en
+  `cache_id`, `cache_sharable` y `shared_writable`. Sin dentry cache ni resolución de symlinks en
   el path walk (`MAX_SYMLINKS` reservado) y sin permisos por proceso todavía.
   Los xattrs existen en tmpfs y overlay (el overlay depende del backing);
-  `dirfd`, `flock` y los locks POSIX se implementan en `kernel` sobre este
-  contrato. `readlink` lo compone el kernel leyendo el payload del inodo. tmpfs
-  aún no comparte páginas: invalidar un pin exigiría desmapear las VMAs que lo
-  usan. 9p tampoco comparte: `NinePInode` devuelve `cache_id = None` y
+  `dirfd`, `flock` y la validación de locks POSIX se implementan en `kernel`
+  sobre este contrato. `readlink` lo compone el kernel leyendo el payload del
+  inodo. tmpfs comparte páginas en mapeos `MAP_SHARED` vía
+  `shared_writable = true` (con writeback al inodo y límites de coherencia
+  descritos en `kernel`), pero conserva `cache_sharable = false`.
+  9p tampoco comparte: `NinePInode` devuelve `cache_id = None` y
   `cache_sharable = false`, así que cada lectura/escritura vuelve al share; cada
   operación abre un fid temporal y los wrappers anteriores a un rename quedan
   obsoletos.

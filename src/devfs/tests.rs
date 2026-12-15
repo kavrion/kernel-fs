@@ -581,3 +581,92 @@ fn char_registry_directories_report_the_root_as_parent() {
     assert_eq!(parent, Ino::new(ROOT_INO));
     reset_char_devices();
 }
+
+#[test]
+fn fixed_tty_nodes_accept_metadata_updates_and_preserve_type() {
+    let _guard = TEST_LOCK.lock();
+    let root = mounted();
+    let tty = root.lookup("ttyS0").unwrap();
+    assert_eq!(tty.mode().get(), S_IFCHR | 0o600);
+    assert_eq!((tty.uid(), tty.gid()), (0, 0));
+
+    // agetty/login do fchown(tty, 0, tty_gid) and fchmod(tty, 0600).
+    assert_eq!(tty.set_owner(0, 5), Ok(()));
+    assert_eq!(tty.set_mode(Mode::new(0o620)), Ok(()));
+    let again = root.lookup("ttyS0").unwrap();
+    assert_eq!(again.mode().get(), S_IFCHR | 0o620);
+    assert_eq!((again.uid(), again.gid()), (0, 5));
+
+    // Passing file-type bits to set_mode must not turn the node into a file.
+    assert_eq!(again.set_mode(Mode::new(S_IFREG | 0o644)), Ok(()));
+    assert_eq!(again.mode().get(), S_IFCHR | 0o644);
+    assert_eq!(again.file_type(), FileType::CharDevice);
+
+    // Sibling nodes keep their own metadata.
+    let tty1 = root.lookup("tty1").unwrap();
+    assert_eq!(tty1.mode().get(), S_IFCHR | 0o600);
+    assert_eq!((tty1.uid(), tty1.gid()), (0, 0));
+}
+
+#[test]
+fn directories_accept_metadata_updates_and_preserve_directory_type() {
+    let _guard = TEST_LOCK.lock();
+    let root = mounted();
+    assert_eq!(root.set_owner(1, 2), Ok(()));
+    assert_eq!(root.set_mode(Mode::new(S_IFBLK | 0o750)), Ok(()));
+    assert_eq!(root.mode().get(), S_IFDIR | 0o750);
+    assert_eq!((root.uid(), root.gid()), (1, 2));
+    assert_eq!(root.file_type(), FileType::Dir);
+
+    let pts = root.lookup("pts").unwrap();
+    assert_eq!(pts.set_owner(3, 4), Ok(()));
+    assert_eq!(pts.set_mode(Mode::new(0o711)), Ok(()));
+    assert_eq!(pts.mode().get(), S_IFDIR | 0o711);
+    assert_eq!((pts.uid(), pts.gid()), (3, 4));
+
+    let shm = root.lookup("shm").unwrap();
+    assert_eq!(shm.mode().get(), S_IFDIR | 0o1777);
+}
+
+#[test]
+fn block_inode_metadata_persists_across_lookups() {
+    let _guard = TEST_LOCK.lock();
+    reset_block_devices();
+    register_block_device("vda", pattern_device(1), SECTOR_SIZE, true).unwrap();
+    let root = mounted();
+    let first = root.lookup("vda").unwrap();
+    assert_eq!(first.mode().get(), S_IFBLK | 0o660);
+    assert_eq!(first.set_owner(10, 20), Ok(()));
+    assert_eq!(first.set_mode(Mode::new(S_IFCHR | 0o640)), Ok(()));
+
+    let second = root.lookup("vda").unwrap();
+    assert_eq!(second.mode().get(), S_IFBLK | 0o640);
+    assert_eq!((second.uid(), second.gid()), (10, 20));
+    assert_eq!(second.file_type(), FileType::BlockDevice);
+    reset_block_devices();
+}
+
+#[test]
+fn char_inode_and_directory_metadata_persist_across_lookups() {
+    let _guard = TEST_LOCK.lock();
+    reset_char_devices();
+    register_char_device("dri/card0", 226, 0, MockChar::new() as Arc<dyn CharDevice>).unwrap();
+    let root = mounted();
+
+    let card = root.lookup("dri").unwrap().lookup("card0").unwrap();
+    assert_eq!(card.set_owner(7, 8), Ok(()));
+    assert_eq!(card.set_mode(Mode::new(S_IFBLK | 0o660)), Ok(()));
+    let card_again = root.lookup("dri").unwrap().lookup("card0").unwrap();
+    assert_eq!(card_again.mode().get(), S_IFCHR | 0o660);
+    assert_eq!((card_again.uid(), card_again.gid()), (7, 8));
+
+    let dri = root.lookup("dri").unwrap();
+    assert_eq!(dri.set_owner(5, 6), Ok(()));
+    assert_eq!(dri.set_mode(Mode::new(0o700)), Ok(()));
+    let dri_again = root.lookup("dri").unwrap();
+    assert_eq!(dri_again.mode().get(), S_IFDIR | 0o700);
+    assert_eq!((dri_again.uid(), dri_again.gid()), (5, 6));
+
+    unregister_char_device("dri/card0").unwrap();
+    reset_char_devices();
+}

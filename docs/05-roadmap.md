@@ -8,23 +8,36 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
    `kernel`.
 2. Permisos POSIX reales (`umask`, comprobación de uid/gid) y `setattr`
    completo; los campos ya se guardan y reportan en tmpfs.
-3. Dentry cache y caché de inodos/extents para ext4; hoy cada lectura relee
-   metadatos.
-4. Compartición de páginas en tmpfs cuando exista invalidación atómica de pins;
-   hoy solo los inodos inmutables son `cache_sharable`.
+3. Dentry cache para ext4; la caché de bloques de 4 KiB con read-ahead y la
+   caché de inodos por handles vivos ya están implementadas y las lecturas
+   normales por descriptor usan el page cache read-through de `kernel`.
+4. Compartición de páginas en tmpfs: los mapeos `MAP_SHARED` (RO y RW) ya
+   comparten páginas pinneadas y hacen writeback al desmapear/`msync` mediante
+   `shared_writable = true`; faltan seguimiento de páginas sucias y coherencia
+   con `write(2)` concurrente, y `cache_sharable` sigue solo para inmutables.
 5. btrfs RO: chunk tree, root tree y resolución de subvolúmenes `@`/`@home`.
 6. overlay: workdir transaccional, ACLs, opaque dirs, redirect_dir y rename de
    directorios; la unificación de alias lower no copiados también queda
    pendiente. Hoy cubre whiteouts, copy-up de datos/metadatos/xattrs, symlinks,
    hard links y rename de ficheros.
 7. procfs: ya cubre `uptime`, `meminfo`, `mounts`, `/proc/<pid>` reales,
-   `fd`, `fdinfo` y `self`; faltan `/proc/<pid>/fd/N` con ruta real (hoy
-   `file:[N]`), `sysconf`/`sysinfo` e `inotify` nativos. Falta conectar sysfs
-   al modelo de dispositivos.
+   `fd`, `fdinfo`, `self`, `loginuid`, `uid_map` y `limits` de login; faltan
+   `/proc/<pid>/fd/N` con ruta real (hoy `file:[N]`),
+   `/proc/sys/kernel/random/boot_id`, `sysconf`/`sysinfo` e `inotify` nativos.
+   El kernel ya alinea el primer campo de `/proc/self/mountinfo` con
+   `statx(STX_MNT_ID)`. En sysfs faltan el registro del hook
+   `set_uevent_hook` en `kernel/src/net/uevent.rs`, el inventario
+   dinámico/hotplug y el modelo real de dispositivos; `/sys/dev`, los symlinks
+   de clase, los cinco tty del replay y la escritura de `uevent` ya están en
+   kernel-fs.
 8. devtmpfs con hotplug real: eventos, registro de drivers y
    creación/eliminación de nodos en caliente; los nodos de bloque ya existen y
-   son de solo lectura.
-9. ext4 RW sin journal ya existe (ADR-0019); faltan journal/replay,
+   son de solo lectura. La metadata mutable (`set_mode`/`set_owner` con
+   `DeviceMeta` atómico en nodos fijos, dinámicos, de bloque y directorios) ya
+   está cubierta para `agetty`/`login`.
+9. ext4 RW sin journal ya existe (ADR-0019) y sus metadatos mutables se
+   guardan en memoria por montaje (`set_mode`/`set_owner`/`set_times`); faltan
+   persistir esos cambios en disco con coherencia con `ext4-ro`, journal/replay,
    consistencia ante power-cut y htree. 9p ya es read-write (F3.3-c), pero
    siguen faltando sus xattrs y `mknod` de char/block/socket.
 10. Integración `xpm`/`xpm-aur` sobre la escritura real y, más adelante,

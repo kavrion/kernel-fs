@@ -170,6 +170,16 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Whether `MAP_SHARED` writable mappings are allowed on this inode.
+    ///
+    /// Filesystems that keep regular-file data addressable through their
+    /// `cache_id` and accept writeback of pinned page-cache pages on unmap and
+    /// `msync` return `true`; `tmpfs` opts in. The default preserves `EINVAL`
+    /// for writable shared file mappings of other inodes.
+    fn shared_writable(&self) -> bool {
+        false
+    }
+
     /// Dynamic character device backing this node, if any.
     ///
     /// devtmpfs returns the registered [`crate::char::CharDevice`] for a
