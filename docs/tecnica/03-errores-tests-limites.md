@@ -20,7 +20,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `procfs::tests::*` | 13 | backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `proc_sys` |
 | `procfs::fdinfo_tests::*` | 4 | formato `pos:`/`flags:`/`mnt_id:`/`ino:`/`Pid:`, listado dinámico, `lookup` de fd cerrado y contenido del backend |
 | `procfs::login_node_tests::*` | 4 | `uid_map` del namespace inicial, filas de `limits`, ciclo leer/truncate/escribir de `loginuid` y `EROFS` del resto |
-| `devfs::tests::*` | 19 | árbol y modos de nodos, null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, `readdir` dinámico, validación de nombres y metadata mutable (`set_mode`/`set_owner`) |
+| `devfs::tests::*` + `devfs::tests::symlink::*` | 26 | árbol y modos de nodos, null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, `readdir` dinámico, validación de nombres y metadata mutable (`set_mode`/`set_owner`); 7 tests de symlinks (creación, payload, metadatos, follow/nofollow y cadenas en VFS, duplicados y colisiones en ambos sentidos, nombres/targets inválidos, poda en directorios dinámicos, `unlink`/`rmdir` y reset) |
 | `devpts::tests::*` | 4 | montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS` |
 | `char::tests::*` | 2 | tokens de mapping (retain/release por página) y validación de nombres |
 | `ext4::tests::*` | 7 | magic, geometría, offsets, extents, `mount_ro` |
@@ -35,7 +35,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `cgroup2::tests::*` | 16 | inventario de atributos, `memory.*`/`pids.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs deduplicados, `populated` recursivo, hooks y VFS |
 | `block::tests::*` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura reenviada y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
-| **Total** | **280** | |
+| **Total** | **287** | |
 
 ## 3. Limitaciones y próximos pasos
 
@@ -44,9 +44,11 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   bind y `MNT_DETACH` viven en `Vfs`; las opciones `data` de `mount(2)` se
   copian en el crate `kernel` y todavía no se aplican (`tmpfs` acepta
   `mode=`/`size=` pero no las usa).
-- Sin resolución de symlinks en el path walk ni `openat2`; `MAX_SYMLINKS` (40)
-  queda reservado. `tmpfs` crea symlinks, `readlink` lo compone el kernel y
-  `lookup`/`walk_mount` devuelven el inodo del enlace sin seguirlo.
+- Sin `openat2`; el path walk del VFS sí resuelve symlinks con
+  `MAX_SYMLINKS` (40) y variantes `nofollow` (`lstat`/`readlink`/`O_NOFOLLOW`).
+  `tmpfs`, devfs, overlay, procfs, sysfs y 9p crean o exponen symlinks con el
+  contrato `size()` + `read`; `lookup` devuelve el inodo del enlace y es el
+  walker quien lo sigue (o lo deja sin resolver con `nofollow`).
 - tmpfs implementa `rename` a través de `take_child`/`put_child`/`set_parent`
   del kernel (solo mismo filesystem) y hard links con `nlink`; no hay
   validación completa de ciclos/tipos POSIX ni rename entre montajes.
@@ -97,9 +99,16 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   bloque del registro global se publican y retiran de inmediato, pero sin
   major/minor reales y siempre de solo lectura. `random`/`urandom` no son
   criptográficos. Los PTY reales viven en `kernel` (`pty`), no en este driver.
-  Los nodos fijos, dinámicos, de bloque y directorios implementan
-  `set_mode`/`set_owner` sobre `DeviceMeta` atómico (el tipo se conserva); el
-  resto de mutaciones sigue en solo lectura.
+  Los nodos fijos, dinámicos, de bloque, symlinks y directorios implementan
+  `set_mode`/`set_owner` sobre `DeviceMeta` atómico (el tipo se conserva). Los
+  symlinks dinámicos se crean con `Inode::symlink`, se leen con `size()`+`read`
+  (follow/nofollow en el VFS) y se eliminan con `unlink`; `rmdir` rechaza
+  symlinks con `ENOTDIR`. Siguen sin soporte `create`, `mkdir`, `hard_link`,
+  `rename` y `mknod` en devtmpfs, y `unlink`/`rmdir` sobre nodos fijos, de
+  bloque o de caracteres devuelve `NotSupported`. El registro de symlinks es
+  global como el de bloque/caracteres; los enlaces bajo directorios dinámicos
+  se podan al desaparecer el directorio y `reset_symlinks()` limpia la tabla en
+  tests.
 - 9p es read-write desde F3.3-c: cubre create/mkdir/mknod (REG/FIFO),
   unlink/rmdir, symlink/readlink, hard links, rename (`Trenameat`), write,
   truncate, metadatos y `Tfsync`. Siguen sin soporte los xattrs, `mknod` de

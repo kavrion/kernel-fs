@@ -9,8 +9,8 @@
 //! - VFS traits and mount registry ([`vfs`], [`mount`]);
 //! - a working in-memory tmpfs ([`tmpfs`]);
 //! - a read-only view over the boot cpio archive ([`cpio_fs`]);
-//! - a static devtmpfs with character devices and console callbacks
-//!   ([`devfs`]);
+//! - a devtmpfs with character devices, console callbacks, dynamic block/char
+//!   registries and dynamic symlinks ([`devfs`]);
 //! - a minimal `devpts` view over the native PTY layer ([`devpts`]);
 //! - ext4 RO/RW over any [`block::BlockDevice`] ([`ext4_fs`]); RW needs a
 //!   writable device and has no journal yet;

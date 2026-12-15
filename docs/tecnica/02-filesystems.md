@@ -136,10 +136,17 @@ montaje. El `ino` y el `Pid:` sí son reales.
 
 ## 3. devtmpfs
 
-`DevFs::mount` reconstruye en cada llamada un árbol fijo de ocho nodos de
-carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1). Los
-dispositivos de bloque no están en ese árbol: se resuelven desde un registro
-global independiente del montaje.
+`DevFs::mount` reconstruye en cada llamada un árbol fijo de diez nodos de
+carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1), más los
+directorios estáticos `pts/` (`0o755`) y `shm/` (`0o1777`). Los dispositivos de
+bloque, los nodos de carácter dinámicos y los symlinks no están en ese árbol
+fijo: se resuelven desde registros globales independientes del montaje.
+
+El driver se reparte en `src/devfs/mod.rs` (fachada, `DeviceMeta`, consola,
+`DevFs` y re-exports), `src/devfs/nodes.rs` (árbol fijo, caracteres dinámicos,
+`lookup`/`readdir` y mutaciones de directorio), `src/devfs/block.rs` (registro
+global de bloque) y `src/devfs/links.rs` (tabla global de symlinks); los tests
+viven en `src/devfs/tests.rs` y `src/devfs/tests/symlink.rs`.
 
 | Nodo | Modo | `read` | `write` |
 |---|---|---|---|
@@ -150,18 +157,22 @@ global independiente del montaje.
 | `urandom` | `S_IFCHR \| 0o666` | xorshift64* | descarta, devuelve `len` |
 | `console` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `tty` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
+| `ttyS0` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
+| `tty1` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `ptmx` | `S_IFCHR \| 0o666` | `ENXIO` (la apertura real la intercepta `kernel`) | `ENXIO` |
 
 Cada nodo lleva su metadata en un `DeviceMeta` con `AtomicU32` para `mode`,
 `uid` y `gid` (inicialmente `0:0`). `set_mode` conserva los bits de tipo
-(`S_IFCHR`/`S_IFBLK`/`S_IFDIR`) y sustituye solo los permisos `0o7777`;
-`set_owner` guarda uid/gid; `mode()`/`uid()`/`gid()` los leen sin lock global.
-Los nodos fijos guardan su `DeviceMeta` en el propio `DevInode`; los nodos de
-bloque la comparten a través de `BlockEntry`; los nodos y directorios dinámicos
-de caracteres la conservan en los mapas `CHAR_META`/`CHAR_DIR_META`, que se
-limpian al retirar el nodo y en `reset_char_devices`. Así `fchown`/`fchmod`
-sobre `/dev/ttyS0` (y sobre cualquier nodo o directorio de devtmpfs) funcionan y
-persisten entre `lookup`s; el resto de mutaciones sigue siendo de solo lectura.
+(`S_IFCHR`/`S_IFBLK`/`S_IFDIR`/`S_IFLNK`) y sustituye solo los permisos
+`0o7777`; `set_owner` guarda uid/gid; `mode()`/`uid()`/`gid()` los leen sin
+lock global. Los nodos fijos guardan su `DeviceMeta` en el propio `DevInode`;
+los nodos de bloque la comparten a través de `BlockEntry`; los symlinks la
+guardan en su `SymlinkInode`; los nodos y directorios dinámicos de caracteres
+la conservan en los mapas `CHAR_META`/`CHAR_DIR_META`, que se limpian al
+retirar el nodo y en `reset_char_devices`. Así `fchown`/`fchmod` sobre
+`/dev/ttyS0` (y sobre cualquier nodo, symlink o directorio de devtmpfs)
+funcionan y persisten entre `lookup`s; el resto de mutaciones sigue siendo de
+solo lectura.
 
 Cada `DevInode` guarda además `ino`, `DevKind` y un `AtomicU64` de estado
 sembrado con `kernel_core::cpu::rdtsc() ^ ino`. El generador es xorshift64*:
@@ -177,20 +188,75 @@ implementa sobre `serial_read` (COM1, polling y drenaje de lo disponible). Los
 callbacks se copian fuera del `SpinLock` antes de invocarlos para no mantenerlo
 durante una lectura bloqueante.
 
-El directorio raíz solo implementa `lookup` y `readdir` (`.`/`..` más los
-nodos en orden de `BTreeMap`); `create`, `mkdir`, `unlink`, `rmdir`, `truncate`
-y las operaciones de lectura/escritura sobre directorios devuelven
-`NotSupported`.
+El directorio implementa `lookup`, `readdir` (`.`/`..` más los hijos en orden
+determinista), `symlink`, `unlink` para symlinks y `rmdir` con validación de
+tipo; `create`, `mkdir`, `truncate` y las operaciones de lectura/escritura
+sobre directorios devuelven `NotSupported`. `unlink` de un nodo fijo, de bloque
+o de carácter existente devuelve `NotSupported` (no se pueden retirar nodos del
+árbol fijo ni de los registros globales por esta vía); `rmdir` devuelve
+`ENOTDIR` para symlinks y nodos no directorio, `NotSupported` para directorios
+existentes y `NotFound` si el nombre no existe.
 
 Para login serie, `agetty` y `login` hacen `fchown(fd, 0, gid("tty")=5)` y
 `fchmod(fd, 0600)` sobre `/dev/ttyS0`: ambos pasan por `DeviceMeta` y ya no
 devuelven `NotSupported` (`ENOSYS`). Tests host en `devfs::tests` cubren nodos
-fijos, directorios, bloque y caracteres dinámicos, incluyendo la conservación
-de los bits de tipo y la persistencia entre búsquedas.
+fijos, directorios, bloque, caracteres dinámicos y symlinks, incluyendo la
+conservación de los bits de tipo, la persistencia entre búsquedas y la
+coherencia de nombres.
+
+### Symlinks dinámicos
+
+`DevDirectory::symlink(name, target)` implementa la creación de enlaces
+simbólicos en devtmpfs (por ejemplo `/dev/log` ->
+`/run/systemd/journal/dev-log`, que crea
+`systemd-journald-dev-log.socket`):
+
+- Valida el nombre con `path::validate_name` (`InvalidArgument` para vacío,
+  `.`, `..`, `/` o NUL; `ENAMETOOLONG` si supera `NAME_MAX`) y el target
+  (`InvalidArgument` si está vacío, contiene NUL o supera `MAX_PATH_LEN`).
+- Comprueba colisiones contra los hijos fijos (`null`, `pts`, `shm`, ...), los
+  nodos y directorios de caracteres dinámicos, los dispositivos de bloque en la
+  raíz y la propia tabla de symlinks (incluidos nombres padre/hijo); cualquier
+  colisión o duplicado devuelve `AlreadyExists`.
+- Inserta un `SymlinkInode` en la tabla global
+  `SYMLINKS: SpinLock<BTreeMap<String, Arc<SymlinkInode>>>` indexada por la ruta
+  relativa a `/dev`, con inodo propio desde `0x2000_0000`, modo
+  `S_IFLNK | 0o777` y `DeviceMeta` atómico. `size()` es la longitud del target y
+  `read(offset, buf)` devuelve el payload (respetando offset y longitud), que es
+  el contrato que usan el `readlink` genérico del VFS y el path walk;
+  `write`/`truncate` devuelven `EINVAL`.
+- `lookup` devuelve el inodo del enlace; el path walk del VFS sigue los
+  symlinks intermedios y finales, resuelve cadenas hasta `MAX_SYMLINKS`
+  (`ELOOP`), ancla los targets absolutos en la raíz lógica y mantiene el enlace
+  final sin resolver en `resolve_nofollow`/`walk_mount_nofollow`
+  (`O_NOFOLLOW`/`lstat`/`readlink`). Un enlace colgante da `NotFound` al
+  seguirlo y sigue siendo legible con `nofollow`.
+- `readdir` lista los symlinks directos como `FileType::Symlink`.
+- Los registros de bloque y de caracteres consultan la tabla de symlinks al
+  registrar (`conflicts_with_registration`): no se puede registrar un nodo de
+  bloque o de carácter con un nombre ya reservado por un symlink ni anidar un
+  nodo bajo un symlink. Al retirar el último nodo de un directorio dinámico
+  (`unregister_char_device`/`reset_char_devices`) se podan los symlinks que
+  vivían dentro; los de la raíz, `pts` y `shm` se conservan.
+- `unlink(name)` elimina un symlink y devuelve `Ok`; sobre un nombre ausente da
+  `NotFound` y sobre un nodo existente no-symlink da `NotSupported`. Para
+  reemplazar un enlace hay que hacer `unlink` y después `symlink` (crear sobre un
+  nombre existente da `AlreadyExists`). `rmdir` de un symlink da `ENOTDIR`.
+- `reset_symlinks()` vacía la tabla y reinicia el contador de inodos; está
+  pensado para tests host. El registro es global, como el de bloque y el de
+  caracteres, de modo que todos los montajes de `DevFs` ven los mismos
+  symlinks.
+
+Con este soporte `symlinkat(2)` sobre `/dev` deja de devolver `ENOSYS`,
+`readlinkat(2)` lee el target y el path walk sigue `/dev/log` hacia su destino
+en `/run`. Tests específicos en `devfs::tests::symlink` cubren creación y
+metadatos, lectura parcial, follow/nofollow y cadenas en el VFS, duplicados y
+colisiones en ambos sentidos, validación de nombres y targets, poda en
+directorios dinámicos, `unlink`/`rmdir` y `reset_symlinks`.
 
 ### Registro de dispositivos de bloque
 
-`devfs.rs` mantiene `BLOCK_DEVICES: SpinLock<BTreeMap<String, BlockEntry>>` y un
+`devfs/block.rs` mantiene `BLOCK_DEVICES: SpinLock<BTreeMap<String, BlockEntry>>` y un
 contador de inodos desde 256. El registro es global y no depende del montaje:
 registrar antes o después de `DevFs::mount` produce el mismo nodo, y retirar la
 entrada oculta el nodo de inmediato porque `lookup`/`readdir` consultan el mapa
@@ -220,9 +286,11 @@ registro es escribible; `truncate` devuelve `EROFS` en ambos casos. El nombre
 debe ser no vacío, de un solo componente (`/` y NUL prohibidos), distinto de `.`
 y `..`, de como mucho 255 bytes (`NAME_MAX`) y no puede coincidir con `pts` ni
 con los nodos fijos (`null`, `zero`, `full`, `random`, `urandom`, `console`,
-`tty`, `ptmx`). No hay major/minor reales (`rdev` no se modela), ni eventos
-hotplug/`uevent`, ni un modelo de dispositivos: el kernel publica `vda` y
-`vdaN` y el registro permanece de solo lectura.
+`tty`, `ttyS0`, `tty1`, `ptmx`), con un nodo o directorio de caracteres vivo ni
+con un symlink o un directorio implicado por symlinks. No hay major/minor
+reales (`rdev` no se modela), ni eventos hotplug/`uevent`, ni un modelo de
+dispositivos: el kernel publica `vda` y `vdaN` y el registro permanece de solo
+lectura.
 
 ## 4. overlay
 

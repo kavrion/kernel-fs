@@ -3,9 +3,21 @@
 
 use super::*;
 use crate::block::test_support::VecBlockDevice;
-use crate::vfs::{S_IFMT, S_IFREG};
+use crate::block::{BlockDevice, SECTOR_SIZE};
+use crate::char::{self, CharDevice};
+use crate::mount::MountFlags;
+use crate::vfs::{FileSystem, FileType, InodeRef, S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFREG};
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
-use core::sync::atomic::AtomicUsize;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use kernel_abi::Errno;
+use kernel_abi::types::{Ino, Mode};
+use kernel_core::sync::SpinLock;
+use kernel_core::{KernelError, KernelResult};
+
+mod symlink;
 
 static TEST_LOCK: SpinLock<()> = SpinLock::new(());
 static CONSOLE_BYTES: AtomicUsize = AtomicUsize::new(0);

@@ -51,7 +51,7 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
 | `procfs` | procfs con backend dinámico (`ProcBackend`), `fdinfo`, nodos de login (`loginuid`/`uid_map`/`limits`) y fallback estático |
 | `sysfs` | Árbol sintético de dispositivos con symlinks de clase, `/sys/dev`, atributos y `uevent` escribible con hook |
-| `devfs` | devtmpfs con nodos de carácter, callbacks de consola y registro global de dispositivos de bloque (`S_IFBLK`) |
+| `devfs` | devtmpfs con nodos de carácter, callbacks de consola, registro global de dispositivos de bloque (`S_IFBLK`), caracteres dinámicos y symlinks dinámicos (`devfs/mod.rs`, `devfs/nodes.rs`, `devfs/block.rs`, `devfs/links.rs`) |
 
 ### Contrato de `Inode`
 
@@ -183,17 +183,29 @@ las rutas de escritura con `EROFS` porque el montaje es `RDONLY`.
   profundidad mayor que `MAX_DEPTH` (`ELOOP`).
 
 `path::resolve_at(cwd, path)` normaliza `cwd`, concatena el path relativo y
-normaliza otra vez, de modo que `../../..` se recorta en `/`. El path walk no
-sigue symlinks: `MAX_SYMLINKS` (40) queda reservado para cuando exista esa
-resolución. `tmpfs` puede crearlos, `readlink` los lee en el kernel y
-`lookup`/`walk_mount` devuelven el inodo del enlace sin resolverlo.
+normaliza otra vez, de modo que `../../..` se recorta en `/`.
+
+`Vfs::resolve` y `Vfs::resolve_relative` (y sus variantes `*_nofollow`) usan un
+path walk que sí sigue symlinks: cada componente se busca con `Inode::lookup` y,
+si el inodo es `FileType::Symlink` (y no es el componente final con
+`follow_final = false`), se lee su payload como `size()` + `read(0, ...)` y se
+expande en el mismo walk. Los targets relativos continúan desde el directorio
+del enlace; los absolutos se anclan en la raíz lógica (`/` o el prefijo de
+chroot) y `..` retrocede en la pila de directorios sin escapar de ella. Más de
+`MAX_SYMLINKS` (40) enlaces devuelven `ELOOP`; un enlace colgante devuelve
+`NotFound` al seguirlo. `resolve_nofollow`, `resolve_from_root_nofollow` y
+`walk_mount_nofollow` mantienen el enlace final sin resolver (contrato de
+`lstat`/`readlink`/`O_NOFOLLOW`), y `walk_mount` sobrescribe los symlinks dentro
+de la instantánea de un montaje anclando los targets absolutos en el target del
+montaje. `tmpfs`, cpio, procfs, overlay, sysfs, 9p y devfs exponen symlinks con
+ese contrato (`size()` = longitud del target y `read` del payload).
 
 `Vfs::resolve` exige path absoluto. `Vfs::resolve_relative` aplica
 `resolve_at`. El montaje ganador es el de prefijo más largo; el path restante
 se recorre componente a componente con `Inode::lookup`. Este crate no resuelve
 `dirfd` ni implementa `flock`: el kernel guarda la ruta absoluta del descriptor
-en su `FileObject` y mantiene la tabla de advisory locks; aquí solo se aporta
-el `cache_id` del inodo que usa `flock` como clave.
+en su `FileObject` y mantiene la tabla de advisory locks; aquí solo se aporta el
+`cache_id` del inodo que usa `flock` como clave.
 
 Para no mantener el lock global durante I/O lento, `Vfs::mount_snapshot(path)`
 clona el `MountPoint` ganador y devuelve el path normalizado; el llamador

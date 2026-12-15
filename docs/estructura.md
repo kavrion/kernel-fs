@@ -31,7 +31,14 @@ kernel-fs/
     ├── cpio_fs.rs
     ├── procfs.rs
     ├── procfs/tests.rs
-    ├── devfs.rs
+    ├── devfs/
+    │   ├── mod.rs
+    │   ├── nodes.rs
+    │   ├── block.rs
+    │   ├── links.rs
+    │   ├── tests.rs
+    │   └── tests/
+    │       └── symlink.rs
     ├── cgroup2/
     │   ├── mod.rs
     │   ├── attr.rs
@@ -77,8 +84,9 @@ kernel-fs/
 ```
 
 No hay carpeta `tests/` de integración: los tests de host viven dentro de cada
-módulo o en `<modulo>/tests.rs` cuando el archivo principal se acerca al límite
-de tamaño (`overlay` y `ninep` son los casos consolidados).
+módulo, en `<modulo>/tests.rs` cuando el archivo principal se acerca al límite
+de tamaño (`overlay`, `ninep`, `devfs`) o en `<modulo>/tests/<dominio>.rs`
+cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 
 ## 2. Responsabilidad por archivo
 
@@ -93,7 +101,11 @@ de tamaño (`overlay` y `ninep` son los casos consolidados).
 | `tmpfs.rs` | 1119 | Filesystem en RAM con directorios, ficheros, symlinks y FIFOs; metadatos mutables, hard links, rename vía take/put, `mknod` y xattrs `user.*`; locks por nodo, `fs_id`, `shared_writable = true`, hook de modificación y orden determinista en `readdir`. | `Tmpfs`, `Tmpfs::root`, `inode_count`, `fs_id`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET`. |
 | `cpio_fs.rs` | 575 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas, `cache_id` y `cache_sharable = true`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
 | `procfs.rs` | 1400+ | procfs con backend dinámico y fallback estático; solo escritura validada en `oom_score_adj`, `loginuid` y nodos sintéticos de login. | `ProcFs`, `ProcBackend`, `ProcProcess`, `ProcFdInfo`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/fdinfo/maps, `loginuid`, `uid_map`, `limits`. |
-| `devfs.rs` | 924 | devtmpfs con nodos de carácter reales, `DeviceMeta` atómico (`set_mode`/`set_owner` en nodos y directorios), callbacks de consola y registro global de dispositivos de bloque. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ttyS0`, `ptmx`, `pts/`, `shm` y `S_IFBLK`; `Inode::set_mode`/`set_owner`/`uid`/`gid`. |
+| `devfs/mod.rs` | 216 | Punto de entrada de devtmpfs: documentación, constantes, `DeviceMeta` atómico, callbacks de consola, `DevFs`/`FileSystem` y re-exports de los submódulos. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `reset_symlinks`; re-exporta la API de `nodes.rs` y `block.rs`. |
+| `devfs/nodes.rs` | 586 | Árbol fijo de nodos de carácter y directorios estáticos (`pts`, `shm`), registro dinámico de caracteres, `lookup`/`readdir`, mutaciones de directorio (`symlink`/`unlink`/`rmdir`) y validación de colisiones. | `register_char_device`, `unregister_char_device`, `char_device`, `char_device_names`, `reset_char_devices`, `fixed_device_numbers`, `char_device_numbers`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ttyS0`, `tty1`, `ptmx`, `pts/`, `shm`, `S_IFCHR`, `S_IFDIR` y `S_IFLNK`. |
+| `devfs/block.rs` | 266 | Registro global de dispositivos de bloque, inodos `BlockInode` con E/S por sectores y números sintéticos para procfs/sysfs. | `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `block_device_numbers`, `block_device_size`, `reset_block_devices`; `S_IFBLK \| 0o660`. |
+| `devfs/links.rs` | 227 | Tabla global de symlinks dinámicos: `SymlinkInode` (`S_IFLNK \| 0o777`, `size()` = target, `read` del payload), validación de target, colisiones con los otros registros, poda de directorios desaparecidos y reset. | `reset_symlinks`; helpers internos usados por `nodes.rs` y `block.rs` (`symlink`/`read`/`unlink`/`rmdir` llegan por el trait `Inode`). |
+| `devfs/tests.rs` + `devfs/tests/symlink.rs` | 684 + 373 | Tests de host: helpers y 19 tests base de devtmpfs; `symlink.rs` añade 7 tests de symlinks (creación, payload/metadatos, follow/nofollow y cadenas en el VFS, colisiones en ambos sentidos, validación de nombres/targets, poda en directorios dinámicos, `unlink`/`rmdir` y reset). | 26 tests. |
 | `cgroup2/mod.rs` | 47 | Punto de entrada del módulo: declara los submódulos internos y re-exporta la API pública. No contiene lógica. | `Cgroup2Fs`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS`. |
 | `cgroup2/attr.rs` | 471 | Inventario de atributos v2 (`cgroup.*`, `memory.*`, `pids.*`): nombres, inodos sintéticos, payloads, lectura de límites y validación de escrituras. | `Attr` (privado), `CONTROLLERS`; `content`/`write` usados por los inodos. |
 | `cgroup2/hooks.rs` | 35 | Callbacks globales de PID instalados por el kernel: lectura del PID actual y validación de existencia. | `CurrentPid`, `PidExists`, `set_process_hooks`, `clear_process_hooks`. |
@@ -133,6 +145,7 @@ lib
 ├── cpio_fs ─────> vfs, mount, path
 ├── procfs ──────> tmpfs, vfs, mount
 ├── devfs ───────> vfs, mount, kernel-core (cpu, sync)
+│   └── submódulos internos: nodes, block, links
 ├── cgroup2 ─────> vfs, mount, kernel-core (sync)
 │   └── submódulos internos: attr, hooks, inode, state
 ├── block ───────> kernel-core (KernelResult)
@@ -263,14 +276,20 @@ el mapa solo detalla las dependencias estructurales.
 
 ### Nuevo nodo especial
 
-- **devtmpfs (carácter)**: añade la entrada a la tabla `NODES` de `devfs.rs`;
-  si el comportamiento es nuevo, amplía `DevKind` y los `match` de
-  `read`/`write`.
+- **devtmpfs (carácter)**: añade la entrada a la tabla `NODES` de
+  `devfs/nodes.rs`; si el comportamiento es nuevo, amplía `DevKind` y los
+  `match` de `read`/`write`.
 - **devtmpfs (bloque)**: no toques `NODES`; usa
   `register_block_device(name, Arc<dyn BlockDevice>, size_bytes, read_only)` y
-  `unregister_block_device`. Mantén la lectura alineada a 512 bytes, el modo
-  `S_IFBLK | 0o660`, el `readdir` dinámico y la validación de nombres. No hay
-  major/minor reales ni hotplug.
+  `unregister_block_device` en `devfs/block.rs`. Mantén la lectura alineada a
+  512 bytes, el modo `S_IFBLK | 0o660`, el `readdir` dinámico y la validación de
+  nombres y colisiones con caracteres, fijos y symlinks. No hay major/minor
+  reales ni hotplug.
+- **devtmpfs (symlink)**: la tabla y el inodo viven en `devfs/links.rs`; la
+  creación, `unlink` y `rmdir` se exponen en `DevDirectory` (`devfs/nodes.rs`).
+  Valida simétricamente colisiones con fijos, caracteres, bloque y symlinks,
+  mantén el target acotado a `MAX_PATH_LEN`, poda enlaces bajo directorios
+  dinámicos al retirarlos y usa `reset_symlinks()` en tests nuevos.
 - **procfs**: añade la constante de contenido y la entrada a `ROOT_FILES` o
   `PROCESS_FILES` en `procfs.rs`. Si el contenido deja de ser estático, crea un
   `Inode` propio en vez de escribir en el `Tmpfs` privado.
@@ -304,7 +323,7 @@ se consumen en `kernel/src/vfs.rs`.
 | `tmpfs` | 17 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
 | `cpio_fs` | 8 | Índice por prefijo, inos deterministas, `cache_id` y `EROFS`. |
 | `procfs` | 21 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `fdinfo`, nodos de login (`loginuid`, `uid_map`, `limits`) y `proc_sys`. |
-| `devfs` | 19 | Árbol, modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, validación de nombres y metadata mutable (`set_mode`/`set_owner`) en nodos fijos, dinámicos, bloque y directorios. |
+| `devfs` | 26 | Árbol, modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, validación de nombres y metadata mutable (`set_mode`/`set_owner`) en nodos fijos, dinámicos, bloque y directorios; 7 tests de symlinks (creación, payload, follow/nofollow y cadenas en el VFS, duplicados y colisiones, nombres/targets inválidos, poda en directorios dinámicos, `unlink`/`rmdir` y reset). |
 | `devpts` | 4 | Montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS`. |
 | `char` | 2 | Tokens de mapping (retain/release por página) y validación de nombres. |
 | `ext4` | 7 | Magic, geometría, offsets, extents y `mount_ro`. |
@@ -314,7 +333,7 @@ se consumen en `kernel/src/vfs.rs`.
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
 | `sysfs` | 26 | Clases tty/block/net/input, symlinks de clase y `/sys/dev/{char,block}`, atributos, escritura de `uevent` con validación y hook, `EROFS`, inodos únicos, VFS y replay canónico de todos los tty. |
 | `cgroup2` | 16 | Inventario de atributos, límites `memory.*`/`pids.*` por nodo, validación `max`/dígitos, `EINVAL`/`EROFS`, PIDs deduplicados, `populated` recursivo, hooks y montaje por VFS. |
-| **Total** | **280** | |
+| **Total** | **287** | |
 
 Comandos:
 
@@ -348,13 +367,16 @@ kernel-fs -> kernel-abi, kernel-core
 - Prohibido depender de `kernel`, `kernel-drivers`, `kernel-net`, `kernel-gfx`,
   `kernel-user` o `kernel-tools`.
 - Sin dependencias circulares entre crates; el grafo de `Cargo.toml` manda.
-- `ninep/proto.rs` (847), `tmpfs.rs` (1119), `devfs.rs` (924), `vfs.rs` (1982)
-  y `overlay.rs` (767) superan el límite blando de 600; `ninep/proto.rs`,
-  `tmpfs.rs`, `devfs.rs` y `vfs.rs` están por encima del duro de 800 y deben
-  dividirse por responsabilidad al tocarlos: `ninep/proto/{wire,reader,messages}.rs`,
-  `tmpfs/{nodes,meta,links,xattr}.rs`, `devfs/{nodes,block}.rs` y, para el VFS,
-  separar el registro de montajes (`vfs/{ops,mounts}.rs`) cuando vuelva a
-  crecer. `ninep.rs`
+- `ninep/proto.rs` (847), `tmpfs.rs` (1119), `vfs.rs` (1982) y `overlay.rs`
+  (767) superan el límite blando de 600; `ninep/proto.rs`, `tmpfs.rs` y
+  `vfs.rs` están por encima del duro de 800 y deben dividirse por
+  responsabilidad al tocarlos: `ninep/proto/{wire,reader,messages}.rs`,
+  `tmpfs/{nodes,meta,links,xattr}.rs` y, para el VFS, separar el registro de
+  montajes (`vfs/{ops,mounts}.rs`) cuando vuelva a crecer. `devfs` ya está
+  dividido en `src/devfs/`: `mod.rs` (216), `nodes.rs` (586), `block.rs` (266),
+  `links.rs` (227), `tests.rs` (684) y `tests/symlink.rs` (373); todos quedan
+  por debajo del límite duro y solo `tests.rs` supera ligeramente el blando.
+  `ninep.rs`
   (126) es solo la fachada y `ninep/inode.rs` (444) queda por debajo del blando;
   `ninep/tests.rs` (1510) es un archivo de tests y sigue el mismo criterio que
   `overlay/tests.rs`. El overlay ya separó `copy.rs`, `links.rs`, `xattr.rs` y

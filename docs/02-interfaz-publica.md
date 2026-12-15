@@ -95,22 +95,28 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `release_device_mapping` cuentan páginas por VMA y por copia de `fork`.
   También expone `CharDirEntry` para `readdir`. `Inode::char_device()` es el
   enlace entre devtmpfs y la capa de descriptores.
-- `devfs`: `DevFs`, devtmpfs con nodos de carácter fijos (`null`, `zero`,
-  `full`, `random`, `urandom`, `console`, `tty`, `ptmx`) y el directorio
-  `pts/`; `set_console_io` conecta la consola y `FileSystem::mount` construye
-  ese árbol. Los dispositivos de bloque viven en un registro global
-  independiente del montaje: `register_block_device`, `unregister_block_device`,
-  `block_device`, `block_device_names` y `reset_block_devices` publican nodos
-  `S_IFBLK | 0o660` en `/dev` con lectura alineada a 512 bytes, `EROFS` en
-  escritura/truncado y `readdir` dinámico. Los nodos de carácter dinámicos
-  (`register_char_device`, `unregister_char_device`, `char_device`,
-  `char_device_names`, `reset_char_devices`) son `S_IFCHR | 0o600`, admiten
-  nombres con `/` y aparecen/desaparecen en caliente en `lookup` y `readdir`.
-  Todos los nodos y directorios exponen `uid`/`gid` y aceptan `set_mode`/
-  `set_owner` con `DeviceMeta` atómico (`set_mode` conserva el tipo).
-  La apertura real de `/dev/ptmx` y `/dev/pts/N` la intercepta `kernel` para
-  crear pares PTY; `/dev/dri/card0` también la intercepta para crear el
-  `DrmFile` por descriptor.
+- `devfs`: `DevFs`, devtmpfs dividido en `devfs/{mod,nodes,block,links}.rs`:
+  nodos de carácter fijos (`null`, `zero`, `full`, `random`, `urandom`,
+  `console`, `tty`, `ttyS0`, `tty1`, `ptmx`) y los directorios `pts/` y `shm/`;
+  `set_console_io` conecta la consola y `FileSystem::mount` construye ese árbol.
+  Los dispositivos de bloque viven en un registro global independiente del
+  montaje: `register_block_device`, `unregister_block_device`, `block_device`,
+  `block_device_names` y `reset_block_devices` publican nodos `S_IFBLK | 0o660`
+  en `/dev` con lectura alineada a 512 bytes, `EROFS` en escritura/truncado y
+  `readdir` dinámico. Los nodos de carácter dinámicos (`register_char_device`,
+  `unregister_char_device`, `char_device`, `char_device_names`,
+  `reset_char_devices`) son `S_IFCHR | 0o600`, admiten nombres con `/` y
+  aparecen/desaparecen en caliente en `lookup` y `readdir`. Los symlinks
+  dinámicos (`Inode::symlink`, `size()` = target y `read` del payload, modo
+  `S_IFLNK | 0o777`) se guardan en una tabla global con inodos propios; el VFS
+  los sigue o los deja sin resolver con `nofollow` (`O_NOFOLLOW`/`readlink`) y
+  `Inode::unlink` los elimina (`rmdir` de un symlink da `ENOTDIR`;
+  `reset_symlinks()` limpia la tabla en tests). El registro rechaza colisiones
+  simétricas entre fijos, bloque, caracteres y symlinks. Todos los nodos,
+  symlinks y directorios exponen `uid`/`gid` y aceptan `set_mode`/`set_owner`
+  con `DeviceMeta` atómico (`set_mode` conserva el tipo). La apertura real de
+  `/dev/ptmx` y `/dev/pts/N` la intercepta `kernel` para crear pares PTY;
+  `/dev/dri/card0` también la intercepta para crear el `DrmFile` por descriptor.
 - `overlay`: `OverlayFs::new(lower, upper, work)` monta un overlay read/write
   sobre dos `InodeRef` de directorio; `lookup`/`read` leen upper y caen a lower,
   `create`/`mkdir`/`write`/`truncate` escriben en upper con copy-up, `unlink`/

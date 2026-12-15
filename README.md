@@ -5,10 +5,11 @@ montajes y drivers de filesystem. Es la base sobre la que `kernel` monta `/`,
 `/dev`, `/proc`, `/mnt` y `/overlay`, e integra ext4 RO/RW de `libs/ext4-ro`.
 
 Estado: VFS, paths, montajes, tmpfs, `CpioFs`, ext4 RO/RW, 9P2000.L read-write,
-overlay read/write y cgroup2 (`memory.*`/`pids.*`) implementados; btrfs en
-sonda; `sysfs` publica tty/block/net/input con symlinks de clase, los cinco
-tty del replay, el mapa `/sys/dev` y `uevent` escribible con hook de
-re-emisión. `shared_writable` permite mapeos `MAP_SHARED` escribibles en tmpfs con writeback al inodo. 260 tests de host.
+overlay read/write, cgroup2 (`memory.*`/`pids.*`) y devtmpfs con symlinks
+dinámicos implementados; btrfs en sonda; `sysfs` publica tty/block/net/input
+con symlinks de clase, los cinco tty del replay, el mapa `/sys/dev` y `uevent`
+escribible con hook de re-emisión. `shared_writable` permite mapeos `MAP_SHARED`
+escribibles en tmpfs con writeback al inodo. 287 tests de host.
 
 | Página | Contenido |
 |---|---|
