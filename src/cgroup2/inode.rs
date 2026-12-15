@@ -1,4 +1,5 @@
-//! VFS inodes and mount entry point of the cgroup v2 hierarchy.
+//! VFS inodes, mount entry points and accounting handles of the cgroup v2
+//! hierarchy.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -13,11 +14,11 @@ use crate::mount::MountFlags;
 use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFDIR, S_IFREG};
 
 use super::attr::Attr;
-use super::hooks::current_pid;
-use super::state::Inner;
+use super::hooks::{
+    CgroupEventKind, CpuTimes, PendingEvent, cpu_stat_from_hook, current_pid, emit_events,
+};
+use super::state::{DirNode, Inner, dir_ino, format_cpu_stat};
 
-/// Inode number of the root cgroup directory.
-pub(crate) const ROOT_INO: u64 = 1;
 /// Base of the synthetic attribute inode range.
 const ATTR_INO_BASE: u64 = 1 << 20;
 /// Inode numbers reserved per cgroup directory for its attributes.
@@ -26,10 +27,6 @@ const ATTR_INO_STRIDE: u64 = 32;
 pub(crate) const DIR_MODE: u32 = S_IFDIR | 0o755;
 /// Attribute file mode: owner write, everyone read.
 pub(crate) const FILE_MODE: u32 = S_IFREG | 0o644;
-
-fn dir_ino(index: usize) -> u64 {
-    index as u64 + ROOT_INO
-}
 
 fn attr_ino(index: usize, attr: Attr) -> u64 {
     ATTR_INO_BASE + index as u64 * ATTR_INO_STRIDE + attr.index()
@@ -58,7 +55,15 @@ fn valid_name(name: &str) -> bool {
         && !name.as_bytes().contains(&0)
 }
 
+fn root_dir(inner: Arc<Inner>) -> InodeRef {
+    Arc::new(CgroupDir { inner, index: 0 })
+}
+
 /// Unified cgroup v2 hierarchy driver.
+///
+/// Every `mount` creates an independent in-memory tree. The kernel can use
+/// [`Cgroup2Mount`] instead when it also needs a [`CgroupHandle`] to update
+/// CPU accounting on the mounted hierarchy.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cgroup2Fs;
 
@@ -74,10 +79,130 @@ impl FileSystem for Cgroup2Fs {
     }
 
     fn mount(&self, _source: &str, _flags: MountFlags) -> KernelResult<InodeRef> {
-        Ok(Arc::new(CgroupDir {
+        Ok(root_dir(Arc::new(Inner::new())))
+    }
+}
+
+/// Mountable cgroup v2 hierarchy with a stable state handle.
+///
+/// Unlike [`Cgroup2Fs`], one `Cgroup2Mount` owns a single in-memory hierarchy:
+/// `mount` and the handles returned by [`Cgroup2Mount::root`] share the same
+/// tree. The kernel scheduler can keep the root handle and call
+/// [`CgroupHandle::add_cpu_usage`] or use path lookup to update per-cgroup
+/// counters that `cpu.stat` reports.
+pub struct Cgroup2Mount {
+    inner: Arc<Inner>,
+}
+
+impl Cgroup2Mount {
+    pub fn new() -> Self {
+        Self {
             inner: Arc::new(Inner::new()),
+        }
+    }
+
+    /// Root handle of this hierarchy (`/`).
+    pub fn root(&self) -> CgroupHandle {
+        CgroupHandle {
+            inner: Arc::clone(&self.inner),
             index: 0,
-        }))
+        }
+    }
+
+    /// Resolve a path relative to the hierarchy root.
+    pub fn handle(&self, path: &str) -> KernelResult<CgroupHandle> {
+        self.root().lookup(path)
+    }
+}
+
+impl Default for Cgroup2Mount {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileSystem for Cgroup2Mount {
+    fn name(&self) -> &'static str {
+        "cgroup2"
+    }
+
+    fn mount(&self, _source: &str, _flags: MountFlags) -> KernelResult<InodeRef> {
+        Ok(root_dir(Arc::clone(&self.inner)))
+    }
+}
+
+/// Handle to one cgroup directory for accounting updates and path lookup.
+///
+/// Handles are independent of VFS inode lifetimes: after the directory is
+/// removed with `rmdir`, operations that touch the node return
+/// `KernelError::NotFound`.
+#[derive(Clone)]
+pub struct CgroupHandle {
+    inner: Arc<Inner>,
+    index: usize,
+}
+
+impl CgroupHandle {
+    /// Synthetic directory inode, equal to `Inode::ino` of the directory.
+    pub fn ino(&self) -> u64 {
+        dir_ino(self.index)
+    }
+
+    /// Current absolute path relative to the hierarchy root.
+    pub fn path(&self) -> KernelResult<String> {
+        let state = self.inner.state.lock();
+        state.path_of(self.index).ok_or(KernelError::NotFound)
+    }
+
+    /// Resolve a cgroup path (for example `/system.slice/app.scope`) below or
+    /// relative to this handle. Empty paths, `.` and `/` select the handle.
+    pub fn lookup(&self, path: &str) -> KernelResult<Self> {
+        let mut handle = self.clone();
+        {
+            let state = self.inner.state.lock();
+            state.node(handle.index)?;
+        }
+        for component in path.split('/') {
+            if component.is_empty() || component == "." {
+                continue;
+            }
+            if component == ".." || !valid_name(component) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let state = self.inner.state.lock();
+            state.node(handle.index)?;
+            handle.index = state
+                .child(handle.index, component)
+                .ok_or(KernelError::NotFound)?;
+        }
+        Ok(handle)
+    }
+
+    /// Return the stored per-node CPU counters without applying any hook.
+    pub fn cpu_times(&self) -> KernelResult<CpuTimes> {
+        let state = self.inner.state.lock();
+        Ok(state.node(self.index)?.cpu.times())
+    }
+
+    /// Add `ns` nanoseconds to this node's total CPU usage counter.
+    ///
+    /// The counters are monotonic and saturate at `u64::MAX`; there is no
+    /// reset interface. The update is visible to `cpu.stat` unless a CPU stat
+    /// hook overrides it for that read.
+    pub fn add_cpu_usage(&self, ns: u64) -> KernelResult<()> {
+        let mut state = self.inner.state.lock();
+        state.node_mut(self.index)?.cpu.add_usage(ns);
+        Ok(())
+    }
+
+    /// Add CPU time in nanoseconds to the total, user and system counters.
+    pub fn add_cpu_time(&self, usage_ns: u64, user_ns: u64, system_ns: u64) -> KernelResult<()> {
+        let mut state = self.inner.state.lock();
+        state
+            .node_mut(self.index)?
+            .cpu
+            .add_times(usage_ns, user_ns, system_ns);
+        Ok(())
     }
 }
 
@@ -171,10 +296,9 @@ impl Inode for CgroupDir {
             return Err(KernelError::AlreadyExists);
         }
         let index = state.nodes.len();
-        state.nodes.push(Some(super::state::DirNode::new(
-            String::from(name),
-            self.index,
-        )));
+        state
+            .nodes
+            .push(Some(DirNode::new(String::from(name), self.index)));
         if let Some(node) = state.nodes.get_mut(self.index).and_then(Option::as_mut) {
             node.children.push(index);
         }
@@ -193,18 +317,36 @@ impl Inode for CgroupDir {
         if Attr::from_name(name).is_some() {
             return Err(KernelError::Abi(Errno::ENOTDIR));
         }
-        let mut state = self.inner.state.lock();
-        let child = state.child(self.index, name).ok_or(KernelError::NotFound)?;
-        let node = state.node(child)?;
-        if !node.children.is_empty() {
-            return Err(KernelError::Abi(Errno::ENOTEMPTY));
+        // Phase 1: detach the directory from its parent and snapshot the
+        // populated flags that the removal can change. The node slot itself
+        // stays alive until the Removed notification has run.
+        let (child_index, removed_path, removed_ino, populated_events) = {
+            let mut state = self.inner.state.lock();
+            let child = state.child(self.index, name).ok_or(KernelError::NotFound)?;
+            if !state.node(child)?.children.is_empty() {
+                return Err(KernelError::Abi(Errno::ENOTEMPTY));
+            }
+            let removed_path = state.path_of(child).ok_or(KernelError::NotFound)?;
+            let removed_ino = dir_ino(child);
+            let before = state.populated_snapshot(self.index);
+            if let Some(parent) = state.nodes.get_mut(self.index).and_then(Option::as_mut) {
+                parent.children.retain(|index| *index != child);
+            }
+            let populated_events = state.populated_events(&before);
+            (child, removed_path, removed_ino, populated_events)
+        };
+        // Phase 2: notify DELETE_SELF outside the tree lock while the node
+        // state is still retained.
+        let removed = PendingEvent::new(removed_path, removed_ino, CgroupEventKind::Removed);
+        emit_events(core::slice::from_ref(&removed));
+        // Phase 3: drop the node state, then report parent populated changes.
+        {
+            let mut state = self.inner.state.lock();
+            if let Some(slot) = state.nodes.get_mut(child_index) {
+                *slot = None;
+            }
         }
-        if let Some(parent) = state.nodes.get_mut(self.index).and_then(Option::as_mut) {
-            parent.children.retain(|index| *index != child);
-        }
-        if let Some(slot) = state.nodes.get_mut(child) {
-            *slot = None;
-        }
+        emit_events(&populated_events);
         Ok(())
     }
 
@@ -269,6 +411,39 @@ struct CgroupAttr {
     attr: Attr,
 }
 
+impl CgroupAttr {
+    fn current_pid(&self) -> u64 {
+        match self.attr {
+            Attr::Procs | Attr::Threads => current_pid(),
+            _ => 0,
+        }
+    }
+
+    /// Build the current attribute payload.
+    ///
+    /// `cpu.stat` resolves the optional kernel provider without holding the
+    /// tree lock, so the hook may read the hierarchy or call back into it.
+    fn content(&self) -> Vec<u8> {
+        if self.attr != Attr::CpuStat {
+            let pid = self.current_pid();
+            let state = self.inner.state.lock();
+            return self.attr.content(&state, self.dir, pid);
+        }
+        let (path, stored) = {
+            let state = self.inner.state.lock();
+            let stored = state
+                .node(self.dir)
+                .map_or_else(|_| CpuTimes::default(), |node| node.cpu.times());
+            (state.path_of(self.dir), stored)
+        };
+        let times = match path {
+            Some(path) => cpu_stat_from_hook(&path, dir_ino(self.dir)).unwrap_or(stored),
+            None => stored,
+        };
+        format_cpu_stat(times)
+    }
+}
+
 impl Inode for CgroupAttr {
     fn ino(&self) -> Ino {
         Ino::new(attr_ino(self.dir, self.attr))
@@ -279,9 +454,7 @@ impl Inode for CgroupAttr {
     }
 
     fn size(&self) -> u64 {
-        let pid = self.current_pid();
-        let state = self.inner.state.lock();
-        self.attr.content(&state, self.dir, pid).len() as u64
+        self.content().len() as u64
     }
 
     fn file_type(&self) -> FileType {
@@ -297,15 +470,18 @@ impl Inode for CgroupAttr {
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
-        let pid = self.current_pid();
-        let state = self.inner.state.lock();
-        let data = self.attr.content(&state, self.dir, pid);
+        let data = self.content();
         Ok(copy_out(&data, offset, buf))
     }
 
     fn write(&self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
-        let mut state = self.inner.state.lock();
-        self.attr.write(&mut state, self.dir, data)?;
+        let events = {
+            let mut state = self.inner.state.lock();
+            self.attr.write(&mut state, self.dir, data)?
+        };
+        // Event hooks run after the tree lock is released; they may reenter
+        // the hierarchy or replace the hook itself.
+        emit_events(&events);
         Ok(data.len())
     }
 
@@ -341,14 +517,5 @@ impl Inode for CgroupAttr {
         // Control files are not regular data files; systemd opens them with
         // O_TRUNC, which kernfs accepts and ignores.
         Ok(())
-    }
-}
-
-impl CgroupAttr {
-    fn current_pid(&self) -> u64 {
-        match self.attr {
-            Attr::Procs | Attr::Threads => current_pid(),
-            _ => 0,
-        }
     }
 }

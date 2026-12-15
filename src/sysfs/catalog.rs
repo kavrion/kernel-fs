@@ -1,7 +1,7 @@
 //! Fixed lab inventories and the live block-device snapshot.
 //!
-//! The device model is intentionally small. `tty`, `net` and `input` publish
-//! fixed lab entries; `block` merges the fixed inventory below with the names
+//! The device model is intentionally small. `tty`, `net`, `input` and `tpm`
+//! publish fixed lab entries; `block` merges the fixed inventory below with the names
 //! registered in [`crate::devfs`]. When a name is registered, its `major`/
 //! `minor` pair and size come from the registry so `/sys` and `/dev` agree.
 //! Unregistered lab names keep stable fallback values so udev can resolve the
@@ -90,6 +90,22 @@ const INPUT_DEVICES: [LabInput; 1] = [LabInput {
     label: "Kavrion input",
 }];
 
+/// One TPM character device of the lab model.
+struct LabTpm {
+    name: &'static str,
+    major: u32,
+    minor: u32,
+    version_major: u32,
+}
+
+/// Linux TPM character device `tpm0` with major 10, minor 224 and TPM 2.0.
+const TPM_DEVICES: [LabTpm; 1] = [LabTpm {
+    name: "tpm0",
+    major: 10,
+    minor: 224,
+    version_major: 2,
+}];
+
 /// Fallback block device of the lab inventory.
 struct LabBlock {
     name: &'static str,
@@ -144,13 +160,14 @@ pub(super) enum Class {
     Block,
     Net,
     Input,
+    Tpm,
 }
 
 impl Class {
-    pub(super) const ALL: [Self; 4] = [Self::Tty, Self::Block, Self::Net, Self::Input];
+    pub(super) const ALL: [Self; 5] = [Self::Tty, Self::Block, Self::Net, Self::Input, Self::Tpm];
     /// Classes that publish a `major:minor` pair and therefore appear under
     /// `/sys/dev/char`.
-    pub(super) const CHAR: [Self; 2] = [Self::Tty, Self::Input];
+    pub(super) const CHAR: [Self; 3] = [Self::Tty, Self::Input, Self::Tpm];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -158,6 +175,7 @@ impl Class {
             Self::Block => "block",
             Self::Net => "net",
             Self::Input => "input",
+            Self::Tpm => "tpm",
         }
     }
 
@@ -170,6 +188,7 @@ impl Class {
             Self::Block => 1,
             Self::Net => 2,
             Self::Input => 3,
+            Self::Tpm => 4,
         }
     }
 
@@ -180,6 +199,7 @@ impl Class {
             Self::Block => 9,
             Self::Net => 10,
             Self::Input => 11,
+            Self::Tpm => 18,
         }
     }
 
@@ -190,6 +210,7 @@ impl Class {
             Self::Block => 12,
             Self::Net => 13,
             Self::Input => 14,
+            Self::Tpm => 19,
         }
     }
 
@@ -201,6 +222,7 @@ impl Class {
             Self::Block => 128,
             Self::Net => 640,
             Self::Input => 704,
+            Self::Tpm => 768,
         }
     }
 
@@ -211,6 +233,7 @@ impl Class {
             Self::Block => 64,
             Self::Net => 8,
             Self::Input => 8,
+            Self::Tpm => 1,
         }
     }
 
@@ -251,6 +274,17 @@ impl Class {
                     },
                 })
                 .collect(),
+            Self::Tpm => TPM_DEVICES
+                .iter()
+                .map(|tpm| Device {
+                    name: String::from(tpm.name),
+                    kind: DeviceKind::Tpm {
+                        major: tpm.major,
+                        minor: tpm.minor,
+                        version_major: tpm.version_major,
+                    },
+                })
+                .collect(),
         }
     }
 }
@@ -286,6 +320,11 @@ pub(super) enum DeviceKind {
         devname: &'static str,
         label: &'static str,
     },
+    Tpm {
+        major: u32,
+        minor: u32,
+        version_major: u32,
+    },
 }
 
 impl Device {
@@ -304,7 +343,8 @@ impl DeviceKind {
         match self {
             Self::Tty { major, minor }
             | Self::Block { major, minor, .. }
-            | Self::Input { major, minor, .. } => Some((*major, *minor)),
+            | Self::Input { major, minor, .. }
+            | Self::Tpm { major, minor, .. } => Some((*major, *minor)),
             Self::Net { .. } => None,
         }
     }

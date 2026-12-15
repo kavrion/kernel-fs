@@ -1,6 +1,8 @@
 //! Host tests for the minimal cgroup v2 driver.
 
 mod attributes;
+mod cpu;
+mod events;
 mod memory;
 mod pids;
 mod tree;
@@ -15,7 +17,7 @@ use crate::vfs::{FileSystem, InodeRef};
 
 use super::*;
 
-/// Serializes tests that install the global process hooks.
+/// Serializes tests that install global cgroup hooks (process, event, CPU).
 static HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn mounted() -> InodeRef {

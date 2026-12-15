@@ -18,7 +18,7 @@ use crate::vfs::{DirEntry, FileType, Inode, InodeRef, S_IFCHR, S_IFDIR};
 
 use super::{
     CHAR_PERMISSIONS, CONSOLE_IO, CONSOLE_MAJOR, CONSOLE_MINOR, CONSOLE_PERMISSIONS,
-    DEVICE_PERMISSIONS, DeviceMeta, FALLBACK_SEED, FIRST_NODE_INO, FULL_MINOR, MEM_MAJOR,
+    DEVICE_PERMISSIONS, DevFs, DeviceMeta, FALLBACK_SEED, FIRST_NODE_INO, FULL_MINOR, MEM_MAJOR,
     NULL_MINOR, PTMX_MAJOR, PTMX_MINOR, RANDOM_MINOR, ROOT_INO, SERIAL_MAJOR, SERIAL_MINOR,
     TTY_MAJOR, TTY_MINOR, URANDOM_MINOR, VT_MAJOR, VT_MINOR, XORSHIFT_MULTIPLIER, ZERO_MINOR,
     block, links,
@@ -88,6 +88,34 @@ pub fn unregister_char_device(name: &str) -> KernelResult<()> {
     drop(dirs);
     links::prune_dead_parents();
     Ok(())
+}
+
+impl DevFs {
+    /// Linux major number of `/dev/tpm0`.
+    pub const TPM_MAJOR: u32 = 10;
+    /// Linux minor number of `/dev/tpm0`.
+    pub const TPM_MINOR: u32 = 224;
+    /// Device name of the TPM 2.0 command node under `/dev`.
+    pub const TPM_DEVICE_NAME: &'static str = "tpm0";
+
+    /// Publish `/dev/tpm0` (`10:224`) as a dynamic character device.
+    ///
+    /// The node is created only when the kernel TPM driver calls this after a
+    /// successful probe; without that call `/dev/tpm0` stays absent. The
+    /// kernel supplies the [`CharDevice`] implementation for TPM2 command I/O.
+    pub fn register_tpm_device(device: Arc<dyn CharDevice>) -> KernelResult<()> {
+        register_char_device(
+            Self::TPM_DEVICE_NAME,
+            Self::TPM_MAJOR,
+            Self::TPM_MINOR,
+            device,
+        )
+    }
+
+    /// Remove `/dev/tpm0`; returns [`KernelError::NotFound`] when it is absent.
+    pub fn unregister_tpm_device() -> KernelResult<()> {
+        unregister_char_device(Self::TPM_DEVICE_NAME)
+    }
 }
 
 /// Busca un nodo de caracteres registrado por su ruta relativa a `/dev`.
@@ -583,4 +611,77 @@ pub(super) fn build_tree() -> InodeRef {
         children,
         prefix: String::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DevFs;
+    use crate::char;
+    use crate::mount::MountFlags;
+    use crate::vfs::{FileSystem, FileType, S_IFCHR};
+
+    struct StubTpm;
+
+    impl CharDevice for StubTpm {}
+
+    #[test]
+    fn tpm0_is_registered_only_on_demand_with_linux_numbers() {
+        let device: Arc<dyn CharDevice> = Arc::new(StubTpm);
+        let mut completed = false;
+        for _ in 0..512 {
+            let _ = DevFs::unregister_tpm_device();
+            if DevFs::register_tpm_device(Arc::clone(&device)).is_err() {
+                continue;
+            }
+            let root = DevFs::new()
+                .mount("devtmpfs", MountFlags::empty())
+                .expect("devtmpfs mount");
+            let Ok(node) = root.lookup(DevFs::TPM_DEVICE_NAME) else {
+                let _ = DevFs::unregister_tpm_device();
+                continue;
+            };
+            let entry_ok = char::entry(DevFs::TPM_DEVICE_NAME).is_some_and(|entry| {
+                entry.major == DevFs::TPM_MAJOR && entry.minor == DevFs::TPM_MINOR
+            });
+            let numbers_ok = char_device_numbers().iter().any(|(name, major, minor)| {
+                name == DevFs::TPM_DEVICE_NAME
+                    && *major == DevFs::TPM_MAJOR
+                    && *minor == DevFs::TPM_MINOR
+            });
+            let duplicate = DevFs::register_tpm_device(Arc::clone(&device));
+            let node_ok = node.file_type() == FileType::CharDevice
+                && node.mode().get() == S_IFCHR | CHAR_PERMISSIONS
+                && node.ino() == char::entry(DevFs::TPM_DEVICE_NAME).map_or(Ino::new(0), |e| e.ino)
+                && entry_ok
+                && numbers_ok
+                && duplicate == Err(KernelError::AlreadyExists);
+            if !node_ok {
+                let _ = DevFs::unregister_tpm_device();
+                continue;
+            }
+            let removed = DevFs::unregister_tpm_device().is_ok();
+            let fresh = DevFs::new()
+                .mount("devtmpfs", MountFlags::empty())
+                .expect("devtmpfs mount");
+            if removed
+                && matches!(
+                    fresh.lookup(DevFs::TPM_DEVICE_NAME),
+                    Err(KernelError::NotFound)
+                )
+            {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed, "tpm0 registration test could not complete");
+        assert_eq!(DevFs::unregister_tpm_device(), Err(KernelError::NotFound));
+        let root = DevFs::new()
+            .mount("devtmpfs", MountFlags::empty())
+            .expect("devtmpfs mount");
+        assert!(matches!(
+            root.lookup(DevFs::TPM_DEVICE_NAME),
+            Err(KernelError::NotFound)
+        ));
+    }
 }

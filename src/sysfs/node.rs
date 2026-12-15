@@ -52,18 +52,18 @@ pub(super) const DIR_MODE: u32 = S_IFDIR | 0o555;
 const DEVICE_INO_STRIDE: u64 = 8;
 /// First inode of the `/sys/dev/{char,block}` symlinks.
 ///
-/// The class link range occupies 768..967, so 1024 keeps both link families
+/// The class link range starts at 2048, so 4096 keeps both link families
 /// separate from the device tree and leaves room for future classes.
-const DEV_LINK_INO_BASE: u64 = 1024;
+const DEV_LINK_INO_BASE: u64 = 4096;
 /// Inode gap between the link ranges of two classes. It is larger than the
 /// 64-device capacity of the block class.
 const DEV_LINK_CLASS_STRIDE: u64 = 128;
 /// First inode of the `/sys/class/<class>/<device>` symlinks.
 ///
-/// The device ranges end at 767 (input slot 7, attribute index 6) and the
-/// `/sys/dev` links start at 1024; 768 leaves 256 slots, enough for the
-/// 3 + 64 + 8 + 8 class links with a 64-slot stride.
-const CLASS_LINK_INO_BASE: u64 = 768;
+/// The device ranges end at 775 (tpm slot 0, attribute index 6) and the
+/// `/sys/dev` links start at 4096; 2048 leaves room for the 5 + 64 + 8 + 8 + 1
+/// class links with a 64-slot stride.
+const CLASS_LINK_INO_BASE: u64 = 2048;
 /// Inode gap between the class link ranges of two classes.
 const CLASS_LINK_CLASS_STRIDE: u64 = 64;
 

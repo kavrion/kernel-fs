@@ -53,10 +53,39 @@ impl Hostname {
 
 static HOSTNAME: SpinLock<Hostname> = SpinLock::new(Hostname::new());
 
+const DEFAULT_DOMAINNAME: &[u8] = b"(none)";
+
+struct DomainName {
+    bytes: [u8; HOSTNAME_MAX],
+    len: usize,
+}
+
+impl DomainName {
+    const fn new() -> Self {
+        let mut bytes = [0u8; HOSTNAME_MAX];
+        let mut index = 0;
+        while index < DEFAULT_DOMAINNAME.len() {
+            bytes[index] = DEFAULT_DOMAINNAME[index];
+            index += 1;
+        }
+        Self {
+            bytes,
+            len: DEFAULT_DOMAINNAME.len(),
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+static DOMAINNAME: SpinLock<DomainName> = SpinLock::new(DomainName::new());
+
 /// Files under `/proc/sys`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SysFile {
     Hostname,
+    Domainname,
     OsType,
     OsRelease,
     Version,
@@ -70,6 +99,7 @@ impl SysFile {
     fn index(self) -> u64 {
         match self {
             Self::Hostname => 1,
+            Self::Domainname => 9,
             Self::OsType => 2,
             Self::OsRelease => 3,
             Self::Version => 4,
@@ -81,13 +111,21 @@ impl SysFile {
     }
 
     fn writable(self) -> bool {
-        matches!(self, Self::Hostname | Self::FileMax | Self::NrOpen)
+        matches!(
+            self,
+            Self::Hostname | Self::Domainname | Self::FileMax | Self::NrOpen
+        )
     }
 
     fn content(self) -> Vec<u8> {
         match self {
             Self::Hostname => {
                 let mut data = HOSTNAME.lock().as_bytes().to_vec();
+                data.push(b'\n');
+                data
+            }
+            Self::Domainname => {
+                let mut data = DOMAINNAME.lock().as_bytes().to_vec();
                 data.push(b'\n');
                 data
             }
@@ -103,7 +141,7 @@ impl SysFile {
 
     fn write(self, data: &[u8]) -> KernelResult<usize> {
         match self {
-            Self::Hostname => {
+            Self::Hostname | Self::Domainname => {
                 let text = core::str::from_utf8(data)
                     .map_err(|_| KernelError::InvalidArgument)?
                     .trim_end_matches(['\n', '\r']);
@@ -114,10 +152,17 @@ impl SysFile {
                 {
                     return Err(KernelError::InvalidArgument);
                 }
-                let mut hostname = HOSTNAME.lock();
-                hostname.bytes = [0u8; HOSTNAME_MAX];
-                hostname.bytes[..text.len()].copy_from_slice(text.as_bytes());
-                hostname.len = text.len();
+                if matches!(self, Self::Hostname) {
+                    let mut hostname = HOSTNAME.lock();
+                    hostname.bytes = [0u8; HOSTNAME_MAX];
+                    hostname.bytes[..text.len()].copy_from_slice(text.as_bytes());
+                    hostname.len = text.len();
+                } else {
+                    let mut domainname = DOMAINNAME.lock();
+                    domainname.bytes = [0u8; HOSTNAME_MAX];
+                    domainname.bytes[..text.len()].copy_from_slice(text.as_bytes());
+                    domainname.len = text.len();
+                }
                 Ok(data.len())
             }
             Self::FileMax | Self::NrOpen => {
@@ -208,6 +253,7 @@ impl SysNode {
             },
             Self::Kernel => match name {
                 "hostname" => Some(Self::File(SysFile::Hostname)),
+                "domainname" => Some(Self::File(SysFile::Domainname)),
                 "ostype" => Some(Self::File(SysFile::OsType)),
                 "osrelease" => Some(Self::File(SysFile::OsRelease)),
                 "version" => Some(Self::File(SysFile::Version)),
@@ -233,6 +279,7 @@ impl SysNode {
             Self::Root => &[("kernel", Self::Kernel), ("fs", Self::Fs)],
             Self::Kernel => &[
                 ("cap_last_cap", Self::File(SysFile::CapLastCap)),
+                ("domainname", Self::File(SysFile::Domainname)),
                 ("hostname", Self::File(SysFile::Hostname)),
                 ("osrelease", Self::File(SysFile::OsRelease)),
                 ("ostype", Self::File(SysFile::OsType)),

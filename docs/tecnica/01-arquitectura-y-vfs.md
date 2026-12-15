@@ -37,12 +37,12 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 
 | Módulo | Contenido |
 |---|---|
-| `vfs` | Traits, `InodeFile`, `Vfs`, `DirEntry`, `StatFs`, bits `S_IF*` |
+| `vfs` | `mod.rs` (re-exports), `node.rs` (traits `Inode`/tipos/caché), `file.rs` (`InodeFile`, `FileSystem`, `Mount`), `permissions.rs` (DAC POSIX, `Credentials`, `AccessMode`, `InodeMeta`), `walk.rs` (path walk con symlinks y `*_as`), `registry.rs` (`Vfs` sobre `MountNamespace`, variantes `*_as`) y `tests.rs` + `tests/{walk,permissions,mount_api}.rs` |
 | `path` | Normalización léxica, join contra `cwd`, split y validación |
-| `mount` | Flags, punto de montaje e identidad `id` estable (`AtomicU64`); `covering_mount`/`mount_id_for_path` |
+| `mount` | `mount.rs` (flags, `MountPoint`, id estable) + `attrs.rs` (`MOUNT_ATTR_*`, `MountAttrUpdate`), `namespace.rs` (`MountNamespace`, registro/initial/unshare, propagación no-op) y `tree.rs` (`DetachedMountTree`, `OpenTree`); `covering_mount`/`mount_id_for_path` |
 | `block` | Trait `BlockDevice`, `BLOCK_SIZE` y `PartitionDevice` |
 | `partition` | Parser MBR/GPT, CRC32, protective MBR y `Partition` |
-| `tmpfs` | Driver en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadata mutable, rename vía take/put y xattrs `user.*` |
+| `tmpfs` | `mod.rs` (fachada y `FileSystem`), `node.rs` (almacén y contabilidad `TmpAccounting`), `inode.rs` (operaciones `Inode`), `options.rs` (`mode=`/`size=`) y tests |
 | `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
 | `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
 | `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device` con caché de bloques por montaje, `Ext4Inode` con caché de inodo compartida (`inode_cache.rs`) y overrides de metadata en memoria (`meta.rs`) |
@@ -52,6 +52,37 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 | `procfs` | procfs con backend dinámico (`ProcBackend`), `fdinfo`, nodos de login (`loginuid`/`uid_map`/`limits`) y fallback estático |
 | `sysfs` | Árbol sintético de dispositivos con symlinks de clase, `/sys/dev`, atributos y `uevent` escribible con hook |
 | `devfs` | devtmpfs con nodos de carácter, callbacks de consola, registro global de dispositivos de bloque (`S_IFBLK`), caracteres dinámicos y symlinks dinámicos (`devfs/mod.rs`, `devfs/nodes.rs`, `devfs/block.rs`, `devfs/links.rs`) |
+
+### Permisos POSIX y `Vfs` con credenciales
+
+`vfs/permissions.rs` implementa el DAC POSIX y los overrides de Linux:
+
+- `Credentials { uid, gid, groups[32], group_count, capabilities }` usa los IDs
+  de filesystem (`fsuid`/`fsgid`) y una máscara de capabilities; `Credentials::root()`
+  (uid 0, todas las capabilities) conserva el comportamiento histórico de las
+  APIs sin credenciales. `with_groups` rechaza más de 32 grupos con `EINVAL`.
+- `InodeMeta { mode, uid, gid }` evalúa los bits owner/group/other, con
+  owner si `uid` coincide, group si `gid` coincide o está en `groups`, y other
+  en el resto. `AccessMode(R/W/X)`; `F_OK` siempre concede.
+- Root (uid 0) o `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` saltan lectura y
+  escritura, pero ejecución/búsqueda exige al menos un bit `0o111` y la
+  capability adecuada (directorio: `CAP_DAC_READ_SEARCH`; fichero:
+  `CAP_DAC_OVERRIDE`). Un directorio sin bits de ejecución no se atraviesa ni
+  como root.
+- `check_open` traduce `O_RDONLY`/`O_WRONLY`/`O_RDWR` y añade `W` con
+  `O_TRUNC`; `check_create` exige `W|X` en el directorio; `check_write`/
+  `check_truncate` rechazan directorios con `EISDIR`; `check_delete` exige
+  `W|X` y aplica el bit sticky (`S_ISVTX`: solo owner del victim, owner del
+  directorio, root o `CAP_FOWNER`; si no `EPERM`); `check_rename` comprueba
+  padre origen (`check_delete`) y destino (`check_create`).
+- `Vfs` conserva las APIs sin credenciales con `Credentials::root()` y añade
+  variantes `resolve_as`, `resolve_nofollow_as`, `resolve_relative_as`,
+  `resolve_from_root_with_as`, `open_as`, `create_as`, `mkdir_as`,
+  `unlink_as`, `rmdir_as`, `parent_as`, `check_access` y `may_access`; el
+  walker (`walk_mount_as`, `walk_mount_nofollow_as`) valida el permiso `X` de
+  cada directorio recorrido. `kernel` ya mapea las credenciales del proceso a
+  `kernel_fs::vfs::Credentials` en `kernel/src/vfs/permissions.rs` y usa estas
+  variantes en resolución y mutaciones; el `umask` sigue pendiente.
 
 ### Contrato de `Inode`
 
@@ -221,8 +252,8 @@ resolviendo bajo lock porque solo se usan con tmpfs.
   montaje que cubre una ruta para `statx` y `fdinfo`. `MountPoint::bind_at`
   clona raíz/flags/nombre con un ID nuevo y `moved_to` conserva el ID al mover.
 - `Vfs::mount` sobremonta: elimina el montaje exacto y los que cuelgan de ese
-  target, y publica el nuevo. La tabla es plana, así que el montaje anterior no
-  queda apilado ni reaparece al desmontar; el último gana.
+  target, y publica el nuevo. La tabla del namespace es plana: el montaje
+  anterior queda tapado sin restauración al desmontar; el último gana.
 - `Vfs::bind_mount(source, target, recursive, flags)` resuelve ambos paths,
   exige que los tipos coincidan (`ENOTDIR` si no) y clona el subárbol con
   `MS_REC`. El bind de fichero conserva el mismo inodo; el de directorio
@@ -239,6 +270,18 @@ resolviendo bajo lock porque solo se usan con tmpfs.
 - `MountFlags` es interno del kernel, no el ABI `MS_*` de `mount(2)`; la
   traducción de `MS_*` (incluidos `MS_BIND`/`MS_REC`/`MS_MOVE`/`MS_REMOUNT` y
   la propagación como no-op) vive en el crate `kernel`.
+- `MountPoint`/`MountNamespace` añaden `attrs.rs` (`flags_from_mount_attrs`
+  para `fsmount`, `validate_mount_attrs`, `MountAttrUpdate { set, clear }` y
+  `apply_mount_attr_update` para `mount_setattr`; `NOSYMFOLLOW` se acepta e
+  ignora, `IDMAP` y bits desconocidos `EINVAL`) y `tree.rs`
+  (`open_tree`: `OpenTree::Reference` o `DetachedMountTree` aislado;
+  `clone_mount_tree(target, recursive)` rebasa los descendientes bajo `/`;
+  `attach_mount_tree` remapea bajo el destino con IDs nuevos sin tocar el
+  origen).
+- `Vfs` delega en `MountNamespace` y añade `namespace()`, `namespace_mut()`,
+  `from_namespace`, `into_namespace`, `replace_namespace`,
+  `clone_namespace`, `set_propagation`, `set_mount_attrs`, `open_tree`,
+  `clone_mount_tree`, `attach_mount_tree` y `mounts()`.
 - `MountFlags::RDONLY` se aplica en `Vfs::open`: abrir para escritura devuelve
   `EROFS`. El kernel también comprueba el flag antes de `mkdir`, `mknod`,
   `symlink`, `link`, `rename`, `chmod`, `chown`, `set_times` y
@@ -247,9 +290,18 @@ resolviendo bajo lock porque solo se usan con tmpfs.
   `NinePFs::new(channel, tag)` y el kernel monta en `/host` con
   `MountFlags::empty`, de modo que las mutaciones llegan al share. El montaje 9p
   no se elige desde `mount(2)`; lo compone el arranque.
-- No hay namespaces de montaje por proceso ni propagación real todavía: la
-  tabla es global y `MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE` se
-  aceptan como no-op controlado. Rename/link se limitan
+- `MountNamespace` encapsula la tabla y es clonable (`unshare()` copia
+  entradas e IDs y aísla los cambios posteriores); `MountNamespaceRegistry`
+  mantiene el namespace inicial (`initial_namespace`,
+  `install_initial_namespace`, `set_initial_namespace`,
+  `unshare_mount_namespace`). `mount`, `mount_fs`, `mount_fs_with_data`,
+  `bind_mount`, `remount`, `move_mount`, `umount`, `umount_detach`,
+  `set_mount_attrs` y propagación viven en el namespace. El kernel aún no
+  expone un namespace por proceso.
+- La propagación (`MountPropagation`: `Shared`/`Slave`/`Private`/`Unbindable`)
+  se valida y se acepta como no-op privado; no hay shared-subtrees reales. El
+  kernel traduce `MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE` a esa
+  API. Rename/link se limitan
   al mismo filesystem: el kernel compara `filesystem_id` y devuelve `EXDEV`, y
   el driver puede rechazarlo con `NotSupported`. 9p expone `filesystem_id` y
   `relative_path`, así que participa en `link`/`rename` nativos aunque su

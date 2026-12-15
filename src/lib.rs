@@ -56,14 +56,19 @@ pub use devfs::DevFs;
 pub use devpts::DevPtsFs;
 pub use ext4::Ext4;
 pub use ext4_fs::{Ext4Device, Ext4Fs};
-pub use mount::{MountFlags, MountPoint};
+pub use mount::{
+    DetachedMountTree, MountAttrUpdate, MountFlags, MountNamespace, MountNamespaceRegistry,
+    MountPoint, MountPropagation, OpenTree, apply_mount_attr_update, flags_from_mount_attrs,
+    initial_namespace, install_initial_namespace, set_initial_namespace, unshare_mount_namespace,
+};
 pub use ninep::{NinePChannel, NinePFs, NinePInode, Qid};
 pub use overlay::{OverlayConfig, OverlayFs};
 pub use partition::{Partition, PartitionKind, read_partitions, read_partitions_with_capacity};
 pub use procfs::ProcFs;
 pub use sysfs::SysFs;
-pub use tmpfs::Tmpfs;
+pub use tmpfs::{Tmpfs, TmpfsMountOptions, parse_mount_options};
 pub use vfs::{
-    CacheId, DirEntry, File, FileSystem, FileType, Inode, InodeFile, InodeRef, ModifyHook, Mount,
-    StatFs, Vfs, next_fs_id, set_modify_hook,
+    ALL_CAPABILITIES, AccessMode, CacheId, Credentials, DirEntry, File, FileSystem, FileType,
+    Inode, InodeFile, InodeMeta, InodeRef, MAX_GROUPS, ModifyHook, Mount, StatFs, Vfs, next_fs_id,
+    set_modify_hook,
 };

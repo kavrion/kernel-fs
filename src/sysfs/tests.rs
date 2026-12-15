@@ -117,7 +117,9 @@ fn dev_char_and_block_map_numbers_to_the_device_directory() {
     assert_eq!(chars.ino(), Ino::new(DEV_CHAR_INO));
     expect_names(
         &chars,
-        &[".", "..", "4:1", "4:64", "5:0", "5:1", "5:2", "13:64"],
+        &[
+            ".", "..", "4:1", "4:64", "5:0", "5:1", "5:2", "10:224", "13:64",
+        ],
     );
 
     let serial = chars.lookup("4:64").unwrap();
@@ -158,12 +160,14 @@ fn dev_links_keep_a_distinct_inode_from_the_target() {
     let root = mounted();
     for (link, target) in [
         ("dev/char/4:64", "devices/virtual/tty/ttyS0"),
+        ("dev/char/10:224", "devices/virtual/tpm/tpm0"),
         ("dev/char/13:64", "devices/virtual/input/event0"),
         ("dev/block/253:0", "devices/virtual/block/nvme0n1"),
         ("class/tty/ttyS0", "devices/virtual/tty/ttyS0"),
         ("class/block/vda", "devices/virtual/block/vda"),
         ("class/net/eth0", "devices/virtual/net/eth0"),
         ("class/input/event0", "devices/virtual/input/event0"),
+        ("class/tpm/tpm0", "devices/virtual/tpm/tpm0"),
     ] {
         let link_node = lookup(&root, link);
         let target_node = lookup(&root, target);
@@ -179,16 +183,19 @@ fn dev_links_keep_a_distinct_inode_from_the_target() {
 }
 
 #[test]
-fn class_lists_the_four_subsystems() {
+fn class_lists_the_five_subsystems() {
     let root = mounted();
     let class = root.lookup("class").unwrap();
     assert_eq!(class.ino(), Ino::new(CLASS_INO));
-    expect_names(&class, &[".", "..", "tty", "block", "net", "input"]);
+    expect_names(&class, &[".", "..", "tty", "block", "net", "input", "tpm"]);
     assert_eq!(class.lookup("missing").err(), Some(KernelError::NotFound));
 
     let virtual_root = lookup(&root, "devices/virtual");
     assert_eq!(virtual_root.ino(), Ino::new(DEVICES_VIRTUAL_INO));
-    expect_names(&virtual_root, &[".", "..", "tty", "block", "net", "input"]);
+    expect_names(
+        &virtual_root,
+        &[".", "..", "tty", "block", "net", "input", "tpm"],
+    );
     assert_eq!(
         lookup(&root, "devices").ino(),
         Ino::new(DEVICES_INO),
@@ -631,6 +638,7 @@ fn inodes_are_unique_and_stable_across_both_views() {
         (Class::Block, "vda"),
         (Class::Net, "eth0"),
         (Class::Input, "event0"),
+        (Class::Tpm, "tpm0"),
     ] {
         let class_device = lookup(&root, &format!("class/{}/{name}", class.name()));
         let virtual_device = lookup(&root, &format!("devices/virtual/{}/{name}", class.name()));

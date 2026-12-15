@@ -22,6 +22,37 @@ código de kernel. Una FIFO no tiene buffer en el inodo: `read`/`write`/`truncat
 directos devuelven `ENXIO`/`EINVAL` porque la E/S la resuelve la capa de
 descriptores del kernel.
 
+### Opciones de montaje `mode=` y `size=`
+
+`tmpfs/options.rs` parsea el `data` de `mount(2)`/`fsconfig` como lista
+separada por comas (tokens vacíos ignorados):
+
+- `mode=` acepta octal estricto (`0`–`7`, hasta `0o7777`; `0755`, `1777`);
+  vacío, `mode` sin `=`, dígitos no octales, `0x…`, negativos o > `0o7777`
+  devuelven `EINVAL`. Sin `mode=` la raíz usa `TMPFS_DEFAULT_ROOT_MODE =
+  0o755`; `root_permissions()` aplica el recorte `& 0o7777`.
+- `size=` acepta dígitos decimales con sufijo binario opcional `K`/`M`/`G`
+  (mayúscula o minúscula; `K=1024`, `M=1024²`, `G=1024³`) y sin sufijo bytes;
+  vacío, negativos, sufijos desconocidos (`T`, `KB`), no dígitos o overflow
+  devuelven `EINVAL`.
+- Opciones desconocidas o flags sueltos (`nr_inodes=`, `ro`, ...) se ignoran;
+  valores duplicados: gana el último. `TMPFS_UNLIMITED` (`u64::MAX`) representa
+  sin límite.
+- `Tmpfs::with_options`/`with_mount_data` construyen la instancia con opciones
+  ya aplicadas; `apply_mount_options`/`apply_mount_data` aplican `mode` a la
+  raíz y fijan el límite de tamaño, y `Tmpfs::mount_with_data` lo hace al
+  montar desde el VFS.
+
+La contabilidad (`TmpAccounting { used, limit }`) suma **solo los bytes vivos
+de ficheros regulares** (crecimientos por `write`/`truncate`/`fallocate`, menos
+shrink y datos liberados al morir el último `Arc` del inodo; hard links
+comparten el `Arc`). `write`/`truncate`/`fallocate` comprueban primero el tope
+por fichero (`TMPFS_MAX_FILE_SIZE`, `EFBIG`) y después reservan el crecimiento;
+si el límite `size=` se supera devuelve `ENOSPC` y no cambia los datos. Un
+`size=0` rechaza cualquier crecimiento (`ENOSPC`) salvo escrituras de longitud
+cero. `used_bytes()`/`size_limit()` exponen el estado; los metadatos y xattrs no
+consumen este cupo.
+
 `TmpInode` declara `cache_id = Some((fs_id, ino))` y `shared_writable = true`,
 pero conserva `cache_sharable = false`. Los mapeos `MAP_SHARED` de ficheros
 tmpfs (RO o RW) comparten las páginas pinneadas del page cache; el kernel
@@ -633,6 +664,29 @@ escritura con `EROFS`.
 ## 8. cgroup2
 
 El driver `Cgroup2Fs` publica una jerarquía unificada de cgroup v2 en memoria.
+`Cgroup2Mount` permite conservar un árbol con `root()`/`handle(path)` y
+`CgroupHandle` expone `path()`, `ino()`, `lookup()`, `cpu_times()`,
+`add_cpu_usage(ns)` y `add_cpu_time(usage_ns, user_ns, system_ns)`; los handles
+sobreviven a `rmdir` y devuelven `NotFound` al tocar un nodo eliminado.
+
+**Eventos.** `set_event_hook(hook)` instala `CgroupEventHook = fn(&CgroupEvent)`;
+`CgroupEvent { path, ino, kind }` usa `CgroupEventKind::{Populated, Frozen,
+Removed}` y el `path` relativo a la raíz (`/`, `/a/b`), con el mismo `ino`
+sintético que el directorio. Los eventos se recogen bajo el lock del árbol y se
+emiten después de soltarlo (el hook puede leer atributos o reentrar); `rmdir`
+sigue el orden: desengancha del padre, emite `Removed` mientras el estado del
+nodo aún existe, libera el nodo y después emite los `Populated` del padre.
+`populated` es recursivo en nodos no raíz y la raíz conserva el valor histórico
+2; una escritura duplicada no emite evento. `cgroup.threads` puebla el cgroup
+sin contar en `pids.current` (que solo cuenta `cgroup.procs`), y `pids.events`
+es estable (`max 0\n`).
+
+**CPU.** `cpu.stat` informa `usage_usec`, `user_usec` y `system_usec` desde los
+contadores del nodo (`CpuTimes`, saturantes) o, si `set_cpu_stat_hook` devuelve
+`Some(CpuTimes)`, desde el hook sin lock; `cpu.max` usa `max <period>` con
+periodo por defecto 100000 µs y acepta periodo 1000..=1 000 000; `cpu.weight`
+acepta 1..=10 000 y por defecto es 100. Los límites se guardan pero no se
+aplican (no hay scheduler ni contabilidad real).
 Cada `mount` crea un árbol vacío con raíz en el inodo 1; `mkdir` y `rmdir`
 crean y retiran nodos, y cada directorio expone los atributos estándar. Los
 directorios son `0755`, los atributos `0644`, todos con owner `0:0`. Los inodos
@@ -654,7 +708,19 @@ tokens `+controlador`/`-controlador`, `procs`/`threads` validan PIDs contra los
 hooks, `freeze` acepta `0`/`1`, `kill` acepta `1` y los atributos de solo
 lectura devuelven `EROFS`.
 
+### Atributos cpu.*
+
+| Archivo | Lectura | Escritura |
+|---|---|---|
+| `cpu.max` | `max 100000` por defecto | `max <period>` o `<quota> <period>`; periodo 1000..=1 000 000 µs; formato inválido `EINVAL` |
+| `cpu.weight` | `100` por defecto | 1..=10 000; otro `EINVAL` |
+| `cpu.stat` | `usage_usec`, `user_usec`, `system_usec` del nodo o del hook | `EROFS` |
+
+Los valores son contadores de laboratorio (nanosegundos monótonos saturantes
+convertidos a microsegundos); no hay scheduler ni cuota aplicada.
+
 ### Atributos memory.*
+
 
 Todos los nodos exponen los mismos archivos; los valores siguen un modelo de
 laboratorio sin contabilidad:
@@ -699,11 +765,13 @@ El modelo de PIDs es local al nodo y no hay notificación de salida de procesos:
 - Una escritura en `cgroup.procs` valida cada PID (distinto de cero y aceptado
   por el hook `PidExists`) y luego lo inserta, ordenado y sin duplicados, en el
   nodo destino. La escritura es atómica: si un PID falla, no se registra
-  ninguno.
-- `cgroup.threads` comparte la validación pero no registra nada: los threads no
-  cuentan como procesos.
+  ninguno. `cgroup.threads` hace lo mismo en la lista de hilos del nodo.
+- `cgroup.threads` comparte la validación y registra los TIDs deduplicados por
+  nodo en su propia lista; un cgroup con solo hilos queda `populated 1` pero
+  `pids.current` sigue a `0` (solo cuenta `cgroup.procs`).
 - `pids.current` es el número de PIDs registrados en el propio nodo; no agrega
-  descendientes. `pids.peak` guarda el mayor valor que alcanzó ese contador.
+  descendientes. `pids.peak` guarda el mayor valor que alcanzó ese contador;
+  `pids.events` publica siempre `max 0\n` (estable).
 - `pids.max` se almacena pero no se aplica: se pueden registrar más PIDs que el
   límite, igual que el kernel permite `pids.current > pids.max` mediante
   migraciones, y `pids.events:max` permanece a `0`.
@@ -712,11 +780,12 @@ El modelo de PIDs es local al nodo y no hay notificación de salida de procesos:
   PIDs registrados y los descarta con el nodo.
 
 `cgroup.events:populated` es coherente con ese estado: en nodos no raíz vale
-`1` si el nodo o algún descendiente tiene PIDs registrados y `0` en caso
-contrario. La raíz conserva el valor histórico de laboratorio `2` para no
-romper a los consumidores existentes. `cgroup.procs` de lectura mantiene el
-contrato previo: con hook devuelve el PID actual; sin hook, vacío. No lista los
-PIDs registrados.
+`1` si el nodo o algún descendiente tiene PIDs o hilos registrados y `0` en caso
+contrario; `frozen` refleja `cgroup.freeze`. Los cambios de `populated` y
+`frozen` avisan al hook `CgroupEventHook` fuera del lock del árbol; la raíz
+conserva el valor histórico de laboratorio `2` y no emite eventos de población.
+`cgroup.procs` de lectura mantiene el contrato previo: con hook devuelve el PID
+actual; sin hook, vacío. No lista los PIDs registrados.
 
 ### Errores y hooks
 
@@ -731,11 +800,21 @@ PIDs registrados.
   gestionan el estado global. Sin hooks, `cgroup.procs` lee vacío y cualquier
   PID distinto de cero es válido; con hooks, la lectura devuelve el PID actual
   y la escritura exige que `pid_exists` lo acepte.
+- `set_event_hook`/`clear_event_hook` (eventos `Populated`/`Frozen`/`Removed`)
+  y `set_cpu_stat_hook`/`clear_cpu_stat_hook` (override de `cpu.stat`) son
+  opcionales; sin hook de eventos no se notifica a inotify y sin hook de CPU se
+  usan los contadores del nodo. `kernel` registra el hook de eventos al montar
+  `cgroup2` y encola `IN_MODIFY` sobre `cgroup.events` (los `Removed` los emite
+  el VFS con `rmdir`).
 
-Los tests de host cubren el inventario completo de atributos, lecturas por
-defecto, escrituras válidas e inválidas, aislamiento de límites por nodo,
-`EINVAL`/`EROFS`, PIDs deduplicados sin hooks, `populated` recursivo y el
-contrato de hooks.
+Los tests de host (`tests/{attributes,memory,pids,tree,events,cpu}.rs`, 23 en
+total) cubren el inventario completo de atributos, lecturas por defecto,
+escrituras válidas e inválidas, aislamiento de límites por nodo,
+`EINVAL`/`EROFS`, PIDs y hilos deduplicados sin hooks, `populated` recursivo,
+transiciones `populated`/`frozen` con hook sin locks, orden de `rmdir`
+(`Removed` antes de soltar el estado, `Populated` del padre después), `pids.events`
+estable, `cpu.stat`/`cpu.max`/`cpu.weight`, contadores `CgroupHandle` saturantes
+y override por `CpuStatHook`.
 
 ## 9. sysfs
 
