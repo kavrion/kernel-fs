@@ -829,11 +829,11 @@ sin remontar. No hay hotplug ni modelo de buses; el único atributo escribible e
 
 ```text
 /sys
-├── class/{tty,block,net,input}/<device> -> ../../devices/virtual/<class>/<device>
+├── class/{tty,block,net,input,tpm}/<device> -> ../../devices/virtual/<class>/<device>
 ├── dev
 │   ├── char/<major:minor>   -> ../../devices/virtual/<class>/<device>
 │   └── block/<major:minor>  -> ../../devices/virtual/block/<device>
-├── devices/virtual/{tty,block,net,input}/<device>/{dev,uevent,subsystem,...}
+├── devices/virtual/{tty,block,net,input,tpm}/<device>/{dev,uevent,subsystem,...}
 └── fs/cgroup
 ```
 
@@ -881,8 +881,13 @@ ficheros regulares `0444` y `uevent` es `0644`.
 | block | `dev`, `uevent`, `subsystem`, `size` | `dev`/`uevent` con el par vivo; `size` en sectores de 512 bytes |
 | net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `INTERFACE=eth0\n` |
 | input | `dev`, `uevent`, `subsystem` | major 13 y `DEVNAME=input/event0` |
+| tpm | `dev`, `uevent`, `subsystem`, `tpm_version_major` | `10:224\n`; `MAJOR=10\nMINOR=224\nDEVNAME=tpm0\n`; `2\n`; enlace a `/sys/class/tpm` |
 
-En el modelo actual la clase `tty` publica los cinco nodos del replay de
+En el modelo actual la clase `tpm` publica `tpm0` con `dev=10:224`,
+`uevent` canónico, `subsystem` y `tpm_version_major=2` de solo lectura, más el
+symlink `/sys/dev/char/10:224` y `/sys/devices/virtual/tpm/tpm0`. El nodo
+`/dev/tpm0` solo aparece cuando `kernel` llama a
+`DevFs::register_tpm_device` tras un probe TPM2 correcto. La clase `tty` publica los cinco nodos del replay de
 `kernel/src/net/uevent.rs`: `console` (5:1), `ptmx` (5:2), `tty` (5:0),
 `tty1` (4:1) y `ttyS0` (4:64). Para cada uno, el `DEVPATH` del replay
 `/devices/virtual/tty/<name>` coincide con el directorio canónico
@@ -930,14 +935,14 @@ pub fn clear_uevent_hook();
 
 El hook es un puntero a función sin capturas, protegido por un `SpinLock`; se
 copia fuera del lock antes de invocarlo. Sin hook, la escritura sigue
-devolviendo éxito y no emite nada. El kernel lo registrará desde su capa
-netlink (por ejemplo en `kernel/src/net/uevent.rs`) con
-`kernel_fs::sysfs::set_uevent_hook(on_uevent)`; el callback formatea
-`ACTION`/`DEVPATH`/`SUBSYSTEM`/`DEVNAME`/`MAJOR`/`MINOR` (y `SEQNUM`) y llama a
-`kernel_net::netlink::broadcast_uevent` o al productor equivalente sin bloquear
-ni reentrar en sysfs. `kernel-fs` no depende de `kernel-net` y no toca
-`kernel/src/net`: hasta que otro agente registre el hook, el coldplug sigue
-apoyándose en el replay del inventario al enlazar el socket kernel.
+devolviendo éxito y no emite nada. El kernel lo registra en
+`kernel/src/net/uevent.rs::init()` con
+`kernel_fs::sysfs::set_uevent_hook(on_sysfs_uevent)` al inicializar net y de
+forma perezosa al crear el primer socket `KOBJECT_UEVENT`; el callback formatea
+`ACTION`/`DEVPATH`/`SUBSYSTEM`/`DEVNAME`/`MAJOR`/`MINOR`/`SYNTH_UUID`/`SEQNUM`
+y llama a `kernel_net::netlink::broadcast_uevent` (grupo kernel 1) sin bloquear
+ni reentrar en sysfs. El coldplug sigue apoyándose además en el replay del
+inventario al enlazar el socket kernel.
 
 ### Consumidores: systemd 262, udev y `path_is_mount_point`
 
@@ -977,34 +982,22 @@ publica `ST_RDONLY`, `.device` deja de ser `unsupported` y
 `kernel-fs`; los tests host de sysfs verifican el árbol, la resolución de
 symlinks y la escritura de `uevent` a través de un montaje VFS RW.
 
-### Bloqueos posteriores (fuera de kernel-fs)
+### Integración en kernel (fuera de kernel-fs)
 
 Con `/sys` en read-write, los symlinks de clase y `uevent` escribible, la
-activación real de `dev-ttyS0.device` y el login siguen dependiendo de piezas
-ajenas a este crate:
+integración con systemd/udev ya está en `kernel` y `kernel-net`:
 
-- **Grupo netlink 2.** `kernel-net` sólo acepta el grupo kernel 1
-  (`KOBJECT_UEVENT_GROUPS`); systemd abre su monitor con `MONITOR_GROUP_UDEV`
-  (grupo 2) y `bind` devolvería `EINVAL`, mientras que el broadcast de udev a
-  ese grupo devuelve `EPERM` porque `send_to` rechaza grupos no nulos.
-- **Credenciales SCM y unicast.** `recvmsg` de netlink no entrega
-  `SCM_CREDENTIALS` (`kernel/src/syscall/net.rs`);
-  `sd_device_monitor_receive()` descarta todo datagrama sin credenciales. Esto
-  afecta tanto a udevd recibiendo los `uevent` del kernel como a systemd
-  recibiendo los eventos procesados de udev. Además, udevd reparte el trabajo
-  entre manager y workers con envíos unicast (`nl_pid` no nulo, `nl_groups`
-  cero) y `NetlinkSocket::send_to` sólo los valida y los descarta, así que el
-  worker no llega a procesar el dispositivo.
-- **Hook de re-emisión.** `kernel-fs` expone `set_uevent_hook`; falta que
-  `kernel/src/net/uevent.rs` registre un hook que formatee y difunda el evento
-  sintético. Sin él, `udevadm trigger` ya no recibe `EROFS`, pero los eventos
-  sintéticos no salen al netlink; el replay al enlazar el socket kernel cubre
-  el coldplug de los dispositivos existentes.
-- **Login y servicios.** Después de activar el device unit, journald/logind y
-  el arranque del getty dependen de la API nueva de montaje para credenciales
-  (`fsopen`/`fsconfig`/`fsmount`/`move_mount`), de `prctl(PR_CAP_AMBIENT, ...)`
-  y de `clone3` para el executor, y del acceso a `/dev/ttyS0` por el TTY
-  real.
+- **Grupo netlink 2 y unicast:** `kernel-net` acepta grupos 1/2/3, envíos
+  usuario-usuario unicast/multicast y membresía `SOL_NETLINK`; udevd/manager y
+  workers intercambian eventos por unicast y grupo 2.
+- **Credenciales SCM:** `recvmsg` de netlink entrega `SCM_CREDENTIALS` con
+  `SO_PASSCRED` y el kernel envía `0/0/0` para sus uevent.
+- **Hook de re-emisión:** `kernel/src/net/uevent.rs` registra
+  `on_sysfs_uevent` y difunde las escrituras sintéticas de `/sys/.../uevent` al
+  grupo kernel 1; el replay al enlazar el socket cubre el coldplug.
+- **Login y servicios:** la API nueva de montaje, `prctl(PR_CAP_AMBIENT, ...)`,
+  `clone3` y el acceso a `/dev/ttyS0` están implementados; F6 alcanza
+  `Multi-User System` y el login serie es verde en release KVM.
 
 El antiguo desajuste del monitor de udev ya está resuelto en el kernel:
 `format_mountinfo` (`kernel/src/proc_backend.rs`) publica como primer campo
@@ -1032,15 +1025,17 @@ cargo clippy -p kernel-fs --all-targets --offline -- -D warnings
 cargo fmt --check
 ```
 
-Los tests de `sysfs` (20 en `tests.rs`, 4 en `uevent.rs` y 2 en
-`replay_tests.rs`, 26 en total) cubren el árbol, los atributos, los symlinks
-de clase y `/sys/dev/{char,block}` (tipo, modo, tamaño, payload, inodo distinto
-del objetivo, resolución por el VFS), los cinco tty del replay con su `dev`,
-`uevent` y `subsystem`, `ttyS0` (`dev`/`uevent`/`subsystem` y ausencia de
-`device`/`driver`), la escritura de `uevent` con acciones/UUID/argumentos
-válidos e inválidos, el hook y su ausencia, el evento canónico al escribir por
-`/sys/class/tty/ttyS0/uevent`, `truncate`, `EROFS` en nodos que no deben
-escribirse, la unicidad de inodos y la escritura VFS en montaje RW.
+Los tests de `sysfs` (20 en `tests.rs`, 4 en `uevent.rs`, 2 en
+`replay_tests.rs` y 2 en `tpm_tests.rs`, 28 en total) cubren el árbol, los
+atributos, los symlinks de clase y `/sys/dev/{char,block}` (tipo, modo, tamaño,
+payload, inodo distinto del objetivo, resolución por el VFS), los cinco tty del
+replay con su `dev`, `uevent` y `subsystem`, `ttyS0` (`dev`/`uevent`/`subsystem`
+y ausencia de `device`/`driver`), `tpm0` (`dev=10:224`, `uevent`,
+`tpm_version_major=2` y `/sys/dev/char/10:224`), la escritura de `uevent` con
+acciones/UUID/argumentos válidos e inválidos, el hook y su ausencia, el evento
+canónico al escribir por `/sys/class/tty/ttyS0/uevent`, `truncate`, `EROFS` en
+nodos que no deben escribirse, la unicidad de inodos y la escritura VFS en
+montaje RW.
 
 QEMU, en orden (sólo el operador del smoke):
 

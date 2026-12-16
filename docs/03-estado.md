@@ -104,25 +104,25 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   redirect_dir ni workdir real. La implementación se reparte entre
   `overlay.rs`, `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. El
   prefijo `.wh.` queda reservado en upper.
-- sysfs: árbol sintético con `/sys/class/{tty,block,net,input}/<device>` como
-  symlinks relativos a `/sys/devices/virtual/<class>/<device>` y el mapa
+- sysfs: árbol sintético con `/sys/class/{tty,block,net,input,tpm}/<device>`
+  como symlinks relativos a `/sys/devices/virtual/<class>/<device>` y el mapa
   inverso `/sys/dev/{char,block}/MAJ:MIN`. Cada dispositivo publica `dev`,
   `uevent` y `subsystem` (más `size`/`ifindex`/`type`/`address` según la clase);
-  `size` de bloque queda visible también a través del symlink de clase. `uevent`
-  es `0644`: valida acciones/UUID/argumentos, acepta `truncate` y llama al hook
+  `tpm0` añade `tpm_version_major=2` y `dev=10:224`; `size` de bloque queda
+  visible también a través del symlink de clase. `uevent` es `0644`: valida
+  acciones/UUID/argumentos, acepta `truncate` y llama al hook
   `set_uevent_hook` con `Uevent { action, devpath, subsystem, devname, major,
   minor, uuid }`; el resto de mutaciones devuelve `EROFS`. El inventario de
-  block sale de devfs y `eth0`/`event0` son fijos de laboratorio; la clase
-  `tty` cubre los cinco nodos del replay (`console`, `ptmx`, `tty`, `tty1`,
-  `ttyS0`), con DEVPATH canónico `/devices/virtual/tty/<name>`. `/sys/dev` y
-  los symlinks de clase usan destinos relativos para que libudev canonicalice
-  igual la enumeración y el replay netlink; `ttyS0` virtual no publica `device`
-  ni `driver`, como en Linux. El montaje RW de `/sys` y `statx` con
-  `STATX_ATTR_MOUNT_ROOT` viven en `kernel`; faltan el registro del hook en
-  `kernel/src/net/uevent.rs`, el grupo netlink 2, `SCM_CREDENTIALS` y el resto
-  del login (ver `tecnica/02-filesystems.md` §9). El kernel ya publica en
-  `/proc/self/mountinfo` el mismo `MountPoint::id()` que usa `statx`, por lo
-  que `dev_is_devtmpfs()` queda alineado fuera de este crate.
+  block sale de devfs, `eth0`/`event0`/`tpm0` son fijos de laboratorio y la
+  clase `tty` cubre los cinco nodos del replay (`console`, `ptmx`, `tty`,
+  `tty1`, `ttyS0`), con DEVPATH canónico
+  `/devices/virtual/tty/<name>`. `/sys/dev` y los symlinks de clase usan
+  destinos relativos; `ttyS0` virtual no publica `device` ni `driver`, como en
+  Linux. El kernel registra el hook en `kernel/src/net/uevent.rs`, soporta
+  grupo netlink 2/unicast/`SCM_CREDENTIALS`, monta `/sys` RW y publica
+  `STATX_ATTR_MOUNT_ROOT`; `/dev/tpm0` se registra solo tras un probe correcto
+  con `DevFs::register_tpm_device`. El `/proc/self/mountinfo` del kernel usa el
+  mismo `MountPoint::id()` que `statx`.
 - cgroup2: árbol en memoria con `mkdir`/`rmdir`, `cgroup.procs`/`threads`
   validados contra la tabla de procesos y `subtree_control` estilo systemd;
   `chmod`/`chown`/`utimensat` y `O_TRUNC` se aceptan como en kernfs. Expone
@@ -139,8 +139,9 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `cache_id`, `cache_sharable` y `shared_writable`. Sin dentry cache ni
   `openat2`; el path walk sí resuelve symlinks (`MAX_SYMLINKS` = 40) y tiene
   variantes `nofollow`; los permisos POSIX DAC están en `kernel-fs`
-  (`Credentials`/`AccessMode`/`InodeMeta`, variantes `*_as`) y falta cablearlos
-  en `kernel`.
+  (`Credentials`/`AccessMode`/`InodeMeta`, variantes `*_as`) y `kernel` ya los
+  cablea en `vfs/permissions.rs` (el `umask` general sigue pendiente; solo se
+  aplica al inodo de socket `AF_UNIX`).
   Los xattrs existen en tmpfs y overlay (el overlay depende del backing);
   `dirfd`, `flock` y la validación de locks POSIX se implementan en `kernel`
   sobre este contrato. `readlink` lo compone el kernel leyendo el payload del

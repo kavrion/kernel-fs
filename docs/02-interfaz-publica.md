@@ -166,11 +166,13 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `CpuTimes` en vivo para `cpu.stat`; `CONTROLLERS` es la lista publicada por
   `cgroup.controllers`.
 - `sysfs`: `SysFs` monta un árbol sintético con
-  `/sys/class/{tty,block,net,input}/<device>` como symlinks relativos a
+  `/sys/class/{tty,block,net,input,tpm}/<device>` como symlinks relativos a
   `/sys/devices/virtual/<class>/<device>`, `/sys/dev/{char,block}/MAJ:MIN`,
   `/sys/fs/cgroup` y los atributos `dev`/`uevent`/`subsystem` (más
-  `size`/`ifindex`/`type`/`address` según la clase). La clase `tty` publica
-  los cinco nodos del replay (`console`, `ptmx`, `tty`, `tty1`, `ttyS0`).
+  `size`/`ifindex`/`type`/`address` según la clase y `tpm_version_major` en
+  `tpm`). La clase `tty` publica los cinco nodos del replay (`console`, `ptmx`,
+  `tty`, `tty1`, `ttyS0`); la clase `tpm` publica `tpm0` (`dev=10:224`,
+  `uevent`, `subsystem`, `tpm_version_major=2`).
   `uevent` es `0644` y
   acepta `add`, `remove`, `change`, `move`, `online`, `offline`, `bind` y
   `unbind`, con UUID y argumentos `KEY=VALUE` opcionales; `truncate` se acepta

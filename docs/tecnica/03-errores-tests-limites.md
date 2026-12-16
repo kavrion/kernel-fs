@@ -31,7 +31,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
 | `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
 | `overlay::tests::*` | 39 | lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY` |
-| `sysfs::tests::*` + `sysfs::uevent::tests::*` + `sysfs::replay_tests::*` | 26 | clases tty/block/net/input, symlinks de clase y `/sys/dev/{char,block}`, atributos y los cinco tty del replay, escritura/validación de `uevent` y hook, evento canónico, `EROFS`, inodos únicos y VFS |
+| `sysfs::tests::*` + `sysfs::uevent::tests::*` + `sysfs::replay_tests::*` + `sysfs::tpm_tests::*` | 28 | clases tty/block/net/input/tpm, symlinks de clase y `/sys/dev/{char,block}`, atributos y los cinco tty del replay, `tpm0` (`10:224`, versión 2), escritura/validación de `uevent` y hook, evento canónico, `EROFS`, inodos únicos y VFS |
 | `cgroup2::tests::*` + `tests/{attributes,memory,pids,tree,events,cpu}.rs` | 23 | inventario de atributos, `memory.*`/`pids.*`/`cpu.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, `cgroup.events`/`populated`/`frozen`/`Removed` con hook fuera de lock, orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` saturante y `CpuStatHook`, hooks de proceso y VFS |
 | `block::tests::*` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura reenviada y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
@@ -40,15 +40,16 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 ## 3. Limitaciones y próximos pasos
 
 - Los montajes viven en `MountNamespace` (clonable, con `unshare()` y registro
-  inicial), pero el crate `kernel` aún usa un namespace global y no expone uno
-  por proceso; la propagación (`MountPropagation`) se valida como no-op privado
-  y no hay shared-subtrees ni restauración del montaje tapado. `MS_MOVE`, bind y
+  inicial); `kernel` ya usa una celda de namespace por proceso (`unshare`/`setns`
+  de `CLONE_NEWNS`, herencia en fork/clone y conservación en exec). La
+  propagación (`MountPropagation`) se valida como no-op privado y no hay
+  shared-subtrees ni restauración del montaje tapado. `MS_MOVE`, bind y
   `MNT_DETACH` viven en `Vfs`/`MountNamespace`. Las opciones `data` de
-  `mount(2)` se copian en `kernel` y este crate ya las parsea y aplica con
-  `Tmpfs::mount_with_data`/`Tmpfs::with_mount_data` (`mode=`/`size=`), pero
-  `kernel` ya las pasa en el montaje clásico (`vfs/mount.rs` usa
-  `mount_fs_with_data`), pero `fsopen`/`fsconfig` (`fd/mount.rs`) aún crea
-  `Tmpfs::new()` sin aplicar las opciones de cadena.
+  `mount(2)` se copian en `kernel` y este crate las parsea y aplica con
+  `Tmpfs::mount_with_data`/`Tmpfs::with_mount_data` (`mode=`/`size=`), y
+  `kernel` ya las pasa tanto en el montaje clásico (`vfs/mount.rs` usa
+  `mount_fs_with_data`) como en `fsopen`/`fsconfig` (`fd/mount.rs` aplica
+  `mode=`, `size=`, `uid=`, `gid=` y `nr_inodes=`).
 - Sin `openat2`; el path walk del VFS sí resuelve symlinks con
   `MAX_SYMLINKS` (40) y variantes `nofollow` (`lstat`/`readlink`/`O_NOFOLLOW`).
   `tmpfs`, devfs, overlay, procfs, sysfs y 9p crean o exponen symlinks con el
@@ -58,8 +59,8 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   del kernel (solo mismo filesystem) y hard links con `nlink`; no hay
   validación completa de ciclos/tipos POSIX ni rename entre montajes.
 - tmpfs ya crea ficheros regulares vacíos y FIFOs con `mknod`; `mknod` sigue
-  sin crear char/block/socket (`EOPNOTSUPP`) y el `O_RDWR` de FIFO devuelve
-  `EINVAL` en `kernel`. Los nodos de bloque existen por el registro de devfs,
+  sin crear char/block/socket (`EOPNOTSUPP`); el `O_RDWR` de FIFO se sirve en
+  `kernel` con `PipeDual`. Los nodos de bloque existen por el registro de devfs,
   no por `mknod`. La apertura y el `Pipe` compartido por inodo los implementa
   `kernel` (`fd/fifo.rs`); este crate solo aporta el inodo `S_IFIFO` y su
   `cache_id`.
@@ -136,11 +137,12 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   `truncate` no-op y hook `set_uevent_hook`), y el resto de mutaciones devuelve
   `EROFS` o `EINVAL`. No implementa `statfs`/`sync` dinámicos
   (`NotSupported`, igual que el resto de drivers sintéticos), no modela
-  `/sys/bus`, `device` ni hotplug, y el hook de re-emisión aún debe registrarlo
-  `kernel/src/net/uevent.rs`. El desajuste de IDs entre `statx` y
-  `/proc/self/mountinfo` ya está resuelto en `kernel/src/proc_backend.rs`; los
-  bloqueos externos restantes para `dev-ttyS0.device` (grupo netlink 2,
-  `SCM_CREDENTIALS`, unicast y login) están en `02-filesystems.md` §9.
+  `/sys/bus`, `device` ni hotplug; la clase `tpm` publica `tpm0` (`10:224`,
+  `tpm_version_major=2`). El hook de re-emisión está registrado en
+  `kernel/src/net/uevent.rs`; el desajuste de IDs entre `statx` y
+  `/proc/self/mountinfo` está resuelto en `kernel/src/proc_backend.rs`, y los
+  bloqueos de `dev-ttyS0.device`/login (grupo netlink 2, `SCM_CREDENTIALS`,
+  unicast y API de montaje) están resueltos en `kernel`/`kernel-net`.
 - cgroup2 es un árbol en memoria sin controladores reales: `memory.current`,
   `memory.peak`, `memory.stat`, `memory.events` y `pids.peak` son constantes o
   contadores de laboratorio; `memory.max`/`high`/`low`/`min`,

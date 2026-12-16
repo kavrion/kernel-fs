@@ -25,11 +25,12 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
    `/proc/<pid>/fd/N` con ruta real (hoy `file:[N]`),
    `/proc/sys/kernel/random/boot_id`, `sysconf`/`sysinfo` e `inotify` nativos.
    El kernel ya alinea el primer campo de `/proc/self/mountinfo` con
-   `statx(STX_MNT_ID)`. En sysfs faltan el registro del hook
-   `set_uevent_hook` en `kernel/src/net/uevent.rs`, el inventario
-   dinámico/hotplug y el modelo real de dispositivos; `/sys/dev`, los symlinks
-   de clase, los cinco tty del replay y la escritura de `uevent` ya están en
-   kernel-fs.
+   `statx(STX_MNT_ID)`. En sysfs el hook `set_uevent_hook` ya se registra en
+   `kernel/src/net/uevent.rs` y están `/sys/dev`, los symlinks de clase, los
+   cinco tty del replay, `tpm0` y la escritura de `uevent`; faltan el
+   inventario dinámico/hotplug y el modelo real de dispositivos. `/proc/sys/
+   kernel/random/boot_id`, `sysconf`/`sysinfo` e inotify nativo ya están en
+   `kernel`.
 8. devtmpfs con hotplug real: eventos, registro de drivers y
    creación/eliminación de nodos en caliente; los nodos de bloque ya existen y
    son de solo lectura. La metadata mutable (`set_mode`/`set_owner` con
