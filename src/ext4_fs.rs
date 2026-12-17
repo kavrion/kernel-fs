@@ -46,6 +46,7 @@ use ext4_ro::{EXT4_ROOT_INO, Ext4 as Ext4Reader, MAX_NAME_LEN};
 
 mod block_cache;
 mod device;
+mod dir_cache;
 mod error;
 mod inode;
 mod inode_cache;
@@ -87,14 +88,16 @@ impl Ext4Fs {
         let blocks = filesystem.superblock().blocks_count();
         let inodes = u64::from(filesystem.superblock().inodes_count);
         let state = Arc::new(SpinLock::new(filesystem));
-        let meta = meta::new_table();
-        let inode_cache = inode_cache::new_cache();
-        let root = Arc::new(Ext4Inode::from_inode(
-            Arc::clone(&state),
-            Arc::clone(&meta),
-            inode_cache,
+        let context = inode::MountContext {
+            state: Arc::clone(&state),
+            meta: meta::new_table(),
+            inodes: inode_cache::new_cache(),
+            dirs: dir_cache::DirCache::new(),
             fs_id,
             writable,
+        };
+        let root = Arc::new(Ext4Inode::from_inode(
+            context,
             String::from("/"),
             &root_inode,
         )) as InodeRef;

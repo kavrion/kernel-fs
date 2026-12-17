@@ -45,7 +45,7 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 | `tmpfs` | `mod.rs` (fachada y `FileSystem`), `node.rs` (almacén y contabilidad `TmpAccounting`), `inode.rs` (operaciones `Inode`), `options.rs` (`mode=`/`size=`) y tests |
 | `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
 | `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
-| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device` con caché de bloques por montaje, `Ext4Inode` con caché de inodo compartida (`inode_cache.rs`) y overrides de metadata en memoria (`meta.rs`) |
+| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device` con caché de bloques por montaje, `Ext4Inode` con `MountContext` compartido (estado, overrides, inodos, directorios, `fs_id`, `writable`), caché de inodo con `Weak<InodeSlot>` (`inode_cache.rs`), caché de directorios LRU de 16384 entradas (`dir_cache.rs`), `readdir_inode` en `lookup` y overrides de metadata en memoria (`meta.rs`) |
 | `ninep` | Cliente 9P2000.L read-write: `NinePFs`, `NinePInode`, `NinePChannel`, fids y mensajes (`ninep/proto.rs`, `ninep/inode.rs`) |
 | `btrfs` | Superbloque, `probe`/`mount_ro` |
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
@@ -182,6 +182,18 @@ Coherencia y límites de los mapeos `MAP_SHARED` escribibles:
 Un fallo de `cache_sharable` o de `shared_writable` no invalida `cache_id`: el
 kernel puede cachear la página y materializar una copia privada o rechazar la
 escritura compartida según la política.
+
+El adaptador ext4 mantiene además cachés propias por montaje, independientes de
+la identidad de page cache: la de bloques (`ext4_fs/block_cache.rs`) y la de
+directorios (`ext4_fs/dir_cache.rs`, `BTreeMap<String, Arc<InodeSlot>>` por
+inodo de directorio con presupuesto global de 16384 entradas y expulsión LRU).
+La tabla de inodos (`ext4_fs/inode_cache.rs`) guarda `Weak<InodeSlot>`: los
+slots los poseen los handles vivos y las entradas de la caché de directorios;
+`release` retira la entrada débil cuando se suelta el último handle. `lookup`
+consulta la caché de directorios (hit o ausente), la rellena con
+`ext4_ro::Ext4::readdir_inode` si no está cacheada y las mutaciones
+(create/mkdir/unlink/rmdir/symlink/hard_link/rename) invalidan el directorio
+afectado. El VFS sigue sin dentry cache global.
 
 `set_modify_hook(hook)` instala un callback global que se invoca tras
 `write`/`truncate` de tmpfs y antes de eliminar un hijo con `unlink`/`rmdir`.

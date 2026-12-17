@@ -72,7 +72,7 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | Registrar un dispositivo de bloque o depurar `/dev/vda1` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §devtmpfs y [`03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §límites | `../src/devfs/block.rs` (`register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`); publicación en `kernel/src/virtio_blk.rs` | `devfs::tests`; `partition-smoke.py` |
 | Montar o escribir en un share 9P2000.L | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §9p | `../src/ninep.rs`, `../src/ninep/proto.rs` y `../src/ninep/inode.rs` (`NinePFs`, `NinePInode`, `NinePChannel`, `Qid`); transporte en `kernel/src/virtio_9p.rs` | `ninep::tests`; `9p-smoke.py` |
 | Exponer un dato nuevo en `/proc` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §procfs | `../src/procfs.rs` (`ProcBackend`, `ProcProcess`); `kernel/src/proc_backend.rs` | `procfs::tests`; `boot-smoke.sh` |
-| Montar un disco ext4 (RO o RW) | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4 | `../src/ext4_fs.rs`, `../src/ext4_fs/{device,block_cache,inode,inode_cache,meta}.rs` (`Ext4Fs`, `Ext4Device`, `Ext4Inode`); `../src/block.rs` (`write_blocks`); `kernel/src/virtio_blk.rs`, `kernel/src/vfs/` | `ext4_fs::tests`, `ext4_fs::block_cache::tests`, `ext4_fs::inode_cache::tests`, `ext4-smoke.py`, `ext4-rw-smoke.py`, `partition-smoke.py` |
+| Montar un disco ext4 (RO o RW) | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4 | `../src/ext4_fs.rs`, `../src/ext4_fs/{device,block_cache,dir_cache,inode,inode_cache,meta}.rs` (`Ext4Fs`, `Ext4Device`, `Ext4Inode`, `DirCache`); `../src/block.rs` (`write_blocks`); `kernel/src/virtio_blk.rs`, `kernel/src/vfs/`; `ext4-ro` (`readdir_inode`) | `ext4_fs::tests`, `ext4_fs::block_cache::tests`, `ext4_fs::dir_cache::tests`, `ext4_fs::inode_cache::tests`, `ext4-smoke.py`, `ext4-rw-smoke.py`, `partition-smoke.py` |
 | Parsear una tabla MBR o GPT | `estructura.md` §2; [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §módulos | `../src/partition.rs` (`read_partitions*`) | `partition::tests`; `partition-smoke.py` |
 | Leer o escribir una partición como dispositivo | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4; `estructura.md` §2 | `../src/block.rs` (`BlockDevice`, `write_blocks`, `PartitionDevice`) | `block::tests`; `partition-smoke.py`, `ext4-rw-smoke.py` |
 | Implementar copy-up, whiteouts, hard links, rename o xattrs de overlay | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §overlay | `../src/overlay.rs`, `../src/overlay/copy.rs`, `../src/overlay/links.rs`, `../src/overlay/xattr.rs`, `../src/overlay/tests.rs` | `overlay::tests`; `overlay-smoke.py` |
@@ -96,23 +96,24 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `partition` | [`partition.rs`](../src/partition.rs) | Parser de tabla primaria MBR/GPT con CRC32 y protective MBR | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind` | 13 |
 | `tmpfs` | [`tmpfs/mod.rs`](../src/tmpfs/mod.rs), [`tmpfs/node.rs`](../src/tmpfs/node.rs), [`tmpfs/inode.rs`](../src/tmpfs/inode.rs), [`tmpfs/options.rs`](../src/tmpfs/options.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado, rename vía take/put, `shared_writable` y opciones `mode=`/`size=` (modo octal; tamaño con K/M/G binario; contabilidad de bytes vivos de ficheros regulares con `ENOSPC`, `EFBIG` antes del cargo; tests en `tmpfs/tests.rs` y `tests/{options,size}.rs`) | `Tmpfs`, `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 30 |
 | `cpio_fs` | [`cpio_fs.rs`](../src/cpio_fs.rs) | Vista read-only del initramfs indexada por prefijo; `cache_sharable` | `CpioFs`, `CpioEntrySpec` | 8 |
-| `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs con backend dinámico y fallback estático; control files `oom_score_adj`/`loginuid`/`uid_map`/`limits`/`proc_sys`; `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir` (los enlaces mágicos `mnt:[id]`/`uts:[id]` los resuelve `kernel` en la resolución de paths y `access`) | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 22 |
+| `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs con backend dinámico y fallback estático; control files `oom_score_adj`/`loginuid`/`uid_map`/`limits`/`proc_sys` (con `/proc/version` = `VERSION_LINE` y `ostype`/`osrelease`/`version` desde `kernel_abi::identity`); `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir` (los enlaces mágicos `mnt:[id]`/`uts:[id]` los resuelve `kernel` en la resolución de paths y `access`) | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 22 |
 | `devfs` | [`devfs/mod.rs`](../src/devfs/mod.rs), [`devfs/nodes.rs`](../src/devfs/nodes.rs), [`devfs/block.rs`](../src/devfs/block.rs), [`devfs/links.rs`](../src/devfs/links.rs) | devtmpfs con nodos de carácter fijos (once, con `tty0` como alias de consola `4:0`) y dinámicos, metadata mutable (`set_mode`/`set_owner`), callbacks de consola, registro global de bloque y symlinks dinámicos (`/dev/log`) con colisiones coherentes, follow/nofollow en el VFS y `unlink` | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`, `register_char_device`, `unregister_char_device`, `register_tpm_device`, `unregister_tpm_device`, `reset_char_devices`, `reset_symlinks` | 27 |
 | `char` | [`char.rs`](../src/char.rs) | Contrato de dispositivo de carácter, registro de mappings y tokens de página | `CharDevice`, `DeviceMapping`, `CharDirEntry` | 2 |
 | `devpts` | [`devpts.rs`](../src/devpts.rs) | Vista de `devpts` sobre la capa PTY del kernel | `DevPtsFs` | 4 |
 | `ext4` | [`ext4.rs`](../src/ext4.rs) | Estructuras on-disk de ext4, validación de geometría y sonda | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4` | 7 |
-| `ext4_fs` | [`ext4_fs.rs`](../src/ext4_fs.rs), [`ext4_fs/device.rs`](../src/ext4_fs/device.rs), [`ext4_fs/block_cache.rs`](../src/ext4_fs/block_cache.rs), [`ext4_fs/inode.rs`](../src/ext4_fs/inode.rs), [`ext4_fs/inode_cache.rs`](../src/ext4_fs/inode_cache.rs), [`ext4_fs/meta.rs`](../src/ext4_fs/meta.rs), [`ext4_fs/error.rs`](../src/ext4_fs/error.rs) | Adaptador VFS sobre `libs/ext4-ro`: lectura, escritura RW cuando el bloque la soporta, namespace, `statfs` dinámico, caché de bloques de 4 KiB por montaje (2 MiB, read-ahead e invalidación), caché de inodos por handles vivos con `size` atómico y metadatos mutables en memoria por montaje (`set_mode`/`set_owner`/`set_times`) | `Ext4Fs`, `Ext4Device`, `Ext4Inode` (privado) | 27 |
+| `ext4_fs` | [`ext4_fs.rs`](../src/ext4_fs.rs), [`ext4_fs/device.rs`](../src/ext4_fs/device.rs), [`ext4_fs/block_cache.rs`](../src/ext4_fs/block_cache.rs), [`ext4_fs/dir_cache.rs`](../src/ext4_fs/dir_cache.rs), [`ext4_fs/inode.rs`](../src/ext4_fs/inode.rs), [`ext4_fs/inode_cache.rs`](../src/ext4_fs/inode_cache.rs), [`ext4_fs/meta.rs`](../src/ext4_fs/meta.rs), [`ext4_fs/error.rs`](../src/ext4_fs/error.rs) | Adaptador VFS sobre `libs/ext4-ro`: lectura, escritura RW cuando el bloque la soporta, namespace, `statfs` dinámico, caché de bloques de 4 KiB por montaje (2 MiB, read-ahead e invalidación), caché de inodos por handles vivos con `Weak<InodeSlot>` y `size` atómico, caché de directorios por montaje (LRU acotada a 16384 entradas, invalidada en mutaciones), `MountContext` compartido y metadatos mutables en memoria por montaje (`set_mode`/`set_owner`/`set_times`) | `Ext4Fs`, `Ext4Device`, `Ext4Inode` (privado) | 31 |
 | `btrfs` | [`btrfs.rs`](../src/btrfs.rs) | Superbloque btrfs, validación y sonda | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs` | 7 |
 | `ninep` | [`ninep.rs`](../src/ninep.rs), [`ninep/proto.rs`](../src/ninep/proto.rs), [`ninep/inode.rs`](../src/ninep/inode.rs) | Cliente 9P2000.L read-write sobre `NinePChannel`: negociación, fids temporales, walk, read/readdir, getattr, clunk, create/mkdir/mknod/symlink/link/rename/unlink, write/truncate, setattr y mapeo de errores | `NinePFs`, `NinePInode`, `NinePChannel`, `Qid`, `MAX_MSIZE` | 22 |
 | `overlay` | [`overlay.rs`](../src/overlay.rs), [`overlay/copy.rs`](../src/overlay/copy.rs), [`overlay/links.rs`](../src/overlay/links.rs), [`overlay/xattr.rs`](../src/overlay/xattr.rs) | Overlay read/write sobre lower RO y upper RW con whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros | `OverlayFs`, `OverlayConfig`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG` | 39 |
 | `sysfs` | [`sysfs/mod.rs`](../src/sysfs/mod.rs), [`sysfs/catalog.rs`](../src/sysfs/catalog.rs), [`sysfs/attr.rs`](../src/sysfs/attr.rs), [`sysfs/node.rs`](../src/sysfs/node.rs), [`sysfs/uevent.rs`](../src/sysfs/uevent.rs), [`sysfs/replay_tests.rs`](../src/sysfs/replay_tests.rs), [`sysfs/tpm_tests.rs`](../src/sysfs/tpm_tests.rs) | sysfs sintético con clases tty/block/net/input/tpm como symlinks a `/sys/devices/virtual/...`, `lo`/`eth0` en `net` con `uevent`/`subsystem`/`ifindex`/`type`/`address` y `INTERFACE`/`IFINDEX` en `uevent`, los cinco tty del replay, `tpm0` (`10:224`, `tpm_version_major=2`), `dev`/`uevent`/`subsystem`, `/sys/dev/{char,block}/MAJ:MIN` y `uevent` escribible con hook | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook` | 28 |
 | `cgroup2` | [`cgroup2/mod.rs`](../src/cgroup2/mod.rs), [`cgroup2/attr.rs`](../src/cgroup2/attr.rs), [`cgroup2/hooks.rs`](../src/cgroup2/hooks.rs), [`cgroup2/inode.rs`](../src/cgroup2/inode.rs), [`cgroup2/state.rs`](../src/cgroup2/state.rs) | cgroup v2 en memoria: atributos core, `memory.*`/`pids.*`/`cpu.*`, límites por nodo, PIDs/hilos deduplicados, `cgroup.events` (`populated`/`frozen`/`Removed`) con hook sin locks, `cpu.stat` con `CpuTimes` + hook, `Cgroup2Mount`/`CgroupHandle` con `add_cpu_usage`/`add_cpu_time`, `pids.events` estable, hooks de proceso y tests `tests/{attributes,memory,pids,tree,events,cpu}.rs` | `Cgroup2Fs`, `Cgroup2Mount`, `CgroupHandle`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS` | 23 |
 
-Total actual: **336 tests de host** en `src/` (los tests de imagen real de
-`ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace). El
-cambio de VFS/mount/tmpfs/permisos sumó 36 tests, cgroup2 pasó de 16 a 23 y la
-integración de `lo`/`eth0` en sysfs, `/proc/<pid>/ns` en procfs y `tty0` en
-devtmpfs añadió cobertura en esos módulos.
+Total actual: **340 tests de host** en `src/` (los tests de imagen real de
+`ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace). La
+caché de directorios de ext4 añadió 4 tests; el cambio de VFS/mount/tmpfs/
+permisos sumó 36 tests, cgroup2 pasó de 16 a 23 y la integración de `lo`/`eth0`
+en sysfs, `/proc/<pid>/ns` en procfs y `tty0` en devtmpfs añadió cobertura en
+esos módulos.
 
 ## Contratos con el kernel y reglas de dependencia
 
@@ -291,10 +292,14 @@ Límites actuales:
   reproduce el journal ni garantiza consistencia ante caídas, no soporta
   xattrs/ACLs/`mknod` y rechaza directorios htree. El adaptador tiene caché de
   bloques directa de 2 MiB (512 entradas de 4 KiB, read-ahead de 8 bloques,
-  invalidación en `write_blocks`) y caché de inodos por handles vivos
-  (`InodeSlot` compartido con `size` atómico, sin dentry cache); las lecturas
-  regulares por descriptor pasan por el page cache read-through de `kernel`.
-  Solo los montajes ext4 RO siguen siendo `cache_sharable`.
+  invalidación en `write_blocks`), caché de inodos por handles vivos
+  (`InodeSlot` compartido con `size` atómico y entradas `Weak` en la tabla) y
+  caché de directorios por montaje (`dir_cache.rs`, `BTreeMap<String,
+  Arc<InodeSlot>>` por inodo de directorio, LRU acotada a 16384 entradas,
+  `DirLookup::Hit`/`Absent` e invalidación en create/mkdir/unlink/rmdir/symlink/
+  hard_link/rename); las lecturas regulares por descriptor pasan por el page
+  cache read-through de `kernel`. Solo los montajes ext4 RO siguen siendo
+  `cache_sharable`.
 - El parser de particiones solo lee tablas primarias: MBR extendido devuelve
   `NotSupported`; GPT limita a 256 entradas de hasta 4096 bytes.
 - devtmpfs mantiene once nodos de carácter (con `tty0` como alias de consola
@@ -327,7 +332,8 @@ Límites actuales:
   el inventario de `ROUTE` también vive en `kernel`. El kernel alinea el primer
   campo de `/proc/self/mountinfo` con `statx(STX_MNT_ID)` y `F6`/login están
   validados (`tecnica/02-filesystems.md` §9).
-- El VFS no tiene dentry cache; `openat2` vive en `kernel` y acepta los
+- El VFS no tiene dentry cache global (ext4 mantiene su `DirCache` por montaje);
+  `openat2` vive en `kernel` y acepta los
   `RESOLVE_*` conocidos (máscara `0x3f`, rechaza `BENEATH` e `IN_ROOT`
   simultáneos, contención best-effort); `fsopen` admite `tmpfs`, `proc` y
   `sysfs`. El path walk resuelve symlinks
@@ -346,9 +352,11 @@ Límites actuales:
 Deuda y próximos pasos coherentes con F3:
 
 1. ext4: persistencia y coherencia con `ext4-ro` de los metadatos mutados en
-   memoria, journal replay, consistencia ante caídas, dentry cache,
+   memoria, journal replay, consistencia ante caídas,
    xattrs/ACLs, htree y un primitivo de escritura por bloques que evite la
-   reescritura completa de cada write offset.
+   reescritura completa de cada write offset. La caché de directorios por
+   montaje ya está implementada (`dir_cache.rs`); el VFS sigue sin dentry cache
+   global.
 2. 9p RW: ya cubre escritura, creación, enlaces, rename y metadatos (F3.3-c);
    faltan xattrs, `mknod` de char/block/socket y `fsync` desde el VFS. Después,
    virtio-fs. La deuda de servidor TCP y red externa se cubre en
@@ -376,6 +384,16 @@ Deuda y próximos pasos coherentes con F3:
 8. Integración de `xpm`/`xpkg` sobre la superficie local cerrada en F3.1-a,
    F3.1-b y F3.1-c y sobre la escritura real de 9p (F3.3-c), a la espera de
    la deuda de journal/caché de ext4 RW y de servidor TCP para el transporte de paquetes.
+
+Pendientes del workspace (2026-12-17): la identidad Kavrion
+(`kernel-abi::identity`, `SYSNAME=Linux`, release `0.1.0-kavrion`) y el tiempo
+de arranque (caché de directorios de ext4; QEMU/OVMF/KVM de ~41 s a ~28 s de
+pared) quedaron cerrados. El pendiente obligatorio restante es la instalación
+completa de `xinstall`, en curso en `kernel-packaging` (E2E core+autoinstalación
+con validación post-instalación superada). Límites conocidos: ping sin sockets
+ICMP, DNS externo no verificable en el entorno, LUKS/btrfs fuera del MVP,
+Warning/taint old-kernel de systemd por la versión numérica `0.1.0` y
+limitaciones de polkit/ACL de journal.
 
 ## Documentos relacionados y mantenimiento
 

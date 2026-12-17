@@ -11,7 +11,7 @@
 //! that authoritative copy.
 
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ext4_ro::Inode;
@@ -34,6 +34,11 @@ impl InodeSlot {
     /// Snapshot the current inode for one `read_at` call.
     pub(crate) fn snapshot(&self) -> Inode {
         self.inode.lock().clone()
+    }
+
+    /// On-disk inode number of this slot.
+    pub(crate) fn ino(&self) -> u32 {
+        self.inode.lock().ino
     }
 
     /// Size cached separately so `Inode::size()` stays lock-free.
@@ -74,7 +79,11 @@ impl InodeSlot {
 }
 
 /// Per-mount table of live inode slots, keyed by on-disk inode number.
-pub(crate) type InodeCache = Arc<SpinLock<BTreeMap<u32, Arc<InodeSlot>>>>;
+///
+/// The table keeps weak references so the directory cache and open handles
+/// own the slots; entries are pruned when the last owner drops or replaced on
+/// the next lookup.
+pub(crate) type InodeCache = Arc<SpinLock<BTreeMap<u32, Weak<InodeSlot>>>>;
 
 /// Create the empty inode table of a new mount.
 pub(crate) fn new_cache() -> InodeCache {
@@ -88,12 +97,12 @@ pub(crate) fn new_cache() -> InodeCache {
 /// handle (link counts, timestamps or namespace operations).
 pub(crate) fn acquire(cache: &InodeCache, inode: &Inode) -> Arc<InodeSlot> {
     let mut map = cache.lock();
-    if let Some(slot) = map.get(&inode.ino) {
+    if let Some(slot) = map.get(&inode.ino).and_then(Weak::upgrade) {
         slot.update(inode);
-        return Arc::clone(slot);
+        return slot;
     }
     let slot = Arc::new(InodeSlot::new(inode));
-    map.insert(inode.ino, Arc::clone(&slot));
+    map.insert(inode.ino, Arc::downgrade(&slot));
     slot
 }
 
@@ -103,7 +112,7 @@ pub(crate) fn acquire(cache: &InodeCache, inode: &Inode) -> Arc<InodeSlot> {
 /// returned by a hard link) without holding a handle to that inode.
 pub(crate) fn store(cache: &InodeCache, inode: &Inode) {
     let map = cache.lock();
-    if let Some(slot) = map.get(&inode.ino) {
+    if let Some(slot) = map.get(&inode.ino).and_then(Weak::upgrade) {
         slot.update(inode);
     }
 }
@@ -111,9 +120,13 @@ pub(crate) fn store(cache: &InodeCache, inode: &Inode) {
 /// Drop the table entry when the last handle of one inode goes away.
 pub(crate) fn release(cache: &InodeCache, ino: u32, slot: &Arc<InodeSlot>) {
     let mut map = cache.lock();
-    let matches = map.get(&ino).is_some_and(|entry| Arc::ptr_eq(entry, slot));
-    // The map holds one reference and the dropping handle holds the other.
-    if matches && Arc::strong_count(slot) == 2 {
+    let matches = map
+        .get(&ino)
+        .and_then(Weak::upgrade)
+        .is_some_and(|entry| Arc::ptr_eq(&entry, slot));
+    // Only the dropping handle owns the slot: no directory cache or other
+    // handle keeps it alive, so the weak entry can be dropped now.
+    if matches && Arc::strong_count(slot) == 1 {
         map.remove(&ino);
     }
 }

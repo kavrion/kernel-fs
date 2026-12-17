@@ -4,6 +4,7 @@
 //! reads reuse the parsed `ext4_ro::Inode` and every handle of the same inode
 //! sees `write`/`truncate` updates to its extents, size and timestamps.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -17,9 +18,21 @@ use kernel_core::{KernelError, KernelResult};
 use crate::vfs::{CacheId, DirEntry, FileType, Inode, InodeRef, notify_modified};
 use ext4_ro::{CreateOptions, Ext4 as Ext4Reader, FileType as Ext4FileType, MAX_PATH_LEN};
 
+use super::dir_cache::{DirCache, DirLookup};
 use super::inode_cache::{self, InodeCache, InodeSlot};
 use super::meta::{self, MetaOverrides};
 use super::{Ext4Device, map_error, map_write_error};
+
+/// Shared per-mount handles passed to every ext4 inode.
+#[derive(Clone)]
+pub(super) struct MountContext {
+    pub(super) state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
+    pub(super) meta: MetaOverrides,
+    pub(super) inodes: InodeCache,
+    pub(super) dirs: DirCache,
+    pub(super) fs_id: u64,
+    pub(super) writable: bool,
+}
 
 /// One VFS inode backed by an ext4 inode number and filesystem path.
 ///
@@ -27,11 +40,7 @@ use super::{Ext4Device, map_error, map_write_error};
 /// it is exactly what the path-based `ext4-ro` mutation API expects, so the
 /// adapter never needs to strip a VFS mount prefix.
 pub(super) struct Ext4Inode {
-    state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
-    meta: MetaOverrides,
-    inodes: InodeCache,
-    fs_id: u64,
-    writable: bool,
+    ctx: MountContext,
     path: String,
     ino: u32,
     file_type: FileType,
@@ -39,26 +48,14 @@ pub(super) struct Ext4Inode {
 }
 
 impl Ext4Inode {
-    pub(super) fn from_inode(
-        state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
-        meta: MetaOverrides,
-        inodes: InodeCache,
-        fs_id: u64,
-        writable: bool,
-        path: String,
-        inode: &ext4_ro::Inode,
-    ) -> Self {
+    pub(super) fn from_inode(ctx: MountContext, path: String, inode: &ext4_ro::Inode) -> Self {
         let file_type = inode
             .file_type()
             .map(map_file_type)
             .unwrap_or(FileType::Unknown);
-        let slot = inode_cache::acquire(&inodes, inode);
+        let slot = inode_cache::acquire(&ctx.inodes, inode);
         Self {
-            state,
-            meta,
-            inodes,
-            fs_id,
-            writable,
+            ctx,
             path,
             ino: inode.ino,
             file_type,
@@ -66,21 +63,29 @@ impl Ext4Inode {
         }
     }
 
+    fn from_slot(ctx: MountContext, path: String, slot: Arc<InodeSlot>) -> Self {
+        let file_type = FileType::from_mode(Mode::new(slot.mode()));
+        let ino = slot.ino();
+        Self {
+            ctx,
+            path,
+            ino,
+            file_type,
+            slot,
+        }
+    }
+
     /// Build a VFS inode for a child created or looked up in this directory.
     pub(super) fn child(&self, path: String, inode: &ext4_ro::Inode) -> InodeRef {
-        Arc::new(Self::from_inode(
-            Arc::clone(&self.state),
-            Arc::clone(&self.meta),
-            Arc::clone(&self.inodes),
-            self.fs_id,
-            self.writable,
-            path,
-            inode,
-        ))
+        Arc::new(Self::from_inode(self.ctx.clone(), path, inode))
+    }
+
+    fn child_slot(&self, path: String, slot: Arc<InodeSlot>) -> InodeRef {
+        Arc::new(Self::from_slot(self.ctx.clone(), path, slot))
     }
 
     fn require_writable(&self) -> KernelResult<()> {
-        if self.writable {
+        if self.ctx.writable {
             Ok(())
         } else {
             Err(KernelError::Abi(Errno::EROFS))
@@ -88,13 +93,13 @@ impl Ext4Inode {
     }
 
     fn modified(&self) {
-        notify_modified((self.fs_id, u64::from(self.ino)));
+        notify_modified((self.ctx.fs_id, u64::from(self.ino)));
     }
 }
 
 impl Drop for Ext4Inode {
     fn drop(&mut self) {
-        inode_cache::release(&self.inodes, self.ino, &self.slot);
+        inode_cache::release(&self.ctx.inodes, self.ino, &self.slot);
     }
 }
 
@@ -104,25 +109,29 @@ impl Inode for Ext4Inode {
     }
 
     fn mode(&self) -> Mode {
-        Mode::new(meta::effective_mode(&self.meta, self.ino, self.slot.mode()))
+        Mode::new(meta::effective_mode(
+            &self.ctx.meta,
+            self.ino,
+            self.slot.mode(),
+        ))
     }
 
     fn uid(&self) -> u32 {
-        meta::effective_uid(&self.meta, self.ino, self.slot.uid())
+        meta::effective_uid(&self.ctx.meta, self.ino, self.slot.uid())
     }
 
     fn gid(&self) -> u32 {
-        meta::effective_gid(&self.meta, self.ino, self.slot.gid())
+        meta::effective_gid(&self.ctx.meta, self.ino, self.slot.gid())
     }
 
     fn atime(&self) -> Timespec {
         let base = Timespec::new(i64::from(self.slot.atime()), 0);
-        meta::effective_atime(&self.meta, self.ino, base)
+        meta::effective_atime(&self.ctx.meta, self.ino, base)
     }
 
     fn mtime(&self) -> Timespec {
         let base = Timespec::new(i64::from(self.slot.mtime()), 0);
-        meta::effective_mtime(&self.meta, self.ino, base)
+        meta::effective_mtime(&self.ctx.meta, self.ino, base)
     }
 
     fn ctime(&self) -> Timespec {
@@ -138,13 +147,13 @@ impl Inode for Ext4Inode {
     }
 
     fn cache_id(&self) -> Option<CacheId> {
-        Some((self.fs_id, u64::from(self.ino)))
+        Some((self.ctx.fs_id, u64::from(self.ino)))
     }
 
     fn cache_sharable(&self) -> bool {
         // A writable mount must keep private copies until mappings can be
         // invalidated atomically; read-only mounts stay shareable.
-        !self.writable
+        !self.ctx.writable
     }
 
     fn relative_path(&self) -> Option<&str> {
@@ -152,17 +161,46 @@ impl Inode for Ext4Inode {
     }
 
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
-        let child = self
-            .state
-            .lock()
-            .lookup(self.ino, name)
-            .map_err(map_error)?;
         let path = child_path(&self.path, name);
-        Ok(self.child(path, &child))
+        match self.ctx.dirs.lookup(self.ino, name) {
+            Some(DirLookup::Hit(slot)) => return Ok(self.child_slot(path, slot)),
+            Some(DirLookup::Absent) => return Err(KernelError::NotFound),
+            None => {}
+        }
+        let parsed = {
+            let mut filesystem = self.ctx.state.lock();
+            let entries = filesystem.readdir_inode(self.ino).map_err(map_error)?;
+            let mut parsed = Vec::new();
+            parsed
+                .try_reserve(entries.len())
+                .map_err(|_| KernelError::NoMemory)?;
+            for entry in entries {
+                let name = entry.name_str().map_err(|_| KernelError::Corrupted)?;
+                let inode = filesystem.inode(entry.inode).map_err(map_error)?;
+                parsed.push((String::from(name), inode));
+            }
+            parsed
+        };
+        let mut cached = BTreeMap::new();
+        for (name, inode) in parsed {
+            let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
+            cached.insert(name, slot);
+        }
+        let found = cached.get(name).cloned();
+        self.ctx.dirs.insert(self.ino, cached);
+        match found {
+            Some(slot) => Ok(self.child_slot(path, slot)),
+            None => Err(KernelError::NotFound),
+        }
     }
 
     fn readdir(&self) -> KernelResult<Vec<DirEntry>> {
-        let entries = self.state.lock().readdir(&self.path).map_err(map_error)?;
+        let entries = self
+            .ctx
+            .state
+            .lock()
+            .readdir(&self.path)
+            .map_err(map_error)?;
         let mut output = Vec::new();
         output
             .try_reserve(entries.len())
@@ -179,7 +217,7 @@ impl Inode for Ext4Inode {
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
-        let mut filesystem = self.state.lock();
+        let mut filesystem = self.ctx.state.lock();
         if self.file_type == FileType::Symlink {
             let target = filesystem.readlink(&self.path).map_err(map_error)?;
             return copy_range(&target, offset, buf);
@@ -197,7 +235,7 @@ impl Inode for Ext4Inode {
             .checked_add(data.len() as u64)
             .ok_or(KernelError::InvalidArgument)?;
         let time = now_seconds();
-        let mut filesystem = self.state.lock();
+        let mut filesystem = self.ctx.state.lock();
         let inode = self.slot.snapshot();
         if !inode.is_regular() {
             return Err(KernelError::Abi(Errno::EISDIR));
@@ -244,10 +282,12 @@ impl Inode for Ext4Inode {
         let path = child_path(&self.path, name);
         let options = create_options(mode);
         let inode = self
+            .ctx
             .state
             .lock()
             .create_file(&path, &options)
             .map_err(map_write_error)?;
+        self.ctx.dirs.invalidate(self.ino);
         Ok(self.child(path, &inode))
     }
 
@@ -256,10 +296,12 @@ impl Inode for Ext4Inode {
         let path = child_path(&self.path, name);
         let options = create_options(mode);
         let inode = self
+            .ctx
             .state
             .lock()
             .mkdir(&path, &options)
             .map_err(map_write_error)?;
+        self.ctx.dirs.invalidate(self.ino);
         Ok(self.child(path, &inode))
     }
 
@@ -267,10 +309,12 @@ impl Inode for Ext4Inode {
         self.require_writable()?;
         let path = child_path(&self.path, name);
         let time = now_seconds();
-        self.state
+        self.ctx
+            .state
             .lock()
             .unlink(&path, time)
             .map_err(map_write_error)?;
+        self.ctx.dirs.invalidate(self.ino);
         self.modified();
         Ok(())
     }
@@ -279,10 +323,12 @@ impl Inode for Ext4Inode {
         self.require_writable()?;
         let path = child_path(&self.path, name);
         let time = now_seconds();
-        self.state
+        self.ctx
+            .state
             .lock()
             .rmdir(&path, time)
             .map_err(map_write_error)?;
+        self.ctx.dirs.invalidate(self.ino);
         self.modified();
         Ok(())
     }
@@ -292,16 +338,18 @@ impl Inode for Ext4Inode {
         let path = child_path(&self.path, name);
         let options = create_options(Mode::new(0o777));
         let inode = self
+            .ctx
             .state
             .lock()
             .symlink(&path, target, &options)
             .map_err(map_write_error)?;
+        self.ctx.dirs.invalidate(self.ino);
         Ok(self.child(path, &inode))
     }
 
     fn hard_link(&self, name: &str, target: &InodeRef) -> KernelResult<()> {
         self.require_writable()?;
-        if target.filesystem_id() != Some(self.fs_id) {
+        if target.filesystem_id() != Some(self.ctx.fs_id) {
             return Err(KernelError::Abi(Errno::EXDEV));
         }
         let existing = target
@@ -309,19 +357,20 @@ impl Inode for Ext4Inode {
             .ok_or(KernelError::Abi(Errno::EXDEV))?;
         let new_path = child_path(&self.path, name);
         let time = now_seconds();
-        let mut filesystem = self.state.lock();
+        let mut filesystem = self.ctx.state.lock();
         let updated = filesystem
             .hardlink(existing, &new_path, time)
             .map_err(map_write_error)?;
-        inode_cache::store(&self.inodes, &updated);
+        inode_cache::store(&self.ctx.inodes, &updated);
         drop(filesystem);
+        self.ctx.dirs.invalidate(self.ino);
         self.modified();
         Ok(())
     }
 
     fn rename(&self, old_name: &str, new_parent: &InodeRef, new_name: &str) -> KernelResult<()> {
         self.require_writable()?;
-        if new_parent.filesystem_id() != Some(self.fs_id) {
+        if new_parent.filesystem_id() != Some(self.ctx.fs_id) {
             return Err(KernelError::Abi(Errno::EXDEV));
         }
         let new_directory = new_parent
@@ -330,10 +379,15 @@ impl Inode for Ext4Inode {
         let old_path = child_path(&self.path, old_name);
         let new_path = child_path(new_directory, new_name);
         let time = now_seconds();
-        self.state
+        self.ctx
+            .state
             .lock()
             .rename(&old_path, &new_path, time)
             .map_err(map_write_error)?;
+        self.ctx.dirs.invalidate(self.ino);
+        if let Ok(parent_ino) = u32::try_from(new_parent.ino().get()) {
+            self.ctx.dirs.invalidate(parent_ino);
+        }
         self.modified();
         Ok(())
     }
@@ -341,7 +395,7 @@ impl Inode for Ext4Inode {
     fn truncate(&self, size: u64) -> KernelResult<()> {
         self.require_writable()?;
         let time = now_seconds();
-        let mut filesystem = self.state.lock();
+        let mut filesystem = self.ctx.state.lock();
         let updated = filesystem
             .set_len(self.ino, size, time)
             .map_err(map_write_error)?;
@@ -353,19 +407,19 @@ impl Inode for Ext4Inode {
 
     fn set_mode(&self, mode: Mode) -> KernelResult<()> {
         self.require_writable()?;
-        meta::set_mode(&self.meta, self.ino, self.slot.mode(), mode.get());
+        meta::set_mode(&self.ctx.meta, self.ino, self.slot.mode(), mode.get());
         Ok(())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
         self.require_writable()?;
-        meta::set_owner(&self.meta, self.ino, uid, gid);
+        meta::set_owner(&self.ctx.meta, self.ino, uid, gid);
         Ok(())
     }
 
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()> {
         self.require_writable()?;
-        meta::set_times(&self.meta, self.ino, atime, mtime);
+        meta::set_times(&self.ctx.meta, self.ino, atime, mtime);
         Ok(())
     }
 }

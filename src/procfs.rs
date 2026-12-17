@@ -37,7 +37,7 @@ const FILE_MODE: u32 = S_IFREG | 0o444;
 const LINK_MODE: u32 = S_IFLNK | 0o777;
 
 /// Fixed `version` fallback contents.
-const VERSION: &[u8] = b"Linux version 0.1.0 (kavrion) #1\n";
+const VERSION: &[u8] = kernel_abi::identity::VERSION_LINE.as_bytes();
 /// Fixed `cmdline` fallback contents.
 const CMDLINE: &[u8] = b"init\n";
 /// Fixed `filesystems` contents.

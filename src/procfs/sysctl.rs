@@ -133,9 +133,21 @@ impl SysFile {
                 data.push(b'\n');
                 data
             }
-            Self::OsType => b"Linux\n".to_vec(),
-            Self::OsRelease => b"0.1.0\n".to_vec(),
-            Self::Version => b"#1 Kavrion\n".to_vec(),
+            Self::OsType => {
+                let mut data = kernel_abi::identity::SYSNAME.as_bytes().to_vec();
+                data.push(b'\n');
+                data
+            }
+            Self::OsRelease => {
+                let mut data = kernel_abi::identity::OS_RELEASE.as_bytes().to_vec();
+                data.push(b'\n');
+                data
+            }
+            Self::Version => {
+                let mut data = kernel_abi::identity::VERSION_SYSCTL.as_bytes().to_vec();
+                data.push(b'\n');
+                data
+            }
             Self::CapLastCap => format!("{}\n", kernel_abi::caps::CAP_LAST_CAP).into_bytes(),
             Self::BootId => b"00000000-0000-4000-8000-000000000001\n".to_vec(),
             Self::FileMax => b"9223372036854775807\n".to_vec(),

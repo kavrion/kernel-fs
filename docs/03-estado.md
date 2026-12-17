@@ -5,7 +5,7 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
   política `cache_sharable`/`shared_writable`, VFS partido con permisos POSIX
   DAC, namespaces de montaje clonables, atributos/árboles de montaje y tmpfs
-  `mode=`/`size=`: implementados; la suite de host suma 336 tests (cgroup2 23).
+  `mode=`/`size=`: implementados; la suite de host suma 340 tests (cgroup2 23).
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -54,9 +54,11 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `Pid:` para pidfds), `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir`
   (enlaces mágicos `mnt:[id]`/`uts:[id]` que `kernel` resuelve en la resolución
   de paths y en `access`), `oom_score`/`oom_score_adj`, `loginuid` (escritura y
-  truncate), `uid_map` y `limits`; sin backend mantiene el contenido fijo
-  anterior. `MountPoint::id` da identidad estable a cada montaje para `statx` y
-  `fdinfo`.
+  truncate),   `uid_map` y `limits`; sin backend mantiene el contenido fijo
+  anterior. `/proc/version` usa `kernel_abi::identity::VERSION_LINE` y
+  `/proc/sys/kernel/{ostype,osrelease,version}` usan `SYSNAME`, `OS_RELEASE` y
+  `VERSION_SYSCTL` (`0.1.0-kavrion`). `MountPoint::id` da identidad estable a
+  cada montaje para `statx` y `fdinfo`.
 - devtmpfs: árbol estático de once nodos de carácter, entre ellos `tty0` como
   alias de consola (`major` 4, `minor` 0), más los dispositivos de bloque
   y los nodos de carácter dinámicos de sus registros globales. No hay hotplug
@@ -79,11 +81,21 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   (ver `kernel`); el arranque usa `RDONLY` y el RW se pide explícitamente.
   El adaptador (`ext4_fs.rs`, `ext4_fs/device.rs`, `ext4_fs/inode.rs`) tiene
   caché de bloques por montaje (`ext4_fs/block_cache.rs`, directa de 512
-  entradas de 4 KiB, read-ahead de 32 KiB, invalidación por `write_blocks`) y
-  caché de inodos por handles vivos (`ext4_fs/inode_cache.rs`, `InodeSlot`
-  compartido con `size` atómico, refrescado en `lookup` y tras
-  `write`/`truncate`). Las lecturas regulares por descriptor pasan por el page
-  cache read-through de `kernel` (invalidado con `notify_modified`).
+  entradas de 4 KiB, read-ahead de 32 KiB, invalidación por `write_blocks`),
+  caché de inodos (`ext4_fs/inode_cache.rs`: la tabla guarda `Weak<InodeSlot>`,
+  los slots los poseen los handles vivos y la caché de directorios, `release`
+  retira la entrada débil al soltar el último handle y `InodeSlot::ino()` expone
+  el número on-disk) y caché de directorios por montaje
+  (`ext4_fs/dir_cache.rs`, 16384 entradas con LRU, `BTreeMap<String,
+  Arc<InodeSlot>>` por inodo de directorio, `DirLookup::Hit`/`Absent`,
+  invalidación en create/mkdir/unlink/rmdir/symlink/hard_link/rename).
+  `MountContext` comparte estado, overrides, inodos, directorios, `fs_id` y
+  `writable`; `lookup` consulta/llena la `DirCache` con `readdir_inode` y
+  refresca el `InodeSlot`; `write`/`truncate` actualizan el slot. Medido en VM:
+  `os.stat /usr/bin/ls` 1.004 ms -> 0.068 ms y `scandir+stat` de `/usr/bin`
+  1365.6 ms -> 186.7 ms. Las lecturas
+  regulares por descriptor pasan por el page cache read-through de `kernel`
+  (invalidado con `notify_modified`).
   Los metadatos mutables (`set_mode`/`set_owner`/`set_times`, además de los
   getters `uid`/`gid`/`atime`/`mtime`/`ctime`) se guardan en una tabla
   compartida en memoria por montaje (`ext4_fs/meta.rs`), clave por inodo: los
@@ -92,8 +104,9 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `EROFS` si el dispositivo no es escribible. Los cambios no se persisten en
   disco (el rootfs Arch del laboratorio es RW pero el driver subyacente
   `ext4-ro` no tiene mutación de metadata de inodo) y la coherencia con
-  `ext4-ro` queda pendiente. Sin journal/replay, htree, xattrs ni dentry cache;
-  un solo dispositivo por montaje. `flush` es no-op en el driver legacy. El
+  `ext4-ro` queda pendiente. Sin journal/replay, htree ni xattrs; tiene caché
+  de directorios por montaje pero el VFS no tiene dentry cache global; un solo
+  dispositivo por montaje. `flush` es no-op en el driver legacy. El
   overlay es un driver aparte (`overlay.rs` y sus módulos) que compone dos
   árboles ya resueltos, no una capa de ext4.
 - btrfs: superbloque y sonda; árboles chunk/root/extent pendientes. El btrfs
@@ -144,7 +157,8 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   y `cgroup.events:populated` (recursivo en nodos no raíz; la raíz conserva
   `2`); no hay notificación de salida y las entradas viven hasta el `rmdir`.
 - El page cache y sus pins viven en `kernel`; este crate solo expone
-  `cache_id`, `cache_sharable` y `shared_writable`. Sin dentry cache;
+  `cache_id`, `cache_sharable` y `shared_writable`. El VFS no tiene dentry
+  cache global (ext4 mantiene su `DirCache` por montaje);
   `openat2` vive en `kernel` y acepta los `RESOLVE_*` conocidos (máscara
   `0x3f`, rechaza `BENEATH` e `IN_ROOT` simultáneos, contención best-effort), y
   `fsopen` admite `tmpfs`, `proc` y `sysfs`; el path walk sí resuelve symlinks (`MAX_SYMLINKS` = 40) y tiene
@@ -165,8 +179,12 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
 
 ## Pendientes del workspace
 
-Los pendientes obligatorios del workspace que condicionan el cierre están en
-[`05-roadmap.md`](05-roadmap.md): identidad Kavrion sin romper la ABI Linux,
-reducir el tiempo de arranque y garantizar la instalación completa de
-`xinstall`. ping/ICMP sigue pendiente en red; LUKS y btrfs real quedan fuera
-del MVP.
+Los pendientes del workspace están en [`05-roadmap.md`](05-roadmap.md): la
+identidad Kavrion (`kernel-abi::identity`, `SYSNAME=Linux`, release
+`0.1.0-kavrion`) y el tiempo de arranque (caché de directorios de ext4; VM de
+~41 s a ~28 s de pared) quedaron cerrados el 2026-12-17. El pendiente
+obligatorio restante es la instalación completa de `xinstall`, en curso en
+`kernel-packaging` (core+autoinstalación con validación post-instalación
+superada). Límites conocidos: ping/ICMP sin sockets `SOCK_DGRAM`/`SOCK_RAW`, DNS
+externo no verificable, LUKS/btrfs fuera del MVP, Warning/taint old-kernel de
+systemd por versión numérica `0.1.0` y limitaciones de polkit/ACL de journal.

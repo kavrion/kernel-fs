@@ -80,10 +80,14 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   sobre una tabla de overrides en memoria compartida por montaje
   (`ext4_fs/meta.rs`); no hay persistencia en disco y en RO esos setters
   devuelven `EROFS`. `Ext4Device` incorpora una caché de bloques de 4 KiB por
-  montaje (2 MiB, read-ahead de 32 KiB e invalidación en `write_blocks`) y cada
+  montaje (2 MiB, read-ahead de 32 KiB e invalidación en `write_blocks`); cada
   `Ext4Inode` comparte un `InodeSlot` cacheado con su tamaño atómico,
-  actualizado tras `write`/`truncate`. El montaje de arranque sigue siendo RO;
-  el RW es explícito. Sin journal, dentry cache ni htree (ADR-0019).
+  actualizado tras `write`/`truncate`, y la tabla de inodos guarda
+  `Weak<InodeSlot>`; el montaje mantiene además una caché de directorios
+  (`ext4_fs/dir_cache.rs`, LRU acotada a 16384 entradas, invalidada en las
+  mutaciones) que `lookup` consulta y rellena con `readdir_inode`. El montaje
+  de arranque sigue siendo RO; el RW es explícito. Sin journal ni htree
+  (ADR-0019); el VFS no tiene dentry cache global.
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
 - `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L read-write

@@ -420,7 +420,10 @@ fn proc_sys_exposes_kernel_identity_and_writable_hostname() {
     let boot_id = random.lookup("boot_id").expect("boot_id");
     assert_eq!(read_all(&boot_id).len(), 37);
     let osrelease = kernel.lookup("osrelease").expect("osrelease");
-    assert_eq!(read_all(&osrelease), b"0.1.0\n");
+    assert_eq!(
+        read_all(&osrelease),
+        alloc::format!("{}\n", kernel_abi::identity::OS_RELEASE).as_bytes()
+    );
     assert!(kernel.lookup("missing").is_err());
     let fs = sys.lookup("fs").expect("fs");
     let file_max = fs.lookup("file-max").expect("file-max");

@@ -143,7 +143,11 @@ nombres UTS (`hostname`/`domainname` y sus setters `set_hostname`/
 consultan el backend en `read`/`readdir`/`lookup`, mientras que
 `/proc/self` es un directorio alias resuelto al pid actual. Sin backend,
 `/proc/sys/kernel/{hostname,domainname}` conservan el buffer estático de
-fallback (`kavrion`/`(none)`).
+fallback (`kavrion`/`(none)`). `/proc/version` usa
+`kernel_abi::identity::VERSION_LINE` (`Linux version 0.1.0-kavrion (Kavrion) #1
+Kavrion 0.1.0`) y `/proc/sys/kernel/{ostype,osrelease,version}` usan las
+constantes de identidad (`SYSNAME="Linux"`, `OS_RELEASE="0.1.0-kavrion"`,
+`VERSION_SYSCTL="#1 Kavrion 0.1.0"`).
 
 Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
 `mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N,fdinfo,fdinfo/N,
@@ -455,42 +459,58 @@ los extent headers validan magic, contadores y profundidad.
 - `Ext4Fs::new(device)`: llama `ext4_ro::Ext4::mount`, valida el inodo raíz
   (`ino` 2), guarda el parser y el dispositivo dentro de
   `Arc<SpinLock<Ext4<Ext4Device>>>`, recuerda si el dispositivo es escribible
-  y crea una tabla de overrides de metadata por montaje,
-  `MetaOverrides = Arc<SpinLock<BTreeMap<u32, MetaOverride>>>` (en
-  `ext4_fs/meta.rs`), y la tabla de inodos vivos (`ext4_fs/inode_cache.rs`).
-  La raíz recibe los `Arc` compartidos y cada hijo los clona en
-  `Ext4Inode::from_inode`/`child`; como las tablas están indexadas por `ino`,
-  todos los `lookup`/`stat` del mismo inodo dentro del montaje ven los mismos
-  overrides y el mismo `InodeSlot`.
+  y crea un `MountContext` compartido (`ext4_fs/inode.rs`) con el estado, la
+  tabla de overrides de metadata (`MetaOverrides = Arc<SpinLock<BTreeMap<u32,
+  MetaOverride>>>` en `ext4_fs/meta.rs`), la tabla de inodos
+  (`ext4_fs/inode_cache.rs`), la caché de directorios (`dir_cache::DirCache::new`),
+  `fs_id` y `writable`. La raíz recibe el `MountContext` y cada hijo lo clona
+  en `Ext4Inode::from_inode`/`from_slot`; como las tablas están indexadas por
+  `ino`, todos los `lookup`/`stat` del mismo inodo dentro del montaje ven los
+  mismos overrides, el mismo `InodeSlot` y la misma caché de directorios.
 - `ext4_fs/inode_cache.rs`: cada `Ext4Inode` guarda un `Arc<InodeSlot>` con el
-  último `ext4_ro::Inode` parseado y su `size` en un `AtomicU64`. Un `lookup`
-  nuevo actualiza el slot existente con el inodo on-disk; `write` y `truncate`
-  reemplazan el slot con el inodo devuelto por `ext4-ro` (extents, tamaño y
-  timestamps), de modo que todos los handles vivos del mismo inodo lo ven. El
-  slot se retira de la tabla cuando se suelta el último handle. Así `read`
-  evita `filesystem.inode(ino)` y los metadatos (`mode`/`uid`/`gid`/`mtime`/
-  `ctime`/`size`) salen del slot, con los overrides de `meta.rs` aplicados
-  encima.
-- `ext4_fs/inode.rs` contiene `Ext4Inode`; `ext4_fs/error.rs` concentra el
-  mapeo de `ext4_ro::Error`, `WriteError` y errores de bloque a `KernelError`.
+  último `ext4_ro::Inode` parseado y su `size` en un `AtomicU64`. La tabla
+  guarda `Weak<InodeSlot>`: los slots los poseen los handles vivos y las
+  entradas de la caché de directorios; `release` retira la entrada débil cuando
+  se suelta el último handle y `InodeSlot::ino()` devuelve el número on-disk.
+  Un `lookup` nuevo actualiza el slot existente con el inodo on-disk; `write` y
+  `truncate` reemplazan el slot con el inodo devuelto por `ext4-ro` (extents,
+  tamaño y timestamps), de modo que todos los handles vivos del mismo inodo lo
+  ven. Así `read` evita `filesystem.inode(ino)` y los metadatos
+  (`mode`/`uid`/`gid`/`mtime`/`ctime`/`size`) salen del slot, con los
+  overrides de `meta.rs` aplicados encima.
+- `ext4_fs/dir_cache.rs`: caché de entradas de directorio por montaje con
+  presupuesto global de 16384 entradas y expulsión LRU por directorio. Mapea
+  inodo de directorio a `BTreeMap<String, Arc<InodeSlot>>`; `lookup` devuelve
+  `DirLookup::Hit(slot)` o `DirLookup::Absent` (o `None` si el directorio no
+  está cacheado), no cachea un directorio mayor que el presupuesto y
+  `invalidate(dir_ino)` lo retira. `lookup` en `inode.rs` la consulta y, si no
+  está cacheada, la rellena con `ext4_ro::Ext4::readdir_inode(ino)` (que
+  `readdir(path)` delega en `path.rs`); create/mkdir/unlink/rmdir/symlink/
+  hard_link/rename invalidan el directorio padre afectado (y el padre origen en
+  rename). Guarda los mismos `Arc<InodeSlot>` que los handles, de modo que los
+  cambios de metadatos siguen siendo coherentes.
+- Efecto medido en VM: `os.stat /usr/bin/ls` pasa de 1.004 ms a 0.068 ms y
+  `scandir+stat` de todo `/usr/bin` de 1365.6 ms a 186.7 ms.
+- `ext4_fs/inode.rs` contiene `MountContext` y `Ext4Inode`; `ext4_fs/error.rs`
+  concentra el mapeo de `ext4_ro::Error`, `WriteError` y errores de bloque a
+  `KernelError`.
 
-`Ext4Inode` guarda el `Arc` del estado, el `Arc` de la tabla de overrides, la
-tabla de inodos, `writable`, la ruta absoluta dentro del sistema de ficheros
-(`/` es la raíz del montaje), `ino`, `FileType` y el `Arc<InodeSlot>` con el
-inodo parseado y el tamaño atómico. `mode`, `uid`, `gid`, `atime` y `mtime`
-aplican el override del inodo si existe y si no el valor on-disk del slot. Las
-operaciones son:
+`Ext4Inode` guarda el `MountContext`, la ruta absoluta dentro del sistema de
+ficheros (`/` es la raíz del montaje), `ino`, `FileType` y el `Arc<InodeSlot>`
+con el inodo parseado y el tamaño atómico. `mode`, `uid`, `gid`, `atime` y
+`mtime` aplican el override del inodo si existe y si no el valor on-disk del
+slot. Las operaciones son:
 
 | Operación | Implementación |
 |---|---|
 | `ino`/`mode`/`uid`/`gid`/`atime`/`mtime`/`ctime`/`size`/`file_type` | Valores base del `InodeSlot` (segundos convertidos a `Timespec`); `mode`/`uid`/`gid`/`atime`/`mtime` aplican el override por ino si existe; `size` sale del `AtomicU64` del slot, actualizado tras `write`/`truncate`; `nlink` sigue en el default 1. |
-| `lookup(name)` | `ext4.lookup(ino, name)` y ruta hija `parent/name`; el hijo adquiere/actualiza su slot con el inodo devuelto. |
-| `readdir()` | `ext4.readdir(path)` y mapeo de `DirEntry`/`FileType`. |
+| `lookup(name)` | Consulta `DirCache` (`Hit` devuelve el hijo sin tocar disco, `Absent` da `NotFound`); si no está cacheado, `ext4.readdir_inode(ino)` construye la tabla de hijos con `InodeSlot` compartidos, la inserta en `DirCache` y devuelve el hijo con ruta `parent/name`. |
+| `readdir()` | `ext4.readdir(path)` (que delega en `readdir_inode`) y mapeo de `DirEntry`/`FileType`. |
 | `read(offset, buf)` | Toma una instantánea del `InodeSlot` (sin releer la tabla de inodos) y llama `ext4.read_at`; para symlinks, `ext4.readlink(path)`. |
 | `write(offset, data)` | Lee el contenido actual, hace splice (rellena huecos con cero) y reescribe con `set_len(0)` + `write_file_data`; O(size). Actualiza el slot con el inodo resultante (también si el `set_len(0)` deja el fichero vacío antes de un fallo) y notifica el page cache. |
-| `create`/`mkdir` | `create_file`/`mkdir` con `CreateOptions` (modo, uid/gid 0, timestamp real). |
-| `unlink`/`rmdir`/`rename` | `unlink`/`rmdir`/`rename` por ruta absoluta interna; `rename` valida `EXDEV` por `fs_id`. |
-| `symlink`/`hard_link` | `symlink` y `hardlink`; el hard link usa `relative_path()` del inodo destino y refresca el slot del inodo enlazado. |
+| `create`/`mkdir` | `create_file`/`mkdir` con `CreateOptions` (modo, uid/gid 0, timestamp real); invalidan la `DirCache` del directorio padre. |
+| `unlink`/`rmdir`/`rename` | `unlink`/`rmdir`/`rename` por ruta absoluta interna; `rename` valida `EXDEV` por `fs_id` e invalida la `DirCache` del padre origen y del destino; `unlink`/`rmdir` invalidan la del padre. |
+| `symlink`/`hard_link` | `symlink` y `hardlink`; el hard link usa `relative_path()` del inodo destino, refresca el slot del inodo enlazado e invalida la `DirCache` del padre. |
 | `truncate(size)` | `set_len(ino, size, time)`, actualización del slot (tamaño/extents/tiempos) y notificación al page cache. |
 | `set_mode(mode)` | Exige `require_writable()` (`EROFS` si el dispositivo es RO); conserva `S_IFMT` del modo efectivo actual y aplica `mode & 0o7777` en la tabla de overrides. |
 | `set_owner(uid, gid)` | Exige `require_writable()`; guarda `uid`/`gid` en la tabla de overrides. |
@@ -533,14 +553,17 @@ Limitaciones: sin journal replay ni consistencia ante caídas (la librería no
 escribe el journal), sin xattrs, ACLs ni `mknod`; los directorios htree se
 rechazan con `NotSupported`; un solo dispositivo por montaje. La caché de
 bloques es directa y acotada a 2 MiB por montaje (las colisiones se resuelven
-releyendo) con read-ahead de 32 KiB; la caché de inodos solo conserva los
-inodos con handles vivos y no hay dentry cache (cada `lookup` recorre el
-directorio y sus bloques de extent a través de la caché de bloques). Las
-lecturas de ficheros regulares por descriptor pasan además por el page cache
-read-through de `kernel` (`fd_read`/`fd_pread` -> `page_cache::read_page`),
-que es LRU de 2048 páginas y se invalida con `notify_modified` en
-`write`/`truncate`; `pread`/`read` de inodos sin `cache_id` siguen el camino
-directo. Las escrituras offset son reescrituras completas. Los cambios de
+releyendo) con read-ahead de 32 KiB; la caché de inodos guarda `Weak<InodeSlot>`
+y los slots los poseen los handles vivos y la caché de directorios. La caché de
+directorios (`dir_cache.rs`) es por montaje, acotada a 16384 entradas con LRU y
+se invalida en las mutaciones; no hay dentry cache global en el VFS, de modo que
+un `lookup` cacheado no lee el directorio pero el path walk sigue resolviendo
+cada componente. Las lecturas de ficheros regulares por descriptor pasan además
+por el page cache read-through de `kernel` (`fd_read`/`fd_pread` ->
+`page_cache::read_page`), que es LRU de 4096 páginas (16 MiB) y se invalida con
+`notify_modified` en `write`/`truncate`; `pread`/`read` de inodos sin
+`cache_id` siguen el camino directo. Las escrituras offset son reescrituras
+completas. Los cambios de
 `mode`/`owner`/`atime`/`mtime` son overrides en memoria por montaje que no se
 persisten en disco (el rootfs Arch del laboratorio es RW, pero el driver
 subyacente no tiene primitiva de escritura de metadata de inodo); `nlink`

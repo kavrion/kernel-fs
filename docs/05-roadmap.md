@@ -8,9 +8,12 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
    `kernel`, incluidos los symlinks dinámicos de devtmpfs.
 2. Permisos POSIX reales (`umask`, comprobación de uid/gid) y `setattr`
    completo; los campos ya se guardan y reportan en tmpfs.
-3. Dentry cache para ext4; la caché de bloques de 4 KiB con read-ahead y la
-   caché de inodos por handles vivos ya están implementadas y las lecturas
-   normales por descriptor usan el page cache read-through de `kernel`.
+3. La caché de bloques de 4 KiB con read-ahead, la caché de inodos por handles
+   vivos (`Weak<InodeSlot>`) y la caché de directorios por montaje de ext4
+   (`ext4_fs/dir_cache.rs`, LRU acotada a 16384 entradas, invalidada en las
+   mutaciones) ya están implementadas; las lecturas normales por descriptor
+   usan el page cache read-through de `kernel`. El VFS sigue sin dentry cache
+   global.
 4. Compartición de páginas en tmpfs: los mapeos `MAP_SHARED` (RO y RW) ya
    comparten páginas pinneadas y hacen writeback al desmapear/`msync` mediante
    `shared_writable = true`; faltan seguimiento de páginas sucias y coherencia
@@ -51,13 +54,22 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
 
 ## Pendientes del workspace
 
-Además de la deuda anterior, el workspace mantiene tres pendientes
-obligatorios que condicionan el cierre:
+Además de la deuda anterior, el estado de los pendientes obligatorios
+(2026-12-17) es:
 
-1. Identidad Kavrion sin romper la ABI Linux: la identidad propia sigue
-   pendiente aunque el contrato ABI de `kernel-abi` se mantiene.
-2. Reducir el tiempo de arranque.
-3. Garantizar la instalación completa de `xinstall`.
+1. Identidad Kavrion sin romper la ABI Linux: cerrada con
+   `kernel-abi/src/identity.rs` (`SYSNAME="Linux"`, `PRODUCT="Kavrion"`,
+   release `0.1.0-kavrion`, `VERSION_LINE` de Kavrion); verificada en VM con
+   `uname -a`, `hostnamectl` y `/proc/sys/kernel/osrelease`.
+2. Tiempo de arranque: cerrado con la caché de directorios de ext4; QEMU/OVMF/KVM
+   baja de ~41 s a ~28 s de pared (kernel ~0.25 s, userspace dominante).
+3. Instalación completa de `xinstall`: pendiente obligatorio restante, en curso
+   en `kernel-packaging` (E2E core+autoinstalación con validación
+   post-instalación superada).
 
-Límites de alcance del MVP: ping/ICMP sigue pendiente en red; LUKS y el btrfs
-real (solo sonda de superbloque aquí) quedan fuera del MVP.
+Límites de alcance del MVP: ping/ICMP sigue pendiente en red (faltan sockets
+ICMP `SOCK_DGRAM`/`SOCK_RAW`); el DNS externo no se puede verificar en el
+entorno; LUKS y el btrfs real (solo sonda de superbloque aquí) quedan fuera del
+MVP; systemd mantiene el Warning/taint old-kernel por la versión numérica
+`0.1.0` (< 5.14) aunque la identidad sea Kavrion; polkit y las ACL de journal
+tienen limitaciones conocidas.
