@@ -36,7 +36,7 @@ en inglés, sin `unsafe` en el crate y sin crates externos.
 | [`../README.md`](../README.md) | Índice del repositorio | Enlaces a las páginas de `docs/` | Primera lectura | Enlaces |
 | [`tecnica.md`](tecnica.md) | Índice técnico | Tabla de dominios y regla de lectura | Para elegir el documento de detalle | Documentos, Regla de lectura |
 | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) | Arquitectura y VFS | Arquitectura, módulos, identidad de caché/invalidación, CpioFs, paths y montajes | Para consumir el VFS o depurar paths y montajes | Arquitectura, Identidad de caché, Paths, Montajes |
-| [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | Drivers de filesystem | tmpfs, procfs, devtmpfs (incluido el registro de bloque), overlay, ext4, btrfs, 9p RW y cgroup2 (`memory.*`/`pids.*`) | Antes de consumir o modificar un driver | tmpfs, procfs, devtmpfs, overlay, ext4, 9p, cgroup2 |
+| [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | Drivers de filesystem | tmpfs, procfs (incluidos `/proc/<pid>/ns/{mnt,uts}`), devtmpfs (incluido el registro de bloque y `tty0`), overlay, ext4, btrfs, 9p RW, cgroup2 (`memory.*`/`pids.*`) y sysfs | Antes de consumir o modificar un driver | tmpfs, procfs, devtmpfs, overlay, ext4, 9p, cgroup2, sysfs |
 | [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) | Calidad y límites | Errores, suite de host y limitaciones/próximos pasos | Para validar un cambio o revisar deuda | Errores, Tests, Limitaciones |
 | [`estructura.md`](estructura.md) | Organización del crate | Árbol de `src/`, responsabilidad por archivo, mapa de módulos, dónde añadir código y límites de dependencia | Antes de añadir un módulo, un nodo especial o un test | §2 Responsabilidad por archivo, §3 Mapa de módulos, §4 Dónde añadir código, §6 Qué no debe entrar, §7 Límites |
 | `README.md` | Portal de navegación | Inventario, mapa por tareas, contratos, tests y deuda | Para orientarse rápido sin leer los otros documentos completos | Este documento |
@@ -94,10 +94,10 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `mount` | [`mount.rs`](../src/mount.rs), [`mount/attrs.rs`](../src/mount/attrs.rs), [`mount/namespace.rs`](../src/mount/namespace.rs), [`mount/tree.rs`](../src/mount/tree.rs) | Flags internos de montaje, `MountPoint` con inodo raíz, `MountNamespace` clonable (`unshare`, registro inicial, propagación validada no-op), atención `MOUNT_ATTR_*` (`MountAttrUpdate`, `flags_from_mount_attrs`), `DetachedMountTree`/`OpenTree` y tests (`mount/tests.rs` + `attrs.rs`) | `MountFlags`, `MountPoint`, `MountNamespace`, `MountNamespaceRegistry`, `MountPropagation`, `initial_namespace`, `install_initial_namespace`, `set_initial_namespace`, `unshare_mount_namespace`, `MountAttrUpdate`, `apply_mount_attr_update`, `flags_from_mount_attrs`, `validate_mount_attrs`, `DetachedMountTree`, `OpenTree` | 19 |
 | `block` | [`block.rs`](../src/block.rs) | Contrato de dispositivo de bloques síncrono con escritura opcional; vista de partición | `BlockDevice`, `BLOCK_SIZE`, `SECTOR_SIZE`, `PartitionDevice` | 8 |
 | `partition` | [`partition.rs`](../src/partition.rs) | Parser de tabla primaria MBR/GPT con CRC32 y protective MBR | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind` | 13 |
-| `tmpfs` | [`tmpfs/mod.rs`](../src/tmpfs/mod.rs), [`tmpfs/node.rs`](../src/tmpfs/node.rs), [`tmpfs/inode.rs`](../src/tmpfs/inode.rs), [`tmpfs/options.rs`](../src/tmpfs/options.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado, rename vía take/put, `shared_writable` y opciones `mode=`/`size=` (modo octal; tamaño con K/M/G binario; contabilidad de bytes vivos de ficheros regulares con `ENOSPC`, `EFBIG` antes del cargo; tests en `tmpfs/tests.rs` y `tests/{options,size}.rs`) | `Tmpfs`, `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 28 |
+| `tmpfs` | [`tmpfs/mod.rs`](../src/tmpfs/mod.rs), [`tmpfs/node.rs`](../src/tmpfs/node.rs), [`tmpfs/inode.rs`](../src/tmpfs/inode.rs), [`tmpfs/options.rs`](../src/tmpfs/options.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado, rename vía take/put, `shared_writable` y opciones `mode=`/`size=` (modo octal; tamaño con K/M/G binario; contabilidad de bytes vivos de ficheros regulares con `ENOSPC`, `EFBIG` antes del cargo; tests en `tmpfs/tests.rs` y `tests/{options,size}.rs`) | `Tmpfs`, `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 30 |
 | `cpio_fs` | [`cpio_fs.rs`](../src/cpio_fs.rs) | Vista read-only del initramfs indexada por prefijo; `cache_sharable` | `CpioFs`, `CpioEntrySpec` | 8 |
-| `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs con backend dinámico y fallback estático; control files `oom_score_adj`/`loginuid`/`uid_map`/`limits`/`proc_sys` | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 21 |
-| `devfs` | [`devfs/mod.rs`](../src/devfs/mod.rs), [`devfs/nodes.rs`](../src/devfs/nodes.rs), [`devfs/block.rs`](../src/devfs/block.rs), [`devfs/links.rs`](../src/devfs/links.rs) | devtmpfs con nodos de carácter fijos y dinámicos, metadata mutable (`set_mode`/`set_owner`), callbacks de consola, registro global de bloque y symlinks dinámicos (`/dev/log`) con colisiones coherentes, follow/nofollow en el VFS y `unlink` | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`, `register_char_device`, `unregister_char_device`, `register_tpm_device`, `unregister_tpm_device`, `reset_char_devices`, `reset_symlinks` | 26 |
+| `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs con backend dinámico y fallback estático; control files `oom_score_adj`/`loginuid`/`uid_map`/`limits`/`proc_sys`; `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir` (los enlaces mágicos `mnt:[id]`/`uts:[id]` los resuelve `kernel` en la resolución de paths y `access`) | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 22 |
+| `devfs` | [`devfs/mod.rs`](../src/devfs/mod.rs), [`devfs/nodes.rs`](../src/devfs/nodes.rs), [`devfs/block.rs`](../src/devfs/block.rs), [`devfs/links.rs`](../src/devfs/links.rs) | devtmpfs con nodos de carácter fijos (once, con `tty0` como alias de consola `4:0`) y dinámicos, metadata mutable (`set_mode`/`set_owner`), callbacks de consola, registro global de bloque y symlinks dinámicos (`/dev/log`) con colisiones coherentes, follow/nofollow en el VFS y `unlink` | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`, `register_char_device`, `unregister_char_device`, `register_tpm_device`, `unregister_tpm_device`, `reset_char_devices`, `reset_symlinks` | 27 |
 | `char` | [`char.rs`](../src/char.rs) | Contrato de dispositivo de carácter, registro de mappings y tokens de página | `CharDevice`, `DeviceMapping`, `CharDirEntry` | 2 |
 | `devpts` | [`devpts.rs`](../src/devpts.rs) | Vista de `devpts` sobre la capa PTY del kernel | `DevPtsFs` | 4 |
 | `ext4` | [`ext4.rs`](../src/ext4.rs) | Estructuras on-disk de ext4, validación de geometría y sonda | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4` | 7 |
@@ -105,12 +105,14 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `btrfs` | [`btrfs.rs`](../src/btrfs.rs) | Superbloque btrfs, validación y sonda | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs` | 7 |
 | `ninep` | [`ninep.rs`](../src/ninep.rs), [`ninep/proto.rs`](../src/ninep/proto.rs), [`ninep/inode.rs`](../src/ninep/inode.rs) | Cliente 9P2000.L read-write sobre `NinePChannel`: negociación, fids temporales, walk, read/readdir, getattr, clunk, create/mkdir/mknod/symlink/link/rename/unlink, write/truncate, setattr y mapeo de errores | `NinePFs`, `NinePInode`, `NinePChannel`, `Qid`, `MAX_MSIZE` | 22 |
 | `overlay` | [`overlay.rs`](../src/overlay.rs), [`overlay/copy.rs`](../src/overlay/copy.rs), [`overlay/links.rs`](../src/overlay/links.rs), [`overlay/xattr.rs`](../src/overlay/xattr.rs) | Overlay read/write sobre lower RO y upper RW con whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros | `OverlayFs`, `OverlayConfig`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG` | 39 |
-| `sysfs` | [`sysfs/mod.rs`](../src/sysfs/mod.rs), [`sysfs/catalog.rs`](../src/sysfs/catalog.rs), [`sysfs/attr.rs`](../src/sysfs/attr.rs), [`sysfs/node.rs`](../src/sysfs/node.rs), [`sysfs/uevent.rs`](../src/sysfs/uevent.rs), [`sysfs/replay_tests.rs`](../src/sysfs/replay_tests.rs), [`sysfs/tpm_tests.rs`](../src/sysfs/tpm_tests.rs) | sysfs sintético con clases tty/block/net/input/tpm como symlinks a `/sys/devices/virtual/...`, los cinco tty del replay, `tpm0` (`10:224`, `tpm_version_major=2`), `dev`/`uevent`/`subsystem`, `/sys/dev/{char,block}/MAJ:MIN` y `uevent` escribible con hook | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook` | 28 |
+| `sysfs` | [`sysfs/mod.rs`](../src/sysfs/mod.rs), [`sysfs/catalog.rs`](../src/sysfs/catalog.rs), [`sysfs/attr.rs`](../src/sysfs/attr.rs), [`sysfs/node.rs`](../src/sysfs/node.rs), [`sysfs/uevent.rs`](../src/sysfs/uevent.rs), [`sysfs/replay_tests.rs`](../src/sysfs/replay_tests.rs), [`sysfs/tpm_tests.rs`](../src/sysfs/tpm_tests.rs) | sysfs sintético con clases tty/block/net/input/tpm como symlinks a `/sys/devices/virtual/...`, `lo`/`eth0` en `net` con `uevent`/`subsystem`/`ifindex`/`type`/`address` y `INTERFACE`/`IFINDEX` en `uevent`, los cinco tty del replay, `tpm0` (`10:224`, `tpm_version_major=2`), `dev`/`uevent`/`subsystem`, `/sys/dev/{char,block}/MAJ:MIN` y `uevent` escribible con hook | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook` | 28 |
 | `cgroup2` | [`cgroup2/mod.rs`](../src/cgroup2/mod.rs), [`cgroup2/attr.rs`](../src/cgroup2/attr.rs), [`cgroup2/hooks.rs`](../src/cgroup2/hooks.rs), [`cgroup2/inode.rs`](../src/cgroup2/inode.rs), [`cgroup2/state.rs`](../src/cgroup2/state.rs) | cgroup v2 en memoria: atributos core, `memory.*`/`pids.*`/`cpu.*`, límites por nodo, PIDs/hilos deduplicados, `cgroup.events` (`populated`/`frozen`/`Removed`) con hook sin locks, `cpu.stat` con `CpuTimes` + hook, `Cgroup2Mount`/`CgroupHandle` con `add_cpu_usage`/`add_cpu_time`, `pids.events` estable, hooks de proceso y tests `tests/{attributes,memory,pids,tree,events,cpu}.rs` | `Cgroup2Fs`, `Cgroup2Mount`, `CgroupHandle`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS` | 23 |
 
-Total actual: **330 tests de host** en `src/` (los tests de imagen real de
+Total actual: **336 tests de host** en `src/` (los tests de imagen real de
 `ext4-ro` viven en `libs/ext4-ro/tests` y se ejecutan con el workspace). El
-cambio de VFS/mount/tmpfs/permisos sumó 36 tests y cgroup2 pasó de 16 a 23.
+cambio de VFS/mount/tmpfs/permisos sumó 36 tests, cgroup2 pasó de 16 a 23 y la
+integración de `lo`/`eth0` en sysfs, `/proc/<pid>/ns` en procfs y `tty0` en
+devtmpfs añadió cobertura en esos módulos.
 
 ## Contratos con el kernel y reglas de dependencia
 
@@ -226,7 +228,8 @@ cargo check -p kernel-fs --offline
 
 Cobertura de host: paths, VFS, montajes, tmpfs (crear/leer/escribir, sparse,
 truncate, readdir, errores, identidad de caché, `mknod` de ficheros/FIFOs y
-xattrs), procfs, devtmpfs (nodos fijos y registro de bloque), contrato de
+xattrs), procfs (incluidos `ns/{mnt,uts}`), devtmpfs (nodos fijos incluido
+`tty0` y registro de bloque), contrato de
 bloque, MBR/GPT, ext4 on-disk, adaptador ext4 (incluida imagen sintética con
 metadata mutable en memoria y `EROFS`), btrfs, 9P2000.L (handshake,
 walk, read, readdir, create/write/truncate, mkdir/mknod/symlink/readlink,
@@ -294,10 +297,10 @@ Límites actuales:
   Solo los montajes ext4 RO siguen siendo `cache_sharable`.
 - El parser de particiones solo lee tablas primarias: MBR extendido devuelve
   `NotSupported`; GPT limita a 256 entradas de hasta 4096 bytes.
-- devtmpfs mantiene ocho nodos de carácter, `pts/` y el registro global de
-  bloques; no hay hotplug/`uevent`, modelo de dispositivos ni major/minor
-  reales. Los nodos de bloque son de solo lectura; `random`/`urandom` no son
-  CSPRNG.
+- devtmpfs mantiene once nodos de carácter (con `tty0` como alias de consola
+  `4:0`), `pts/` y el registro global de bloques; no hay hotplug/`uevent`,
+  modelo de dispositivos ni major/minor reales. Los nodos de bloque son de solo
+  lectura; `random`/`urandom` no son CSPRNG.
 - 9p es read-write desde F3.3-c: cubre create/mkdir/mknod (REG/FIFO),
   unlink/rmdir, symlink/readlink, hard links, rename (`Trenameat`), write,
   truncate, metadatos y `Tfsync`. Siguen sin soporte los xattrs, `mknod` de
@@ -314,16 +317,20 @@ Límites actuales:
   directorios devuelve `EXDEV`, los alias lower no copiados no se unifican y no
   hay ACLs, opaque dirs, `redirect_dir` ni workdir transaccional. El prefijo
   `.wh.` está reservado.
-- btrfs solo sonda el superbloque; sysfs publica un inventario de
-  laboratorio (los cinco tty del replay, block, net, input y `tpm0`), symlinks
-  `/sys/class/...` y `/sys/dev/{char,block}` y no refleja hotplug. `uevent` es
-  escribible y notifica al hook `set_uevent_hook`, que el kernel registra en
-  `kernel/src/net/uevent.rs` para emitir por netlink; el inventario de `ROUTE`
-  y el replay de uevent también viven en `kernel`. El kernel alinea el primer
+- btrfs solo sonda el superbloque; LUKS y btrfs real quedan fuera del MVP.
+  sysfs publica un inventario de laboratorio (los cinco tty del replay, block,
+  `lo`/`eth0` en net, input y `tpm0`), symlinks `/sys/class/...` y
+  `/sys/dev/{char,block}` y no refleja hotplug. `uevent` es escribible y
+  notifica al hook `set_uevent_hook`, que el kernel registra en
+  `kernel/src/net/uevent.rs` para emitir por netlink; el snapshot de
+  `NETLINK_KOBJECT_UEVENT` incluye `lo` y `eth0` con `INTERFACE` e `IFINDEX`, y
+  el inventario de `ROUTE` también vive en `kernel`. El kernel alinea el primer
   campo de `/proc/self/mountinfo` con `statx(STX_MNT_ID)` y `F6`/login están
   validados (`tecnica/02-filesystems.md` §9).
-- El VFS no tiene dentry cache; `openat2` (en `kernel`) solo cubre `open_how`
-  v0 sin `RESOLVE_*`; el path walk resuelve symlinks
+- El VFS no tiene dentry cache; `openat2` vive en `kernel` y acepta los
+  `RESOLVE_*` conocidos (máscara `0x3f`, rechaza `BENEATH` e `IN_ROOT`
+  simultáneos, contención best-effort); `fsopen` admite `tmpfs`, `proc` y
+  `sysfs`. El path walk resuelve symlinks
   (`MAX_SYMLINKS` = 40, `ELOOP`) y tiene variantes `nofollow`
   (`lstat`/`readlink`/`O_NOFOLLOW`). Los permisos POSIX DAC existen en
   `kernel-fs` (`Credentials`/`AccessMode`/`InodeMeta`, root/capabilities/sticky,

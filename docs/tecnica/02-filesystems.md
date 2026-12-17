@@ -147,7 +147,12 @@ fallback (`kavrion`/`(none)`).
 
 Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
 `mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N,fdinfo,fdinfo/N,
-oom_score,oom_score_adj,loginuid,uid_map,limits}` y `/proc/self/...`.
+ns/mnt,ns/uts,oom_score,oom_score_adj,loginuid,uid_map,limits}` y
+`/proc/self/...`. El directorio `/proc/<pid>/ns` se crea solo con backend y
+solo lista `mnt` y `uts` si el PID existe; ambos nodos son symlinks
+(`S_IFLNK | 0o777`) visibles en `lookup`/`readdir` que `kernel` resuelve como
+enlaces mágicos `mnt:[id]`/`uts:[id]` en la resolución de paths y en `access`;
+`procfs` no genera el payload (`read` devuelve `EINVAL`).
 `fdinfo/N` es un fichero regular con `pos:`, `flags:`
 (octal con prefijo 0), `mnt_id:`, `ino:` y, para pidfds, `Pid:\t<pid>`; el
 backend rellena `ProcFdInfo` y procfs solo formatea. `loginuid` admite
@@ -171,7 +176,7 @@ montaje. El `ino` y el `Pid:` sí son reales.
 
 ## 3. devtmpfs
 
-`DevFs::mount` reconstruye en cada llamada un árbol fijo de diez nodos de
+`DevFs::mount` reconstruye en cada llamada un árbol fijo de once nodos de
 carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1), más los
 directorios estáticos `pts/` (`0o755`) y `shm/` (`0o1777`). Los dispositivos de
 bloque, los nodos de carácter dinámicos y los symlinks no están en ese árbol
@@ -193,6 +198,7 @@ viven en `src/devfs/tests.rs` y `src/devfs/tests/symlink.rs`.
 | `console` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `tty` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `ttyS0` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
+| `tty0` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `tty1` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `ptmx` | `S_IFCHR \| 0o666` | `ENXIO` (la apertura real la intercepta `kernel`) | `ENXIO` |
 
@@ -215,7 +221,8 @@ sembrado con `kernel_core::cpu::rdtsc() ^ ino`. El generador es xorshift64*:
 (`getrandom` sigue teniendo su propio camino). `size()` es siempre 0 y
 `read`/`write` ignoran el offset.
 
-`console` y `tty` delegan en dos function pointers globales instalados con
+`console`, `tty` y sus alias `tty0` (`major` 4, `minor` 0), `ttyS0` y `tty1`
+delegan en dos function pointers globales instalados con
 `set_console_io(write, read)`. La instalación es única: la segunda llamada
 devuelve `AlreadyExists`. Sin callbacks ambas operaciones devuelven `ENXIO`.
 El callback de lectura puede bloquear hasta el primer byte; el kernel lo
@@ -547,7 +554,8 @@ ext4.
 ## 6. btrfs
 
 Superbloque de 200 bytes (prefijo de los 4096 on-disk), magic `_BHRfS_M` en el
-offset 64. `probe(image)` lo lee en el offset `0x10000`. `validate` exige
+offset 64. `probe(image)` lo lee en el offset `0x10000`. El btrfs real queda
+fuera del MVP (igual que LUKS): solo se valida el superbloque. `validate` exige
 magic válido, `total_bytes > 0`, `num_devices > 0`, `sectorsize` potencia de
 dos y al menos 4096, y `nodesize` potencia de dos, `>= sectorsize` y
 `<= 65536`. Un superbloque válido termina en `NotSupported`; nunca se escribe.
@@ -856,12 +864,12 @@ termina en `ENOENT` como en Linux; un `tty` virtual no publica `device` ni
 Cada clase reserva un rango de inodos de ocho posiciones por dispositivo
 (directorio, `dev`, `uevent`, `subsystem`, `size`, `ifindex`, `type` y
 `address`; `size` se publica en todos los block y queda visible a través del
-symlink de clase). Los symlinks de clase usan un rango propio en 768..967
-(`CLASS_LINK_INO_BASE = 768`, paso 64 por clase) y los enlaces `/sys/dev` su
-rango desde 1024 (`DEV_LINK_INO_BASE`). `/sys/dev`, `/sys/dev/char`,
-`/sys/dev/block` usan 15, 16 y 17. El test de inodos recorre el árbol completo
-y verifica que ningún inodo se repite y que cada symlink tiene un inodo
-distinto del directorio canónico al que apunta.
+symlink de clase). Los symlinks de clase usan un rango propio en 2048..2367
+(`CLASS_LINK_INO_BASE = 2048`, paso 64 por clase) y los enlaces `/sys/dev` su
+rango desde 4096 (`DEV_LINK_INO_BASE`, paso 128 por clase). `/sys/dev`,
+`/sys/dev/char`, `/sys/dev/block` usan 15, 16 y 17. El test de inodos recorre
+el árbol completo y verifica que ningún inodo se repite y que cada symlink tiene
+un inodo distinto del directorio canónico al que apunta.
 
 `/sys/dev` es el mapa inverso que libudev usa en
 `sd_device_new_from_devnum()`: dado `stat("/dev/ttyS0")` (`4:64`), abre
@@ -883,7 +891,7 @@ ficheros regulares `0444` y `uevent` es `0644`.
 |---|---|---|
 | tty | `dev`, `uevent`, `subsystem` | `4:64\n`; `MAJOR=4\nMINOR=64\nDEVNAME=ttyS0\n`; enlace a `/sys/class/tty` |
 | block | `dev`, `uevent`, `subsystem`, `size` | `dev`/`uevent` con el par vivo; `size` en sectores de 512 bytes |
-| net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `lo` (ifindex 1, type 772) y `eth0` (ifindex 2, type 1); `INTERFACE=eth0\nIFINDEX=2\n` |
+| net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `lo` (ifindex 1, `ARPHRD_LOOPBACK` 772, `00:00:00:00:00:00`) y `eth0` (ifindex 2, `ARPHRD_ETHER` 1, `00:00:00:00:00:00`); `uevent` con `INTERFACE=<nombre>\nIFINDEX=<n>\n` (`INTERFACE=lo\nIFINDEX=1\n` y `INTERFACE=eth0\nIFINDEX=2\n`) |
 | input | `dev`, `uevent`, `subsystem` | major 13 y `DEVNAME=input/event0` |
 | tpm | `dev`, `uevent`, `subsystem`, `tpm_version_major` | `10:224\n`; `MAJOR=10\nMINOR=224\nDEVNAME=tpm0\n`; `2\n`; enlace a `/sys/class/tpm` |
 
@@ -891,9 +899,16 @@ En el modelo actual la clase `tpm` publica `tpm0` con `dev=10:224`,
 `uevent` canónico, `subsystem` y `tpm_version_major=2` de solo lectura, más el
 symlink `/sys/dev/char/10:224` y `/sys/devices/virtual/tpm/tpm0`. El nodo
 `/dev/tpm0` solo aparece cuando `kernel` llama a
-`DevFs::register_tpm_device` tras un probe TPM2 correcto. La clase `tty` publica los cinco nodos del replay de
+`DevFs::register_tpm_device` tras un probe TPM2 correcto. La clase `net`
+publica `/sys/class/net/lo` y `/sys/class/net/eth0` como symlinks de clase a
+`/sys/devices/virtual/net/<interfaz>`; los atributos `ifindex`, `type` y
+`address` devuelven `1`/`772`/`00:00:00:00:00:00` para `lo` y
+`2`/`1`/`00:00:00:00:00:00` para `eth0`, y el snapshot
+`NETLINK_KOBJECT_UEVENT` del kernel incluye ambas interfaces con `INTERFACE` e
+`IFINDEX`. La clase `tty` publica los cinco nodos del replay de
 `kernel/src/net/uevent.rs`: `console` (5:1), `ptmx` (5:2), `tty` (5:0),
-`tty1` (4:1) y `ttyS0` (4:64). Para cada uno, el `DEVPATH` del replay
+`tty1` (4:1) y `ttyS0` (4:64); `tty0` no se publica en sysfs (solo existe como
+alias en devtmpfs). Para cada uno, el `DEVPATH` del replay
 `/devices/virtual/tty/<name>` coincide con el directorio canónico
 `/sys/devices/virtual/tty/<name>`, su symlink `/sys/class/tty/<name>` resuelve
 al mismo inodo y `/sys/dev/char/MAJOR:MINOR` apunta también allí. `ttyS0`
@@ -1034,8 +1049,10 @@ Los tests de `sysfs` (20 en `tests.rs`, 4 en `uevent.rs`, 2 en
 atributos, los symlinks de clase y `/sys/dev/{char,block}` (tipo, modo, tamaño,
 payload, inodo distinto del objetivo, resolución por el VFS), los cinco tty del
 replay con su `dev`, `uevent` y `subsystem`, `ttyS0` (`dev`/`uevent`/`subsystem`
-y ausencia de `device`/`driver`), `tpm0` (`dev=10:224`, `uevent`,
-`tpm_version_major=2` y `/sys/dev/char/10:224`), la escritura de `uevent` con
+y ausencia de `device`/`driver`), `lo`/`eth0` en `net` (`ifindex`, `type`,
+`address`, `uevent` con `INTERFACE`/`IFINDEX` y ausencia de `dev`), `tpm0`
+(`dev=10:224`, `uevent`, `tpm_version_major=2` y `/sys/dev/char/10:224`), la
+escritura de `uevent` con
 acciones/UUID/argumentos válidos e inválidos, el hook y su ausencia, el evento
 canónico al escribir por `/sys/class/tty/ttyS0/uevent`, `truncate`, `EROFS` en
 nodos que no deben escribirse, la unicidad de inodos y la escritura VFS en

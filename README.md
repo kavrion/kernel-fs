@@ -6,10 +6,12 @@ montajes y drivers de filesystem. Es la base sobre la que `kernel` monta `/`,
 
 Estado: VFS, paths, montajes, tmpfs, `CpioFs`, ext4 RO/RW, 9P2000.L read-write,
 overlay read/write, cgroup2 (`memory.*`/`pids.*`) y devtmpfs con symlinks
-dinámicos implementados; btrfs en sonda; `sysfs` publica tty/block/net/input
-con symlinks de clase, los cinco tty del replay, el mapa `/sys/dev` y `uevent`
-escribible con hook de re-emisión. `shared_writable` permite mapeos `MAP_SHARED`
-escribibles en tmpfs con writeback al inodo. 287 tests de host.
+dinámicos y alias `tty0` de consola implementados; btrfs en sonda; `sysfs`
+publica tty/block/net/input/tpm con symlinks de clase, `lo`/`eth0` en `net`
+(`ifindex`/`type`/`address`), los cinco tty del replay, el mapa `/sys/dev` y
+`uevent` escribible con hook de re-emisión; procfs expone `/proc/<pid>/ns/{mnt,uts}`.
+`shared_writable` permite mapeos `MAP_SHARED` escribibles en tmpfs con writeback
+al inodo. 336 tests de host.
 
 | Página | Contenido |
 |---|---|

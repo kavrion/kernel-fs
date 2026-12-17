@@ -5,7 +5,7 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
   política `cache_sharable`/`shared_writable`, VFS partido con permisos POSIX
   DAC, namespaces de montaje clonables, atributos/árboles de montaje y tmpfs
-  `mode=`/`size=`: implementados; la suite de host suma 330 tests (cgroup2 23).
+  `mode=`/`size=`: implementados; la suite de host suma 336 tests (cgroup2 23).
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -51,11 +51,14 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   opcional (`ProcBackend`) y fallback estático; expone `uptime`, `meminfo`,
   `mounts`, `/proc/<pid>`, `/proc/self`, `/proc/<pid>/fd`,
   `/proc/<pid>/fdinfo/<fd>` (contenido `pos:`, `flags:`, `mnt_id:`, `ino:` y
-  `Pid:` para pidfds), `oom_score`/`oom_score_adj`, `loginuid` (escritura y
+  `Pid:` para pidfds), `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir`
+  (enlaces mágicos `mnt:[id]`/`uts:[id]` que `kernel` resuelve en la resolución
+  de paths y en `access`), `oom_score`/`oom_score_adj`, `loginuid` (escritura y
   truncate), `uid_map` y `limits`; sin backend mantiene el contenido fijo
   anterior. `MountPoint::id` da identidad estable a cada montaje para `statx` y
   `fdinfo`.
-- devtmpfs: árbol estático de nodos de carácter más los dispositivos de bloque
+- devtmpfs: árbol estático de once nodos de carácter, entre ellos `tty0` como
+  alias de consola (`major` 4, `minor` 0), más los dispositivos de bloque
   y los nodos de carácter dinámicos de sus registros globales. No hay hotplug
   ni `uevent`, pero registrar o retirar un bloque o un carácter cambia
   `lookup`/`readdir` de inmediato; los nodos fijos se reconstruyen en cada
@@ -93,7 +96,8 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   un solo dispositivo por montaje. `flush` es no-op en el driver legacy. El
   overlay es un driver aparte (`overlay.rs` y sus módulos) que compone dos
   árboles ya resueltos, no una capa de ext4.
-- btrfs: superbloque y sonda; árboles chunk/root/extent pendientes.
+- btrfs: superbloque y sonda; árboles chunk/root/extent pendientes. El btrfs
+  real y LUKS quedan fuera del MVP.
 - overlay: funcional read/write sobre dos `InodeRef` (lower RO + upper RW) con
   whiteouts `.wh.<name>` y copy-up de ficheros; crea los directorios upper que
   falten al modificar un subárbol lower y copia modo, owner, `atime`/`mtime` y
@@ -113,13 +117,17 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   acciones/UUID/argumentos, acepta `truncate` y llama al hook
   `set_uevent_hook` con `Uevent { action, devpath, subsystem, devname, major,
   minor, uuid }`; el resto de mutaciones devuelve `EROFS`. El inventario de
-  block sale de devfs, `eth0`/`event0`/`tpm0` son fijos de laboratorio y la
-  clase `tty` cubre los cinco nodos del replay (`console`, `ptmx`, `tty`,
-  `tty1`, `ttyS0`), con DEVPATH canónico
-  `/devices/virtual/tty/<name>`. `/sys/dev` y los symlinks de clase usan
-  destinos relativos; `ttyS0` virtual no publica `device` ni `driver`, como en
-  Linux. El kernel registra el hook en `kernel/src/net/uevent.rs`, soporta
-  grupo netlink 2/unicast/`SCM_CREDENTIALS`, monta `/sys` RW y publica
+  block sale de devfs, `lo`/`eth0` (con `ifindex`, `type` y `address`),
+  `event0` y `tpm0` son fijos de laboratorio y la clase `tty` cubre los cinco
+  nodos del replay (`console`, `ptmx`, `tty`, `tty1`, `ttyS0`), con DEVPATH
+  canónico `/devices/virtual/tty/<name>`. La clase `net` publica
+  `/sys/class/net/lo` y `/sys/class/net/eth0`; su `uevent` emite
+  `INTERFACE=<nombre>\nIFINDEX=<n>\n` y el snapshot
+  `NETLINK_KOBJECT_UEVENT` incluye `lo` y `eth0` con `INTERFACE` e `IFINDEX`.
+  `/sys/dev` y los symlinks de clase usan destinos relativos; `ttyS0` virtual
+  no publica `device` ni `driver`, como en Linux. El kernel registra el hook en
+  `kernel/src/net/uevent.rs`, soporta grupo netlink 2/unicast/`SCM_CREDENTIALS`,
+  monta `/sys` RW y publica
   `STATX_ATTR_MOUNT_ROOT`; `/dev/tpm0` se registra solo tras un probe correcto
   con `DevFs::register_tpm_device`. El `/proc/self/mountinfo` del kernel usa el
   mismo `MountPoint::id()` que `statx`.
@@ -136,8 +144,10 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   y `cgroup.events:populated` (recursivo en nodos no raíz; la raíz conserva
   `2`); no hay notificación de salida y las entradas viven hasta el `rmdir`.
 - El page cache y sus pins viven en `kernel`; este crate solo expone
-  `cache_id`, `cache_sharable` y `shared_writable`. Sin dentry cache ni
-  `openat2` completo (el kernel solo cubre `open_how` v0); el path walk sí resuelve symlinks (`MAX_SYMLINKS` = 40) y tiene
+  `cache_id`, `cache_sharable` y `shared_writable`. Sin dentry cache;
+  `openat2` vive en `kernel` y acepta los `RESOLVE_*` conocidos (máscara
+  `0x3f`, rechaza `BENEATH` e `IN_ROOT` simultáneos, contención best-effort), y
+  `fsopen` admite `tmpfs`, `proc` y `sysfs`; el path walk sí resuelve symlinks (`MAX_SYMLINKS` = 40) y tiene
   variantes `nofollow`; los permisos POSIX DAC están en `kernel-fs`
   (`Credentials`/`AccessMode`/`InodeMeta`, variantes `*_as`) y `kernel` ya los
   cablea en `vfs/permissions.rs` (el `umask` general sigue pendiente; solo se
@@ -152,3 +162,11 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `cache_sharable = false`, así que cada lectura/escritura vuelve al share; cada
   operación abre un fid temporal y los wrappers anteriores a un rename quedan
   obsoletos.
+
+## Pendientes del workspace
+
+Los pendientes obligatorios del workspace que condicionan el cierre están en
+[`05-roadmap.md`](05-roadmap.md): identidad Kavrion sin romper la ABI Linux,
+reducir el tiempo de arranque y garantizar la instalación completa de
+`xinstall`. ping/ICMP sigue pendiente en red; LUKS y btrfs real quedan fuera
+del MVP.

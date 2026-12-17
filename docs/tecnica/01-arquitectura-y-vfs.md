@@ -49,9 +49,9 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 | `ninep` | Cliente 9P2000.L read-write: `NinePFs`, `NinePInode`, `NinePChannel`, fids y mensajes (`ninep/proto.rs`, `ninep/inode.rs`) |
 | `btrfs` | Superbloque, `probe`/`mount_ro` |
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
-| `procfs` | procfs con backend dinámico (`ProcBackend`), `fdinfo`, nodos de login (`loginuid`/`uid_map`/`limits`) y fallback estático |
-| `sysfs` | Árbol sintético de dispositivos con symlinks de clase, `/sys/dev`, atributos y `uevent` escribible con hook |
-| `devfs` | devtmpfs con nodos de carácter, callbacks de consola, registro global de dispositivos de bloque (`S_IFBLK`), caracteres dinámicos y symlinks dinámicos (`devfs/mod.rs`, `devfs/nodes.rs`, `devfs/block.rs`, `devfs/links.rs`) |
+| `procfs` | procfs con backend dinámico (`ProcBackend`), `fdinfo`, nodos de login (`loginuid`/`uid_map`/`limits`), `/proc/<pid>/ns/{mnt,uts}` (enlaces mágicos resueltos por `kernel`) y fallback estático |
+| `sysfs` | Árbol sintético de dispositivos con symlinks de clase, `lo`/`eth0` en `net`, `/sys/dev`, atributos y `uevent` escribible con hook |
+| `devfs` | devtmpfs con nodos de carácter (incluido `tty0` como alias de consola `4:0`), callbacks de consola, registro global de dispositivos de bloque (`S_IFBLK`), caracteres dinámicos y symlinks dinámicos (`devfs/mod.rs`, `devfs/nodes.rs`, `devfs/block.rs`, `devfs/links.rs`) |
 
 ### Permisos POSIX y `Vfs` con credenciales
 
@@ -233,10 +233,12 @@ ese contrato (`size()` = longitud del target y `read` del payload).
 
 `Vfs::resolve` exige path absoluto. `Vfs::resolve_relative` aplica
 `resolve_at`. El montaje ganador es el de prefijo más largo; el path restante
-se recorre componente a componente con `Inode::lookup`. Este crate no resuelve
+se recorre componente a componente con `Inode::lookup`. Los enlaces mágicos
+`/proc/<pid>/ns/{mnt,uts}` (`mnt:[id]`/`uts:[id]`) se resuelven en `kernel` en
+la resolución de paths y en `access`, no en este crate. Este crate no resuelve
 `dirfd` ni implementa `flock`: el kernel guarda la ruta absoluta del descriptor
-en su `FileObject` y mantiene la tabla de advisory locks; aquí solo se aporta el
-`cache_id` del inodo que usa `flock` como clave.
+en su `FileObject` y mantiene la tabla de advisory locks; aquí solo se aporta
+el `cache_id` del inodo que usa `flock` como clave.
 
 Para no mantener el lock global durante I/O lento, `Vfs::mount_snapshot(path)`
 clona el `MountPoint` ganador y devuelve el path normalizado; el llamador
