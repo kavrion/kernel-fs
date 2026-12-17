@@ -180,6 +180,10 @@ montaje. El `ino` y el `Pid:` sí son reales.
 
 ## 3. devtmpfs
 
+La raíz fija incluye enlaces simbólicos estándar `/dev/fd -> /proc/self/fd`
+y `/dev/stdin|stdout|stderr -> /proc/self/fd/{0,1,2}`; son nodos estáticos del
+árbol (no consumen la tabla de enlaces dinámicos como `/dev/log`).
+
 `DevFs::mount` reconstruye en cada llamada un árbol fijo de once nodos de
 carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1), más los
 directorios estáticos `pts/` (`0o755`) y `shm/` (`0o1777`). Los dispositivos de

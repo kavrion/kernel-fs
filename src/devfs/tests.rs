@@ -63,13 +63,13 @@ fn mount_builds_the_expected_tree() {
         .collect();
     names.sort();
     let expected = [
-        ".", "..", "console", "full", "null", "ptmx", "pts", "random", "shm", "tty", "tty0",
-        "tty1", "ttyS0", "urandom", "zero",
+        ".", "..", "console", "fd", "full", "null", "ptmx", "pts", "random", "shm", "stderr",
+        "stdin", "stdout", "tty", "tty0", "tty1", "ttyS0", "urandom", "zero",
     ];
     assert_eq!(names, expected);
 
     let entries = root.readdir().unwrap();
-    assert_eq!(entries.len(), 15);
+    assert_eq!(entries.len(), 19);
     assert!(
         entries
             .iter()
@@ -85,6 +85,11 @@ fn mount_builds_the_expected_tree() {
         root.lookup("null").unwrap().file_type(),
         FileType::CharDevice
     );
+    let fd = root.lookup("fd").unwrap();
+    assert_eq!(fd.file_type(), FileType::Symlink);
+    let mut target = [0u8; 13];
+    assert_eq!(fd.read(0, &mut target).unwrap(), 13);
+    assert_eq!(&target, b"/proc/self/fd");
     assert_eq!(root.lookup("missing").err().unwrap(), KernelError::NotFound);
     assert_eq!(
         root.lookup("..").err().unwrap(),

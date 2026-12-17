@@ -607,6 +607,19 @@ pub(super) fn build_tree() -> InodeRef {
             prefix: String::from("shm"),
         }) as InodeRef,
     );
+    // Standard Linux compatibility links. Bash process substitution and many
+    // tools open `/dev/fd/N`; `/dev/stdin|stdout|stderr` are part of the same
+    // `/proc/self/fd/N` contract.
+    let static_links = [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ];
+    for (index, (name, target)) in static_links.iter().enumerate() {
+        let ino = Ino::new(FIRST_NODE_INO + NODES.len() as u64 + 2 + index as u64);
+        children.insert(String::from(*name), links::static_link(ino, target));
+    }
     Arc::new(DevDirectory {
         ino: Ino::new(ROOT_INO),
         meta: Arc::new(DeviceMeta::new(Mode::new(S_IFDIR | 0o755))),
