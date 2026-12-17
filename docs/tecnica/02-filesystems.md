@@ -137,9 +137,13 @@ ausente), `ERANGE` (nombre largo), `E2BIG` (valor grande) y `ENOSPC`
 validados, con contenido resuelto bajo demanda. El
 crate `kernel` registra un `ProcBackend` object-safe (`set_backend`) que
 suministra uptime, meminfo, mounts, ids de proceso, `ProcProcess` (estado,
-cmdline, maps, exe, fds), `self_pid` y `readlink`. Los inodos dinámicos
+cmdline, maps, exe, fds), `self_pid`, `readlink` y, de forma opcional, los
+nombres UTS (`hostname`/`domainname` y sus setters `set_hostname`/
+`set_domainname` para `/proc/sys/kernel/*`). Los inodos dinámicos
 consultan el backend en `read`/`readdir`/`lookup`, mientras que
-`/proc/self` es un directorio alias resuelto al pid actual.
+`/proc/self` es un directorio alias resuelto al pid actual. Sin backend,
+`/proc/sys/kernel/{hostname,domainname}` conservan el buffer estático de
+fallback (`kavrion`/`(none)`).
 
 Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
 `mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N,fdinfo,fdinfo/N,
@@ -879,7 +883,7 @@ ficheros regulares `0444` y `uevent` es `0644`.
 |---|---|---|
 | tty | `dev`, `uevent`, `subsystem` | `4:64\n`; `MAJOR=4\nMINOR=64\nDEVNAME=ttyS0\n`; enlace a `/sys/class/tty` |
 | block | `dev`, `uevent`, `subsystem`, `size` | `dev`/`uevent` con el par vivo; `size` en sectores de 512 bytes |
-| net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `INTERFACE=eth0\n` |
+| net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `lo` (ifindex 1, type 772) y `eth0` (ifindex 2, type 1); `INTERFACE=eth0\nIFINDEX=2\n` |
 | input | `dev`, `uevent`, `subsystem` | major 13 y `DEVNAME=input/event0` |
 | tpm | `dev`, `uevent`, `subsystem`, `tpm_version_major` | `10:224\n`; `MAJOR=10\nMINOR=224\nDEVNAME=tpm0\n`; `2\n`; enlace a `/sys/class/tpm` |
 

@@ -426,7 +426,7 @@ fn net_publishes_eth0_without_dev_numbers() {
     let root = mounted();
     let net = lookup(&root, "class/net");
     assert_eq!(net.ino(), Ino::new(Class::Net.class_ino()));
-    expect_names(&net, &[".", "..", "eth0"]);
+    expect_names(&net, &[".", "..", "eth0", "lo"]);
 
     assert_eq!(
         read_all(&lookup(&root, "class/net/eth0")),
@@ -435,13 +435,13 @@ fn net_publishes_eth0_without_dev_numbers() {
     let eth0 = lookup(&root, "devices/virtual/net/eth0");
     assert_eq!(
         read_all(&eth0.lookup("uevent").unwrap()),
-        b"INTERFACE=eth0\n"
+        b"INTERFACE=eth0\nIFINDEX=2\n"
     );
     assert_eq!(
         read_all(&eth0.lookup("subsystem").unwrap()),
         b"/sys/class/net"
     );
-    assert_eq!(read_all(&eth0.lookup("ifindex").unwrap()), b"1\n");
+    assert_eq!(read_all(&eth0.lookup("ifindex").unwrap()), b"2\n");
     assert_eq!(read_all(&eth0.lookup("type").unwrap()), b"1\n");
     assert_eq!(
         read_all(&eth0.lookup("address").unwrap()),
@@ -455,12 +455,12 @@ fn net_publishes_eth0_without_dev_numbers() {
         Ino::new(Class::Net.devices_ino()),
         "virtual net inode drifted"
     );
-    expect_names(&virtual_net, &[".", "..", "eth0"]);
+    expect_names(&virtual_net, &[".", "..", "eth0", "lo"]);
     let mirror = virtual_net.lookup("eth0").unwrap();
     assert_eq!(mirror.ino(), eth0.ino());
     assert_eq!(
         read_all(&mirror.lookup("uevent").unwrap()),
-        b"INTERFACE=eth0\n"
+        b"INTERFACE=eth0\nIFINDEX=2\n"
     );
     assert_eq!(
         mirror.lookup("subsystem").unwrap().ino(),
@@ -682,7 +682,7 @@ fn mounts_through_the_vfs() {
         b"MAJOR=253\nMINOR=1\nDEVNAME=vda\nDEVTYPE=disk\n"
     );
     let net = vfs.resolve("/sys/class/net/eth0/uevent").unwrap();
-    assert_eq!(read_all(&net), b"INTERFACE=eth0\n");
+    assert_eq!(read_all(&net), b"INTERFACE=eth0\nIFINDEX=2\n");
     let input = vfs
         .resolve("/sys/devices/virtual/input/event0/dev")
         .unwrap();

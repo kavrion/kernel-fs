@@ -322,7 +322,8 @@ Límites actuales:
   y el replay de uevent también viven en `kernel`. El kernel alinea el primer
   campo de `/proc/self/mountinfo` con `statx(STX_MNT_ID)` y `F6`/login están
   validados (`tecnica/02-filesystems.md` §9).
-- El VFS no tiene dentry cache ni `openat2`; el path walk resuelve symlinks
+- El VFS no tiene dentry cache; `openat2` (en `kernel`) solo cubre `open_how`
+  v0 sin `RESOLVE_*`; el path walk resuelve symlinks
   (`MAX_SYMLINKS` = 40, `ELOOP`) y tiene variantes `nofollow`
   (`lstat`/`readlink`/`O_NOFOLLOW`). Los permisos POSIX DAC existen en
   `kernel-fs` (`Credentials`/`AccessMode`/`InodeMeta`, root/capabilities/sticky,

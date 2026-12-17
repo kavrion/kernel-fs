@@ -9,11 +9,11 @@
 //! | `zero` | fills with zeros | discards, returns `len` |
 //! | `full` | fills with zeros | `ENOSPC` |
 //! | `random`, `urandom` | xorshift64* bytes | discards, returns `len` |
-//! | `console`, `tty`, `ttyS0`, `tty1` | console callback | console callback |
+//! | `console`, `tty`, `ttyS0`, `tty0`, `tty1` | console callback | console callback |
 //! | `ptmx` | `ENXIO` (opened through the descriptor layer) | `ENXIO` |
 //! | `pts/` | directory; slaves are resolved by the descriptor layer | - |
 //!
-//! The `ttyS0` and `tty1` aliases exist so systemd/getty can open the serial
+//! The `ttyS0`, `tty0` and `tty1` aliases exist so systemd/getty can open the serial
 //! console by its usual name: both use the same callbacks, mode `0o600` and
 //! termios state as `console`/`tty`.
 //!

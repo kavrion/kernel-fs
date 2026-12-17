@@ -98,6 +98,12 @@ const PID_INO_STRIDE: u64 = 4096;
 const FD_DIR_OFFSET: u64 = 8;
 /// Offset of the `/proc/<pid>/fdinfo` directory inside the PID range.
 const FDINFO_DIR_OFFSET: u64 = 9;
+/// Offset of the `/proc/<pid>/ns` directory inside the PID range.
+const NS_DIR_OFFSET: u64 = 10;
+/// Offset of `/proc/<pid>/ns/mnt`.
+const NS_MNT_OFFSET: u64 = 64;
+/// Offset of `/proc/<pid>/ns/uts`.
+const NS_UTS_OFFSET: u64 = 65;
 /// Offset of `/proc/<pid>/loginuid` inside the PID range.
 const LOGINUID_FILE_OFFSET: u64 = 60;
 /// Offset of `/proc/<pid>/uid_map` inside the PID range.
@@ -228,6 +234,32 @@ pub trait ProcBackend: Send + Sync {
 
     /// Target of the `exe` or `fd/N` symlink under `/proc/<pid>`.
     fn readlink(&self, pid: u64, name: &str) -> Option<Vec<u8>>;
+
+    /// Hostname of the current UTS namespace for `/proc/sys/kernel/hostname`.
+    ///
+    /// Returning `None` keeps the static fallback used by early boot and host
+    /// tests without a registered backend.
+    fn hostname(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Domain name of the current UTS namespace.
+    fn domainname(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Store the hostname of the current UTS namespace.
+    ///
+    /// Returning `None` falls back to the internal static buffer; `Some(Err)`
+    /// propagates the capability/validation error to the writer.
+    fn set_hostname(&self, _name: &str) -> Option<KernelResult<()>> {
+        None
+    }
+
+    /// Store the domain name of the current UTS namespace.
+    fn set_domainname(&self, _name: &str) -> Option<KernelResult<()>> {
+        None
+    }
 }
 
 static BACKEND: SpinLock<Option<&'static dyn ProcBackend>> = SpinLock::new(None);
@@ -414,6 +446,9 @@ enum Node {
     FdInfoDir(ProcPid),
     FdInfoFile { pid: ProcPid, fd: u64 },
     ExeLink(ProcPid),
+    NsDir(ProcPid),
+    NsMnt(ProcPid),
+    NsUts(ProcPid),
 }
 
 impl Node {
@@ -431,13 +466,18 @@ impl Node {
                 pid_ino(pid.fallback()).wrapping_add(FDINFO_FILE_OFFSET + fd)
             }
             Self::ExeLink(pid) => pid_ino(pid.fallback()).wrapping_add(EXE_LINK_OFFSET),
+            Self::NsDir(pid) => pid_ino(pid.fallback()).wrapping_add(NS_DIR_OFFSET),
+            Self::NsMnt(pid) => pid_ino(pid.fallback()).wrapping_add(NS_MNT_OFFSET),
+            Self::NsUts(pid) => pid_ino(pid.fallback()).wrapping_add(NS_UTS_OFFSET),
         }
     }
     fn mode(self) -> Mode {
         match self {
-            Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => {
-                Mode::new(ROOT_MODE)
-            }
+            Self::Root
+            | Self::Process(_)
+            | Self::FdDir(_)
+            | Self::FdInfoDir(_)
+            | Self::NsDir(_) => Mode::new(ROOT_MODE),
             Self::Sys(node) => node.mode(),
             Self::StaticFile(_) | Self::FdInfoFile { .. } => Mode::new(FILE_MODE),
             Self::ProcessFile {
@@ -445,12 +485,18 @@ impl Node {
                 ..
             } => Mode::new(S_IFREG | 0o644),
             Self::ProcessFile { .. } => Mode::new(FILE_MODE),
-            Self::FdLink { .. } | Self::ExeLink(_) => Mode::new(LINK_MODE),
+            Self::FdLink { .. } | Self::ExeLink(_) | Self::NsMnt(_) | Self::NsUts(_) => {
+                Mode::new(LINK_MODE)
+            }
         }
     }
     fn size(self) -> u64 {
         match self {
-            Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => 0,
+            Self::Root
+            | Self::Process(_)
+            | Self::FdDir(_)
+            | Self::FdInfoDir(_)
+            | Self::NsDir(_) => 0,
             Self::Sys(node) => node
                 .content()
                 .map_or(0, |data| u64::try_from(data.len()).unwrap_or(u64::MAX)),
@@ -466,6 +512,7 @@ impl Node {
             Self::ExeLink(pid) => {
                 link_content(pid, "exe").map_or(0, |data| u64::try_from(data.len()).unwrap_or(0))
             }
+            Self::NsMnt(_) | Self::NsUts(_) => 0,
         }
     }
     fn lookup(self, name: &str) -> KernelResult<InodeRef> {
@@ -474,6 +521,7 @@ impl Node {
             Self::Process(pid) => process_lookup(pid, name),
             Self::FdDir(pid) => fd_lookup(pid, name),
             Self::FdInfoDir(pid) => fdinfo_lookup(pid, name),
+            Self::NsDir(pid) => ns_lookup(pid, name),
             Self::Sys(node) => node
                 .lookup(name)
                 .map(|child| wrap(Node::Sys(child)))
@@ -482,7 +530,9 @@ impl Node {
             | Self::ProcessFile { .. }
             | Self::FdLink { .. }
             | Self::FdInfoFile { .. }
-            | Self::ExeLink(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
+            | Self::ExeLink(_)
+            | Self::NsMnt(_)
+            | Self::NsUts(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
         }
     }
     fn readdir(self) -> KernelResult<Vec<DirEntry>> {
@@ -491,12 +541,15 @@ impl Node {
             Self::Process(pid) => process_entries(pid),
             Self::FdDir(pid) => fd_entries(pid),
             Self::FdInfoDir(pid) => fdinfo_entries(pid),
+            Self::NsDir(pid) => ns_entries(pid),
             Self::Sys(node) => node.entries(),
             Self::StaticFile(_)
             | Self::ProcessFile { .. }
             | Self::FdLink { .. }
             | Self::FdInfoFile { .. }
-            | Self::ExeLink(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
+            | Self::ExeLink(_)
+            | Self::NsMnt(_)
+            | Self::NsUts(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
         }
     }
     fn read(self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
@@ -512,7 +565,14 @@ impl Node {
             }
             Self::FdInfoFile { pid, fd } => fdinfo_content(pid, fd).ok_or(KernelError::NotFound)?,
             Self::ExeLink(pid) => link_content(pid, "exe").ok_or(KernelError::NotFound)?,
-            Self::Root | Self::Process(_) | Self::FdDir(_) | Self::FdInfoDir(_) => {
+            Self::NsMnt(_) | Self::NsUts(_) => {
+                return Err(KernelError::Abi(Errno::EINVAL));
+            }
+            Self::Root
+            | Self::Process(_)
+            | Self::FdDir(_)
+            | Self::FdInfoDir(_)
+            | Self::NsDir(_) => {
                 return Err(KernelError::Abi(Errno::EISDIR));
             }
         };
@@ -745,6 +805,7 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
                 "exe" => Node::ExeLink(pid),
                 "fd" => Node::FdDir(pid),
                 "fdinfo" => Node::FdInfoDir(pid),
+                "ns" => Node::NsDir(pid),
                 _ => return Err(KernelError::NotFound),
             };
             Ok(wrap(node))
@@ -832,9 +893,53 @@ fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
             Ino::new(dir_ino.wrapping_add(FDINFO_DIR_OFFSET)),
             FileType::Dir,
         ));
+        entries.push(DirEntry::new(
+            String::from("ns"),
+            Ino::new(dir_ino.wrapping_add(NS_DIR_OFFSET)),
+            FileType::Dir,
+        ));
     }
     Ok(entries)
 }
+fn ns_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
+    if name.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
+    let backend = backend().ok_or(KernelError::NotFound)?;
+    if !backend.process_ids().contains(&resolved) {
+        return Err(KernelError::NotFound);
+    }
+    let node = match name {
+        "mnt" => Node::NsMnt(pid),
+        "uts" => Node::NsUts(pid),
+        _ => return Err(KernelError::NotFound),
+    };
+    Ok(wrap(node))
+}
+
+fn ns_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
+    let resolved = pid.resolve().ok_or(KernelError::NotFound)?;
+    let backend = backend().ok_or(KernelError::NotFound)?;
+    if !backend.process_ids().contains(&resolved) {
+        return Err(KernelError::NotFound);
+    }
+    let dir_ino = pid_ino(resolved);
+    let mut entries = Vec::new();
+    push_dots(&mut entries, dir_ino.wrapping_add(NS_DIR_OFFSET), dir_ino);
+    entries.push(DirEntry::new(
+        String::from("mnt"),
+        Ino::new(dir_ino.wrapping_add(NS_MNT_OFFSET)),
+        FileType::Symlink,
+    ));
+    entries.push(DirEntry::new(
+        String::from("uts"),
+        Ino::new(dir_ino.wrapping_add(NS_UTS_OFFSET)),
+        FileType::Symlink,
+    ));
+    Ok(entries)
+}
+
 fn fd_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
     let backend = backend().ok_or(KernelError::NotFound)?;
     fd_lookup_with(backend, pid, name)

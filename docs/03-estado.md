@@ -137,7 +137,7 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `2`); no hay notificación de salida y las entradas viven hasta el `rmdir`.
 - El page cache y sus pins viven en `kernel`; este crate solo expone
   `cache_id`, `cache_sharable` y `shared_writable`. Sin dentry cache ni
-  `openat2`; el path walk sí resuelve symlinks (`MAX_SYMLINKS` = 40) y tiene
+  `openat2` completo (el kernel solo cubre `open_how` v0); el path walk sí resuelve symlinks (`MAX_SYMLINKS` = 40) y tiene
   variantes `nofollow`; los permisos POSIX DAC están en `kernel-fs`
   (`Credentials`/`AccessMode`/`InodeMeta`, variantes `*_as`) y `kernel` ya los
   cablea en `vfs/permissions.rs` (el `umask` general sigue pendiente; solo se

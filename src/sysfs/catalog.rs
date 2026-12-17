@@ -64,13 +64,21 @@ struct LabNet {
     address: &'static str,
 }
 
-/// `eth0` is a virtual Ethernet interface without a `major:minor` pair.
-const NET_DEVICES: [LabNet; 1] = [LabNet {
-    name: "eth0",
-    ifindex: 1,
-    arp_type: 1,
-    address: "00:00:00:00:00:00",
-}];
+/// Loopback and Ethernet interfaces without a `major:minor` pair.
+const NET_DEVICES: [LabNet; 2] = [
+    LabNet {
+        name: "eth0",
+        ifindex: 2,
+        arp_type: 1,
+        address: "00:00:00:00:00:00",
+    },
+    LabNet {
+        name: "lo",
+        ifindex: 1,
+        arp_type: 772,
+        address: "00:00:00:00:00:00",
+    },
+];
 
 /// One evdev node of the lab model.
 struct LabInput {

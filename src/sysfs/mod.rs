@@ -15,7 +15,7 @@
 //! `uevent` and `subsystem`; the set matches the TTY replay in
 //! `kernel/src/net/uevent.rs`. Block devices (`nvme0n1`, `vda`, `vda1`) publish the same
 //! attributes plus `size`; their `major:minor` pair and size follow the live
-//! devfs registry when the name is registered. `eth0` publishes `uevent`,
+//! devfs registry when the name is registered. `eth0` and `lo` publish `uevent`,
 //! `subsystem`, `ifindex`, `type` and `address` (network interfaces have no
 //! `dev`). `event0` publishes `dev`, `uevent` and `subsystem` with the Linux
 //! input major 13. `tpm0` publishes `dev` (`10:224`), `uevent`, `subsystem`

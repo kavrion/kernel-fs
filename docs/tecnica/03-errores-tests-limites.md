@@ -50,7 +50,8 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   `kernel` ya las pasa tanto en el montaje clásico (`vfs/mount.rs` usa
   `mount_fs_with_data`) como en `fsopen`/`fsconfig` (`fd/mount.rs` aplica
   `mode=`, `size=`, `uid=`, `gid=` y `nr_inodes=`).
-- Sin `openat2`; el path walk del VFS sí resuelve symlinks con
+- Sin `openat2` en `kernel-fs` (el kernel implementa `open_how` v0 sin
+  `RESOLVE_*`); el path walk del VFS sí resuelve symlinks con
   `MAX_SYMLINKS` (40) y variantes `nofollow` (`lstat`/`readlink`/`O_NOFOLLOW`).
   `tmpfs`, devfs, overlay, procfs, sysfs y 9p crean o exponen symlinks con el
   contrato `size()` + `read`; `lookup` devuelve el inodo del enlace y es el
