@@ -430,3 +430,111 @@ fn proc_sys_exposes_kernel_identity_and_writable_hostname() {
         Err(KernelError::InvalidArgument)
     );
 }
+
+struct HostState {
+    host: [u8; 64],
+    host_len: usize,
+    domain: [u8; 64],
+    domain_len: usize,
+}
+
+static MOCK_HOST: SpinLock<HostState> = SpinLock::new(HostState {
+    host: [0; 64],
+    host_len: 0,
+    domain: [0; 64],
+    domain_len: 0,
+});
+
+struct HostBackend;
+
+static HOST_BACKEND: HostBackend = HostBackend;
+
+impl ProcBackend for HostBackend {
+    fn uptime_ticks(&self) -> u64 {
+        0
+    }
+
+    fn meminfo(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn mounts(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn process_ids(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn process(&self, _pid: u64) -> Option<ProcProcess> {
+        None
+    }
+
+    fn self_pid(&self) -> u64 {
+        1
+    }
+
+    fn readlink(&self, _pid: u64, _name: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn hostname(&self) -> Option<Vec<u8>> {
+        let state = MOCK_HOST.lock();
+        Some(state.host[..state.host_len].to_vec())
+    }
+
+    fn domainname(&self) -> Option<Vec<u8>> {
+        let state = MOCK_HOST.lock();
+        Some(state.domain[..state.domain_len].to_vec())
+    }
+
+    fn set_hostname(&self, name: &str) -> Option<KernelResult<()>> {
+        let bytes = name.as_bytes();
+        if bytes.len() > 64 {
+            return Some(Err(KernelError::InvalidArgument));
+        }
+        let mut state = MOCK_HOST.lock();
+        state.host = [0; 64];
+        state.host[..bytes.len()].copy_from_slice(bytes);
+        state.host_len = bytes.len();
+        Some(Ok(()))
+    }
+
+    fn set_domainname(&self, name: &str) -> Option<KernelResult<()>> {
+        let bytes = name.as_bytes();
+        if bytes.len() > 64 {
+            return Some(Err(KernelError::InvalidArgument));
+        }
+        let mut state = MOCK_HOST.lock();
+        state.domain = [0; 64];
+        state.domain[..bytes.len()].copy_from_slice(bytes);
+        state.domain_len = bytes.len();
+        Some(Ok(()))
+    }
+}
+
+#[test]
+fn proc_sys_hostname_routes_through_registered_uts_backend() {
+    let _lock = TEST_LOCK.lock();
+    {
+        let mut state = MOCK_HOST.lock();
+        state.host[..4].copy_from_slice(b"mock");
+        state.host_len = 4;
+        state.domain[..4].copy_from_slice(b"test");
+        state.domain_len = 4;
+    }
+    set_backend(&HOST_BACKEND);
+    let _reset = BackendReset;
+    let root = mount_ro();
+    let sys = root.lookup("sys").expect("sys");
+    let kernel = sys.lookup("kernel").expect("kernel");
+    let hostname = kernel.lookup("hostname").expect("hostname");
+    assert_eq!(read_all(&hostname), b"mock\n");
+    assert_eq!(hostname.write(0, b"node-b\n"), Ok(7));
+    assert_eq!(read_all(&hostname), b"node-b\n");
+    let domainname = kernel.lookup("domainname").expect("domainname");
+    assert_eq!(read_all(&domainname), b"test\n");
+    assert_eq!(domainname.write(0, b"lab.test\n"), Ok(9));
+    assert_eq!(read_all(&domainname), b"lab.test\n");
+    assert_eq!(hostname.write(0, b"\n"), Err(KernelError::InvalidArgument));
+}

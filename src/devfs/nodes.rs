@@ -160,6 +160,7 @@ pub fn fixed_device_numbers(name: &str) -> Option<(u32, u32)> {
         "ptmx" => Some((PTMX_MAJOR, PTMX_MINOR)),
         "random" => Some((MEM_MAJOR, RANDOM_MINOR)),
         "tty" => Some((TTY_MAJOR, TTY_MINOR)),
+        "tty0" => Some((VT_MAJOR, 0)),
         "tty1" => Some((VT_MAJOR, VT_MINOR)),
         "ttyS0" => Some((SERIAL_MAJOR, SERIAL_MINOR)),
         "urandom" => Some((MEM_MAJOR, URANDOM_MINOR)),
@@ -188,13 +189,14 @@ pub fn char_device_numbers() -> Vec<(String, u32, u32)> {
 }
 
 /// Fixed node table: name, kind and POSIX permissions.
-const NODES: [(&str, DevKind, u32); 10] = [
+const NODES: [(&str, DevKind, u32); 11] = [
     ("console", DevKind::Console, CONSOLE_PERMISSIONS),
     ("full", DevKind::Full, DEVICE_PERMISSIONS),
     ("null", DevKind::Null, DEVICE_PERMISSIONS),
     ("ptmx", DevKind::Ptmx, DEVICE_PERMISSIONS),
     ("random", DevKind::Random, DEVICE_PERMISSIONS),
     ("tty", DevKind::Console, CONSOLE_PERMISSIONS),
+    ("tty0", DevKind::Console, CONSOLE_PERMISSIONS),
     ("tty1", DevKind::Console, CONSOLE_PERMISSIONS),
     ("ttyS0", DevKind::Console, CONSOLE_PERMISSIONS),
     ("urandom", DevKind::Random, DEVICE_PERMISSIONS),

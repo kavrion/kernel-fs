@@ -120,12 +120,16 @@ impl SysFile {
     fn content(self) -> Vec<u8> {
         match self {
             Self::Hostname => {
-                let mut data = HOSTNAME.lock().as_bytes().to_vec();
+                let mut data = super::backend()
+                    .and_then(|backend| backend.hostname())
+                    .unwrap_or_else(|| HOSTNAME.lock().as_bytes().to_vec());
                 data.push(b'\n');
                 data
             }
             Self::Domainname => {
-                let mut data = DOMAINNAME.lock().as_bytes().to_vec();
+                let mut data = super::backend()
+                    .and_then(|backend| backend.domainname())
+                    .unwrap_or_else(|| DOMAINNAME.lock().as_bytes().to_vec());
                 data.push(b'\n');
                 data
             }
@@ -151,6 +155,17 @@ impl SysFile {
                     || !text.is_ascii()
                 {
                     return Err(KernelError::InvalidArgument);
+                }
+                if let Some(backend) = super::backend() {
+                    let result = if matches!(self, Self::Hostname) {
+                        backend.set_hostname(text)
+                    } else {
+                        backend.set_domainname(text)
+                    };
+                    if let Some(result) = result {
+                        result?;
+                        return Ok(data.len());
+                    }
                 }
                 if matches!(self, Self::Hostname) {
                     let mut hostname = HOSTNAME.lock();

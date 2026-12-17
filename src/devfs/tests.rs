@@ -63,13 +63,13 @@ fn mount_builds_the_expected_tree() {
         .collect();
     names.sort();
     let expected = [
-        ".", "..", "console", "full", "null", "ptmx", "pts", "random", "shm", "tty", "tty1",
-        "ttyS0", "urandom", "zero",
+        ".", "..", "console", "full", "null", "ptmx", "pts", "random", "shm", "tty", "tty0",
+        "tty1", "ttyS0", "urandom", "zero",
     ];
     assert_eq!(names, expected);
 
     let entries = root.readdir().unwrap();
-    assert_eq!(entries.len(), 14);
+    assert_eq!(entries.len(), 15);
     assert!(
         entries
             .iter()
@@ -102,7 +102,7 @@ fn nodes_are_character_devices() {
         assert_eq!(node.mode().get(), S_IFCHR | 0o666);
         assert_eq!(node.size(), 0);
     }
-    for name in ["console", "tty", "ttyS0", "tty1"] {
+    for name in ["console", "tty", "tty0", "ttyS0", "tty1"] {
         let node = root.lookup(name).unwrap();
         assert_eq!(node.file_type(), FileType::CharDevice);
         assert_eq!(node.mode().get(), S_IFCHR | 0o600);
@@ -212,7 +212,7 @@ fn serial_and_virtual_tty_aliases_share_the_console_callbacks() {
     let root = mounted();
     set_console_io(test_write, test_read).unwrap();
 
-    for name in ["ttyS0", "tty1"] {
+    for name in ["ttyS0", "tty0", "tty1"] {
         let node = root.lookup(name).unwrap();
         assert_eq!(node.file_type(), FileType::CharDevice);
         assert_eq!(node.mode().get(), S_IFCHR | 0o600);
@@ -221,13 +221,14 @@ fn serial_and_virtual_tty_aliases_share_the_console_callbacks() {
         assert_eq!(node.read(0, &mut input).unwrap(), 1);
         assert_eq!(input[0], b'S');
     }
-    assert_eq!(CONSOLE_BYTES.load(Ordering::Relaxed), 12);
+    assert_eq!(CONSOLE_BYTES.load(Ordering::Relaxed), 18);
     assert_eq!(fixed_device_numbers("ttyS0"), Some((4, 64)));
+    assert_eq!(fixed_device_numbers("tty0"), Some((4, 0)));
     assert_eq!(fixed_device_numbers("tty1"), Some((4, 1)));
     assert_eq!(fixed_device_numbers("console"), Some((5, 1)));
 
     let numbers = char_device_numbers();
-    for name in ["ttyS0", "tty1", "console"] {
+    for name in ["ttyS0", "tty0", "tty1", "console"] {
         assert!(
             numbers.iter().any(|entry| entry.0 == name),
             "missing {name}"
@@ -525,7 +526,9 @@ fn char_registry_validates_names_and_collisions() {
             "{name}"
         );
     }
-    for name in ["null", "console", "pts", "pts/0", "shm", "ttyS0", "tty1"] {
+    for name in [
+        "null", "console", "pts", "pts/0", "shm", "ttyS0", "tty0", "tty1",
+    ] {
         assert_eq!(
             register_char_device(name, 1, 1, MockChar::new() as Arc<dyn CharDevice>).err(),
             Some(KernelError::AlreadyExists),

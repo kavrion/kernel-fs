@@ -100,7 +100,9 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
 - `procfs`: `ProcFs` con backend dinámico inyectable (`ProcBackend`):
   `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
   `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fdinfo,loginuid,uid_map,limits}`,
-  alias `/proc/self`; mantiene un árbol estático de fallback si no hay backend.
+  `/proc/<pid>/ns/{mnt,uts}` y alias `/proc/self`; mantiene un árbol estático de
+  fallback si no hay backend. Los enlaces mágicos `mnt:[id]`/`uts:[id]` de
+  `ns/` los resuelve `kernel` en la resolución de paths y en `access`.
   `fdinfo/<fd>` usa `ProcBackend::fdinfo` y el snapshot `ProcFdInfo` (`pos`,
   `flags`, `mnt_id`, `ino` y `pid` opcional para pidfds); `loginuid` admite
   escritura/truncate validados, `uid_map` sirve el namespace inicial y `limits`
@@ -116,7 +118,8 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   enlace entre devtmpfs y la capa de descriptores.
 - `devfs`: `DevFs`, devtmpfs dividido en `devfs/{mod,nodes,block,links}.rs`:
   nodos de carácter fijos (`null`, `zero`, `full`, `random`, `urandom`,
-  `console`, `tty`, `ttyS0`, `tty1`, `ptmx`) y los directorios `pts/` y `shm/`;
+  `console`, `tty`, `tty0`, `ttyS0`, `tty1`, `ptmx`; `tty0` es el alias de
+  consola con major 4, minor 0) y los directorios `pts/` y `shm/`;
   `set_console_io` conecta la consola y `FileSystem::mount` construye ese árbol.
   Los dispositivos de bloque viven en un registro global independiente del
   montaje: `register_block_device`, `unregister_block_device`, `block_device`,
@@ -166,15 +169,21 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `CpuTimes` en vivo para `cpu.stat`; `CONTROLLERS` es la lista publicada por
   `cgroup.controllers`.
 - `sysfs`: `SysFs` monta un árbol sintético con
-  `/sys/class/{tty,block,net,input}/<device>` como symlinks relativos a
+  `/sys/class/{tty,block,net,input,tpm}/<device>` como symlinks relativos a
   `/sys/devices/virtual/<class>/<device>`, `/sys/dev/{char,block}/MAJ:MIN`,
   `/sys/fs/cgroup` y los atributos `dev`/`uevent`/`subsystem` (más
-  `size`/`ifindex`/`type`/`address` según la clase). La clase `tty` publica
-  los cinco nodos del replay (`console`, `ptmx`, `tty`, `tty1`, `ttyS0`).
-  `uevent` es `0644` y
-  acepta `add`, `remove`, `change`, `move`, `online`, `offline`, `bind` y
-  `unbind`, con UUID y argumentos `KEY=VALUE` opcionales; `truncate` se acepta
-  como en kernfs y el resto de atributos y el árbol devuelven `EROFS`.
+  `size`/`ifindex`/`type`/`address` según la clase y `tpm_version_major` en
+  `tpm`). La clase `net` publica `lo` (ifindex 1, `ARPHRD_LOOPBACK` 772,
+  dirección `00:00:00:00:00:00`) y `eth0` (ifindex 2, `ARPHRD_ETHER` 1) con
+  `uevent`, `subsystem`, `ifindex`, `type` y `address`; su `uevent` emite
+  `INTERFACE=<nombre>\nIFINDEX=<n>\n`, y el snapshot
+  `NETLINK_KOBJECT_UEVENT` incluye ambos con `INTERFACE` e `IFINDEX`. La clase
+  `tty` publica los cinco nodos del replay (`console`, `ptmx`, `tty`, `tty1`,
+  `ttyS0`); la clase `tpm` publica `tpm0` (`dev=10:224`, `uevent`, `subsystem`,
+  `tpm_version_major=2`). `uevent` es `0644` y acepta `add`, `remove`,
+  `change`, `move`, `online`, `offline`, `bind` y `unbind`, con UUID y
+  argumentos `KEY=VALUE` opcionales; `truncate` se acepta como en kernfs y el
+  resto de atributos y el árbol devuelven `EROFS`.
   `set_uevent_hook`/`clear_uevent_hook`, `Uevent`, `UeventHook` y
   `UeventAction` exponen la re-emisión hacia el productor de uevents del
   kernel; los enlaces (`subsystem`, `/sys/dev/*`, `/sys/class/*`) se sirven con

@@ -181,7 +181,9 @@ fn uevent(device: &Device) -> Vec<u8> {
             devtype.name()
         )
         .into_bytes(),
-        DeviceKind::Net { .. } => format!("INTERFACE={}\n", device.name).into_bytes(),
+        DeviceKind::Net { ifindex, .. } => {
+            format!("INTERFACE={}\nIFINDEX={ifindex}\n", device.name).into_bytes()
+        }
         DeviceKind::Input {
             major,
             minor,

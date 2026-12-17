@@ -5,8 +5,11 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
 
 `kernel-fs` implementa la capa de ficheros del kernel: objetos del VFS,
 resolución de paths, tabla de montajes y drivers de filesystem. Es la base real
-y testeable sobre la que `kernel` monta `/`, `/dev`, `/proc`, `/mnt` y
-`/overlay`, y la que integra ext4 RO/RW de `libs/ext4-ro`.
+y testeable sobre la que `kernel` monta `/`, `/dev`, `/proc`, `/sys`, `/mnt` y
+`/overlay`, y la que integra ext4 RO/RW de `libs/ext4-ro`. Incluye tmpfs,
+`CpioFs`, procfs (con `/proc/<pid>/ns/{mnt,uts}`), devtmpfs (con `tty0` como
+alias de consola), ext4 RO/RW, 9P2000.L, overlay, cgroup2 y sysfs (`lo`/`eth0`
+en `net`, `uevent` escribible); btrfs solo se sondea.
 
 ## Capa
 

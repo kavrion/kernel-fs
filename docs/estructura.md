@@ -106,6 +106,7 @@ kernel-fs/
         ├── node.rs
         ├── uevent.rs
         ├── replay_tests.rs
+        ├── tpm_tests.rs
         └── tests.rs
 ```
 
@@ -138,14 +139,14 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 | `tmpfs/node.rs` | ~201 | Nodo `TmpInode`, `NodeData`, `FileMeta`, `TmpAccounting` (usado/límite atómicos) y constantes de inodo/`TMPFS_UNLIMITED`. | Internos; `TMPFS_UNLIMITED`, `TmpAccounting`. |
 | `tmpfs/inode.rs` | ~501 | Implementación de `Inode` sobre tmpfs: crear/leer/escribir/esparsear, truncate/fallocate, symlink/hard_link/rename vía take/put, `mknod` REG/FIFO, xattrs `user.*` con presupuesto, contabilidad y `EFBIG`/`ENOSPC`. | `Inode` implementado. |
 | `tmpfs/options.rs` | 176 | Parseo de `mode=` (octal ≤ `0o7777`) y `size=` (dígitos + sufijo K/M/G binario, case-insensitive), ignorando opciones desconocidas, con `EINVAL` en valores inválidos; tests inline. | `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`. |
-| `tmpfs/tests.rs` + `tmpfs/tests/{options,size}.rs` | 17 + 4 + 5 (+2 inline en options.rs) | Tests base de tmpfs, opciones de montaje y contabilidad de tamaño (`with_mount_data`, `used_bytes`, `ENOSPC`, `EFBIG`, liberación al truncar/borrar/hard links). | 28 tests. |
+| `tmpfs/tests.rs` + `tmpfs/tests/{options,size}.rs` | 17 + 6 + 5 (+2 inline en options.rs) | Tests base de tmpfs, opciones de montaje y contabilidad de tamaño (`with_mount_data`, `used_bytes`, `ENOSPC`, `EFBIG`, liberación al truncar/borrar/hard links). | 30 tests. |
 | `cpio_fs.rs` | 575 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas, `cache_id` y `cache_sharable = true`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
-| `procfs.rs` | 1400+ | procfs con backend dinámico y fallback estático; solo escritura validada en `oom_score_adj`, `loginuid` y nodos sintéticos de login. | `ProcFs`, `ProcBackend`, `ProcProcess`, `ProcFdInfo`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/fdinfo/maps, `loginuid`, `uid_map`, `limits`. |
+| `procfs.rs` | 1585 | procfs con backend dinámico y fallback estático; escritura validada en `oom_score_adj`, `loginuid`, nodos sintéticos de login y `proc_sys` (hostname/domainname vía `ProcBackend`); `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir` como symlinks mágicos resueltos por `kernel` en la resolución de paths y `access`. | `ProcFs`, `ProcBackend` (incluye `hostname`/`domainname`/`set_hostname`/`set_domainname`), `ProcProcess`, `ProcFdInfo`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/fdinfo/maps/ns, `loginuid`, `uid_map`, `limits`. |
 | `devfs/mod.rs` | 216 | Punto de entrada de devtmpfs: documentación, constantes, `DeviceMeta` atómico, callbacks de consola, `DevFs`/`FileSystem` y re-exports de los submódulos. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `reset_symlinks`; re-exporta la API de `nodes.rs` y `block.rs`. |
-| `devfs/nodes.rs` | 586 | Árbol fijo de nodos de carácter y directorios estáticos (`pts`, `shm`), registro dinámico de caracteres, `lookup`/`readdir`, mutaciones de directorio (`symlink`/`unlink`/`rmdir`) y validación de colisiones. | `register_char_device`, `unregister_char_device`, `char_device`, `char_device_names`, `reset_char_devices`, `fixed_device_numbers`, `char_device_numbers`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `ttyS0`, `tty1`, `ptmx`, `pts/`, `shm`, `S_IFCHR`, `S_IFDIR` y `S_IFLNK`. |
+| `devfs/nodes.rs` | 689 | Árbol fijo de once nodos de carácter y directorios estáticos (`pts`, `shm`), registro dinámico de caracteres, `lookup`/`readdir`, mutaciones de directorio (`symlink`/`unlink`/`rmdir`) y validación de colisiones. | `register_char_device`, `unregister_char_device`, `char_device`, `char_device_names`, `reset_char_devices`, `fixed_device_numbers`, `char_device_numbers`, `register_tpm_device`, `unregister_tpm_device`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `tty0`, `ttyS0`, `tty1`, `ptmx`, `pts/`, `shm`, `tpm0`, `S_IFCHR`, `S_IFDIR` y `S_IFLNK`. |
 | `devfs/block.rs` | 266 | Registro global de dispositivos de bloque, inodos `BlockInode` con E/S por sectores y números sintéticos para procfs/sysfs. | `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `block_device_numbers`, `block_device_size`, `reset_block_devices`; `S_IFBLK \| 0o660`. |
 | `devfs/links.rs` | 227 | Tabla global de symlinks dinámicos: `SymlinkInode` (`S_IFLNK \| 0o777`, `size()` = target, `read` del payload), validación de target, colisiones con los otros registros, poda de directorios desaparecidos y reset. | `reset_symlinks`; helpers internos usados por `nodes.rs` y `block.rs` (`symlink`/`read`/`unlink`/`rmdir` llegan por el trait `Inode`). |
-| `devfs/tests.rs` + `devfs/tests/symlink.rs` | 684 + 373 | Tests de host: helpers y 19 tests base de devtmpfs; `symlink.rs` añade 7 tests de symlinks (creación, payload/metadatos, follow/nofollow y cadenas en el VFS, colisiones en ambos sentidos, validación de nombres/targets, poda en directorios dinámicos, `unlink`/`rmdir` y reset). | 26 tests. |
+| `devfs/tests.rs` + `devfs/tests/symlink.rs` + inline de `devfs/nodes.rs` | 687 + 373 | Tests de host: helpers y 19 tests base de devtmpfs (incluido `tty0`); `symlink.rs` añade 7 tests de symlinks (creación, payload/metadatos, follow/nofollow y cadenas en el VFS, colisiones en ambos sentidos, validación de nombres/targets, poda en directorios dinámicos, `unlink`/`rmdir` y reset) y `nodes.rs` aporta el test de `tpm0`. | 27 tests. |
 | `cgroup2/mod.rs` | 57 | Punto de entrada del módulo: declara los submódulos internos y re-exporta la API pública (incluidos eventos, CPU y handles). | `Cgroup2Fs`, `Cgroup2Mount`, `CgroupHandle`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS`. |
 | `cgroup2/attr.rs` | ~541 | Inventario de atributos v2 (`cgroup.*`, `memory.*`, `pids.*`, `cpu.*`): nombres, inodos sintéticos, payloads, lectura de límites y validación de escrituras; `cgroup.events`/`pids.events`/`cpu.stat` formateados, recoge eventos `Populated`/`Frozen` al escribir y consulta `CpuStatHook`. | `Attr` (privado), `CONTROLLERS`; `content`/`write` usados por los inodos. |
 | `cgroup2/hooks.rs` | 150 | Callbacks globales: PID actual/existencia, hook de eventos (`Populated`/`Frozen`/`Removed`, se llama fuera del lock), hook de CPU (`CpuTimes`) y `PendingEvent`/`emit_events` en orden. | `CurrentPid`, `PidExists`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`. |
@@ -171,7 +172,7 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 | `overlay/links.rs` | 142 | Hard links, `take_child`/`put_child` (rename) y `set_parent`: materialización del target, comprobación de `cache_id` y restauración de whiteouts. | `hard_link`, `take_child`, `put_child`, `set_parent`. |
 | `overlay/xattr.rs` | 43 | Xattrs del overlay: lectura del backing efectivo y mutaciones con copy-up. | `get_xattr`, `set_xattr`, `list_xattrs`, `remove_xattr`. |
 | `overlay/tests.rs` | 1234 | Tests de host del overlay con tres `Tmpfs`. | Merge, whiteouts, copy-up, symlinks, metadatos, xattrs, hard links, rename, rollback, directorios, errores y `RDONLY`. |
-| `sysfs/` | 2593 | `mod.rs` (montaje y re-exports), `catalog.rs` (clases e inventario vivo de block, con los cinco tty del replay), `attr.rs` (dev/uevent/subsystem y extras), `node.rs` (árbol, inodos, symlinks de clase y `/sys/dev`), `uevent.rs` (validación de `uevent` y hook `set_uevent_hook`), `replay_tests.rs` (DEVPATH canónico y eventos sobre la clase symlink) y `tests.rs` (20 tests + 4 de `uevent.rs` + 2 de `replay_tests.rs` = 26). | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook`; publica tty, block, net e input con `/sys/class/...` y `/sys/dev/...` como symlinks, atributos y `uevent` escribible. |
+| `sysfs/` | ~3200 | `mod.rs` (montaje y re-exports), `catalog.rs` (clases e inventario vivo de block, con los cinco tty del replay, `lo`/`eth0` en `net` y `tpm0`), `attr.rs` (dev/uevent/subsystem, `ifindex`/`type`/`address`, `tpm_version_major` y extras), `node.rs` (árbol, inodos, symlinks de clase y `/sys/dev`), `uevent.rs` (validación de `uevent` y hook `set_uevent_hook`), `replay_tests.rs` (DEVPATH canónico y eventos sobre la clase symlink), `tpm_tests.rs` (2 tests de `tpm0`/`10:224`) y `tests.rs` (20 tests + 4 de `uevent.rs` + 2 de `replay_tests.rs` + 2 de `tpm_tests.rs` = 28). | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook`; publica tty, block, net (`lo`/`eth0`), input y tpm con `/sys/class/...` y `/sys/dev/...` como symlinks, atributos y `uevent` escribible (`INTERFACE`/`IFINDEX` en `net`). |
 
 ## 3. Mapa de módulos
 
@@ -331,7 +332,10 @@ el mapa solo detalla las dependencias estructurales.
    debe tomar `sysfs::uevent::TEST_LOCK` para no interferir con el hook global.
    `replay_tests.rs` fija el contrato con `kernel/src/net/uevent.rs`: cada nodo
    tty del replay debe existir en `/sys/devices/virtual/tty/<name>` y su
-   symlink de clase debe resolver al mismo inodo.
+   symlink de clase debe resolver al mismo inodo. La clase `net` publica `lo`
+   (ifindex 1, tipo 772) y `eth0` (ifindex 2, tipo 1) con `ifindex`/`type`/
+   `address` y `uevent` `INTERFACE=<nombre>\nIFINDEX=<n>\n`; el snapshot
+   `NETLINK_KOBJECT_UEVENT` incluye ambos con `INTERFACE` e `IFINDEX`.
 4. Para conectar la re-emisión al netlink del kernel, registra el hook con
    `set_uevent_hook` desde `kernel/src/net/uevent.rs`; kernel-fs no depende de
    `kernel-net`.
@@ -340,7 +344,8 @@ el mapa solo detalla las dependencias estructurales.
 
 - **devtmpfs (carácter)**: añade la entrada a la tabla `NODES` de
   `devfs/nodes.rs`; si el comportamiento es nuevo, amplía `DevKind` y los
-  `match` de `read`/`write`.
+  `match` de `read`/`write`. Los nodos de consola incluyen `tty0` como alias
+  (`major` 4, `minor` 0) desde `fixed_device_numbers`.
 - **devtmpfs (bloque)**: no toques `NODES`; usa
   `register_block_device(name, Arc<dyn BlockDevice>, size_bytes, read_only)` y
   `unregister_block_device` en `devfs/block.rs`. Mantén la lectura alineada a
@@ -382,10 +387,10 @@ se consumen en `kernel/src/vfs/`.
 | `mount` | 19 | Flags y máscara mutable, cobertura de prefijos, IDs únicos, montajes anidados, bind/move y `path_covers`; `MOUNT_ATTR_*`/`MountAttrUpdate`/atime y rechazos. |
 | `block` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura y límites. |
 | `partition` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores. |
-| `tmpfs` | 28 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs; opciones `mode=`/`size=` (octal, K/M/G binario, duplicados, inválidos), aplicación a la raíz, contabilidad de bytes vivos, `ENOSPC`, `EFBIG` antes del cargo, shrink/unlink/hard links y `with_mount_data`; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
+| `tmpfs` | 30 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs; opciones `mode=`/`size=` (octal, K/M/G binario, duplicados, inválidos), aplicación a la raíz, contabilidad de bytes vivos, `ENOSPC`, `EFBIG` antes del cargo, shrink/unlink/hard links y `with_mount_data`; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
 | `cpio_fs` | 8 | Índice por prefijo, inos deterministas, `cache_id` y `EROFS`. |
-| `procfs` | 21 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `fdinfo`, nodos de login (`loginuid`, `uid_map`, `limits`) y `proc_sys`. |
-| `devfs` | 26 | Árbol, modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, validación de nombres y metadata mutable (`set_mode`/`set_owner`) en nodos fijos, dinámicos, bloque y directorios; 7 tests de symlinks (creación, payload, follow/nofollow y cadenas en el VFS, duplicados y colisiones, nombres/targets inválidos, poda en directorios dinámicos, `unlink`/`rmdir` y reset). |
+| `procfs` | 22 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `fdinfo`, `/proc/<pid>/ns/{mnt,uts}`, nodos de login (`loginuid`, `uid_map`, `limits`) y `proc_sys` (hostname/domainname). |
+| `devfs` | 27 | Árbol de once nodos (incluido `tty0`), modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, validación de nombres y metadata mutable (`set_mode`/`set_owner`) en nodos fijos, dinámicos, bloque y directorios; 7 tests de symlinks (creación, payload, follow/nofollow y cadenas en el VFS, duplicados y colisiones, nombres/targets inválidos, poda en directorios dinámicos, `unlink`/`rmdir` y reset) y el test de `tpm0`. |
 | `devpts` | 4 | Montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS`. |
 | `char` | 2 | Tokens de mapping (retain/release por página) y validación de nombres. |
 | `ext4` | 7 | Magic, geometría, offsets, extents y `mount_ro`. |
@@ -393,9 +398,9 @@ se consumen en `kernel/src/vfs/`.
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
 | `ninep` | 22 | Handshake, `msize`, attach, walk, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
-| `sysfs` | 26 | Clases tty/block/net/input, symlinks de clase y `/sys/dev/{char,block}`, atributos, escritura de `uevent` con validación y hook, `EROFS`, inodos únicos, VFS y replay canónico de todos los tty. |
+| `sysfs` | 28 | Clases tty/block/net (`lo`/`eth0` con `ifindex`/`type`/`address` y `uevent` `INTERFACE`/`IFINDEX`)/input/tpm, symlinks de clase y `/sys/dev/{char,block}`, atributos, escritura de `uevent` con validación y hook, `EROFS`, inodos únicos, VFS y replay canónico de todos los tty. |
 | `cgroup2` | 23 | Inventario de atributos, límites `memory.*`/`pids.*`/`cpu.*` por nodo, validación `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, eventos `Populated`/`Frozen`/`Removed` con hook fuera de lock y orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` y `CpuStatHook`, hooks de proceso y montaje por VFS. |
-| **Total** | **330** | |
+| **Total** | **336** | |
 
 Comandos:
 

@@ -137,13 +137,22 @@ ausente), `ERANGE` (nombre largo), `E2BIG` (valor grande) y `ENOSPC`
 validados, con contenido resuelto bajo demanda. El
 crate `kernel` registra un `ProcBackend` object-safe (`set_backend`) que
 suministra uptime, meminfo, mounts, ids de proceso, `ProcProcess` (estado,
-cmdline, maps, exe, fds), `self_pid` y `readlink`. Los inodos dinámicos
+cmdline, maps, exe, fds), `self_pid`, `readlink` y, de forma opcional, los
+nombres UTS (`hostname`/`domainname` y sus setters `set_hostname`/
+`set_domainname` para `/proc/sys/kernel/*`). Los inodos dinámicos
 consultan el backend en `read`/`readdir`/`lookup`, mientras que
-`/proc/self` es un directorio alias resuelto al pid actual.
+`/proc/self` es un directorio alias resuelto al pid actual. Sin backend,
+`/proc/sys/kernel/{hostname,domainname}` conservan el buffer estático de
+fallback (`kavrion`/`(none)`).
 
 Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
 `mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N,fdinfo,fdinfo/N,
-oom_score,oom_score_adj,loginuid,uid_map,limits}` y `/proc/self/...`.
+ns/mnt,ns/uts,oom_score,oom_score_adj,loginuid,uid_map,limits}` y
+`/proc/self/...`. El directorio `/proc/<pid>/ns` se crea solo con backend y
+solo lista `mnt` y `uts` si el PID existe; ambos nodos son symlinks
+(`S_IFLNK | 0o777`) visibles en `lookup`/`readdir` que `kernel` resuelve como
+enlaces mágicos `mnt:[id]`/`uts:[id]` en la resolución de paths y en `access`;
+`procfs` no genera el payload (`read` devuelve `EINVAL`).
 `fdinfo/N` es un fichero regular con `pos:`, `flags:`
 (octal con prefijo 0), `mnt_id:`, `ino:` y, para pidfds, `Pid:\t<pid>`; el
 backend rellena `ProcFdInfo` y procfs solo formatea. `loginuid` admite
@@ -167,7 +176,7 @@ montaje. El `ino` y el `Pid:` sí son reales.
 
 ## 3. devtmpfs
 
-`DevFs::mount` reconstruye en cada llamada un árbol fijo de diez nodos de
+`DevFs::mount` reconstruye en cada llamada un árbol fijo de once nodos de
 carácter bajo un `DevDirectory` raíz (`S_IFDIR | 0o755`, inodo 1), más los
 directorios estáticos `pts/` (`0o755`) y `shm/` (`0o1777`). Los dispositivos de
 bloque, los nodos de carácter dinámicos y los symlinks no están en ese árbol
@@ -189,6 +198,7 @@ viven en `src/devfs/tests.rs` y `src/devfs/tests/symlink.rs`.
 | `console` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `tty` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `ttyS0` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
+| `tty0` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `tty1` | `S_IFCHR \| 0o600` | callback de consola | callback de consola |
 | `ptmx` | `S_IFCHR \| 0o666` | `ENXIO` (la apertura real la intercepta `kernel`) | `ENXIO` |
 
@@ -211,7 +221,8 @@ sembrado con `kernel_core::cpu::rdtsc() ^ ino`. El generador es xorshift64*:
 (`getrandom` sigue teniendo su propio camino). `size()` es siempre 0 y
 `read`/`write` ignoran el offset.
 
-`console` y `tty` delegan en dos function pointers globales instalados con
+`console`, `tty` y sus alias `tty0` (`major` 4, `minor` 0), `ttyS0` y `tty1`
+delegan en dos function pointers globales instalados con
 `set_console_io(write, read)`. La instalación es única: la segunda llamada
 devuelve `AlreadyExists`. Sin callbacks ambas operaciones devuelven `ENXIO`.
 El callback de lectura puede bloquear hasta el primer byte; el kernel lo
@@ -543,7 +554,8 @@ ext4.
 ## 6. btrfs
 
 Superbloque de 200 bytes (prefijo de los 4096 on-disk), magic `_BHRfS_M` en el
-offset 64. `probe(image)` lo lee en el offset `0x10000`. `validate` exige
+offset 64. `probe(image)` lo lee en el offset `0x10000`. El btrfs real queda
+fuera del MVP (igual que LUKS): solo se valida el superbloque. `validate` exige
 magic válido, `total_bytes > 0`, `num_devices > 0`, `sectorsize` potencia de
 dos y al menos 4096, y `nodesize` potencia de dos, `>= sectorsize` y
 `<= 65536`. Un superbloque válido termina en `NotSupported`; nunca se escribe.
@@ -829,11 +841,11 @@ sin remontar. No hay hotplug ni modelo de buses; el único atributo escribible e
 
 ```text
 /sys
-├── class/{tty,block,net,input}/<device> -> ../../devices/virtual/<class>/<device>
+├── class/{tty,block,net,input,tpm}/<device> -> ../../devices/virtual/<class>/<device>
 ├── dev
 │   ├── char/<major:minor>   -> ../../devices/virtual/<class>/<device>
 │   └── block/<major:minor>  -> ../../devices/virtual/block/<device>
-├── devices/virtual/{tty,block,net,input}/<device>/{dev,uevent,subsystem,...}
+├── devices/virtual/{tty,block,net,input,tpm}/<device>/{dev,uevent,subsystem,...}
 └── fs/cgroup
 ```
 
@@ -852,12 +864,12 @@ termina en `ENOENT` como en Linux; un `tty` virtual no publica `device` ni
 Cada clase reserva un rango de inodos de ocho posiciones por dispositivo
 (directorio, `dev`, `uevent`, `subsystem`, `size`, `ifindex`, `type` y
 `address`; `size` se publica en todos los block y queda visible a través del
-symlink de clase). Los symlinks de clase usan un rango propio en 768..967
-(`CLASS_LINK_INO_BASE = 768`, paso 64 por clase) y los enlaces `/sys/dev` su
-rango desde 1024 (`DEV_LINK_INO_BASE`). `/sys/dev`, `/sys/dev/char`,
-`/sys/dev/block` usan 15, 16 y 17. El test de inodos recorre el árbol completo
-y verifica que ningún inodo se repite y que cada symlink tiene un inodo
-distinto del directorio canónico al que apunta.
+symlink de clase). Los symlinks de clase usan un rango propio en 2048..2367
+(`CLASS_LINK_INO_BASE = 2048`, paso 64 por clase) y los enlaces `/sys/dev` su
+rango desde 4096 (`DEV_LINK_INO_BASE`, paso 128 por clase). `/sys/dev`,
+`/sys/dev/char`, `/sys/dev/block` usan 15, 16 y 17. El test de inodos recorre
+el árbol completo y verifica que ningún inodo se repite y que cada symlink tiene
+un inodo distinto del directorio canónico al que apunta.
 
 `/sys/dev` es el mapa inverso que libudev usa en
 `sd_device_new_from_devnum()`: dado `stat("/dev/ttyS0")` (`4:64`), abre
@@ -879,12 +891,24 @@ ficheros regulares `0444` y `uevent` es `0644`.
 |---|---|---|
 | tty | `dev`, `uevent`, `subsystem` | `4:64\n`; `MAJOR=4\nMINOR=64\nDEVNAME=ttyS0\n`; enlace a `/sys/class/tty` |
 | block | `dev`, `uevent`, `subsystem`, `size` | `dev`/`uevent` con el par vivo; `size` en sectores de 512 bytes |
-| net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `INTERFACE=eth0\n` |
+| net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `lo` (ifindex 1, `ARPHRD_LOOPBACK` 772, `00:00:00:00:00:00`) y `eth0` (ifindex 2, `ARPHRD_ETHER` 1, `00:00:00:00:00:00`); `uevent` con `INTERFACE=<nombre>\nIFINDEX=<n>\n` (`INTERFACE=lo\nIFINDEX=1\n` y `INTERFACE=eth0\nIFINDEX=2\n`) |
 | input | `dev`, `uevent`, `subsystem` | major 13 y `DEVNAME=input/event0` |
+| tpm | `dev`, `uevent`, `subsystem`, `tpm_version_major` | `10:224\n`; `MAJOR=10\nMINOR=224\nDEVNAME=tpm0\n`; `2\n`; enlace a `/sys/class/tpm` |
 
-En el modelo actual la clase `tty` publica los cinco nodos del replay de
+En el modelo actual la clase `tpm` publica `tpm0` con `dev=10:224`,
+`uevent` canónico, `subsystem` y `tpm_version_major=2` de solo lectura, más el
+symlink `/sys/dev/char/10:224` y `/sys/devices/virtual/tpm/tpm0`. El nodo
+`/dev/tpm0` solo aparece cuando `kernel` llama a
+`DevFs::register_tpm_device` tras un probe TPM2 correcto. La clase `net`
+publica `/sys/class/net/lo` y `/sys/class/net/eth0` como symlinks de clase a
+`/sys/devices/virtual/net/<interfaz>`; los atributos `ifindex`, `type` y
+`address` devuelven `1`/`772`/`00:00:00:00:00:00` para `lo` y
+`2`/`1`/`00:00:00:00:00:00` para `eth0`, y el snapshot
+`NETLINK_KOBJECT_UEVENT` del kernel incluye ambas interfaces con `INTERFACE` e
+`IFINDEX`. La clase `tty` publica los cinco nodos del replay de
 `kernel/src/net/uevent.rs`: `console` (5:1), `ptmx` (5:2), `tty` (5:0),
-`tty1` (4:1) y `ttyS0` (4:64). Para cada uno, el `DEVPATH` del replay
+`tty1` (4:1) y `ttyS0` (4:64); `tty0` no se publica en sysfs (solo existe como
+alias en devtmpfs). Para cada uno, el `DEVPATH` del replay
 `/devices/virtual/tty/<name>` coincide con el directorio canónico
 `/sys/devices/virtual/tty/<name>`, su symlink `/sys/class/tty/<name>` resuelve
 al mismo inodo y `/sys/dev/char/MAJOR:MINOR` apunta también allí. `ttyS0`
@@ -930,14 +954,14 @@ pub fn clear_uevent_hook();
 
 El hook es un puntero a función sin capturas, protegido por un `SpinLock`; se
 copia fuera del lock antes de invocarlo. Sin hook, la escritura sigue
-devolviendo éxito y no emite nada. El kernel lo registrará desde su capa
-netlink (por ejemplo en `kernel/src/net/uevent.rs`) con
-`kernel_fs::sysfs::set_uevent_hook(on_uevent)`; el callback formatea
-`ACTION`/`DEVPATH`/`SUBSYSTEM`/`DEVNAME`/`MAJOR`/`MINOR` (y `SEQNUM`) y llama a
-`kernel_net::netlink::broadcast_uevent` o al productor equivalente sin bloquear
-ni reentrar en sysfs. `kernel-fs` no depende de `kernel-net` y no toca
-`kernel/src/net`: hasta que otro agente registre el hook, el coldplug sigue
-apoyándose en el replay del inventario al enlazar el socket kernel.
+devolviendo éxito y no emite nada. El kernel lo registra en
+`kernel/src/net/uevent.rs::init()` con
+`kernel_fs::sysfs::set_uevent_hook(on_sysfs_uevent)` al inicializar net y de
+forma perezosa al crear el primer socket `KOBJECT_UEVENT`; el callback formatea
+`ACTION`/`DEVPATH`/`SUBSYSTEM`/`DEVNAME`/`MAJOR`/`MINOR`/`SYNTH_UUID`/`SEQNUM`
+y llama a `kernel_net::netlink::broadcast_uevent` (grupo kernel 1) sin bloquear
+ni reentrar en sysfs. El coldplug sigue apoyándose además en el replay del
+inventario al enlazar el socket kernel.
 
 ### Consumidores: systemd 262, udev y `path_is_mount_point`
 
@@ -977,34 +1001,22 @@ publica `ST_RDONLY`, `.device` deja de ser `unsupported` y
 `kernel-fs`; los tests host de sysfs verifican el árbol, la resolución de
 symlinks y la escritura de `uevent` a través de un montaje VFS RW.
 
-### Bloqueos posteriores (fuera de kernel-fs)
+### Integración en kernel (fuera de kernel-fs)
 
 Con `/sys` en read-write, los symlinks de clase y `uevent` escribible, la
-activación real de `dev-ttyS0.device` y el login siguen dependiendo de piezas
-ajenas a este crate:
+integración con systemd/udev ya está en `kernel` y `kernel-net`:
 
-- **Grupo netlink 2.** `kernel-net` sólo acepta el grupo kernel 1
-  (`KOBJECT_UEVENT_GROUPS`); systemd abre su monitor con `MONITOR_GROUP_UDEV`
-  (grupo 2) y `bind` devolvería `EINVAL`, mientras que el broadcast de udev a
-  ese grupo devuelve `EPERM` porque `send_to` rechaza grupos no nulos.
-- **Credenciales SCM y unicast.** `recvmsg` de netlink no entrega
-  `SCM_CREDENTIALS` (`kernel/src/syscall/net.rs`);
-  `sd_device_monitor_receive()` descarta todo datagrama sin credenciales. Esto
-  afecta tanto a udevd recibiendo los `uevent` del kernel como a systemd
-  recibiendo los eventos procesados de udev. Además, udevd reparte el trabajo
-  entre manager y workers con envíos unicast (`nl_pid` no nulo, `nl_groups`
-  cero) y `NetlinkSocket::send_to` sólo los valida y los descarta, así que el
-  worker no llega a procesar el dispositivo.
-- **Hook de re-emisión.** `kernel-fs` expone `set_uevent_hook`; falta que
-  `kernel/src/net/uevent.rs` registre un hook que formatee y difunda el evento
-  sintético. Sin él, `udevadm trigger` ya no recibe `EROFS`, pero los eventos
-  sintéticos no salen al netlink; el replay al enlazar el socket kernel cubre
-  el coldplug de los dispositivos existentes.
-- **Login y servicios.** Después de activar el device unit, journald/logind y
-  el arranque del getty dependen de la API nueva de montaje para credenciales
-  (`fsopen`/`fsconfig`/`fsmount`/`move_mount`), de `prctl(PR_CAP_AMBIENT, ...)`
-  y de `clone3` para el executor, y del acceso a `/dev/ttyS0` por el TTY
-  real.
+- **Grupo netlink 2 y unicast:** `kernel-net` acepta grupos 1/2/3, envíos
+  usuario-usuario unicast/multicast y membresía `SOL_NETLINK`; udevd/manager y
+  workers intercambian eventos por unicast y grupo 2.
+- **Credenciales SCM:** `recvmsg` de netlink entrega `SCM_CREDENTIALS` con
+  `SO_PASSCRED` y el kernel envía `0/0/0` para sus uevent.
+- **Hook de re-emisión:** `kernel/src/net/uevent.rs` registra
+  `on_sysfs_uevent` y difunde las escrituras sintéticas de `/sys/.../uevent` al
+  grupo kernel 1; el replay al enlazar el socket cubre el coldplug.
+- **Login y servicios:** la API nueva de montaje, `prctl(PR_CAP_AMBIENT, ...)`,
+  `clone3` y el acceso a `/dev/ttyS0` están implementados; F6 alcanza
+  `Multi-User System` y el login serie es verde en release KVM.
 
 El antiguo desajuste del monitor de udev ya está resuelto en el kernel:
 `format_mountinfo` (`kernel/src/proc_backend.rs`) publica como primer campo
@@ -1032,15 +1044,19 @@ cargo clippy -p kernel-fs --all-targets --offline -- -D warnings
 cargo fmt --check
 ```
 
-Los tests de `sysfs` (20 en `tests.rs`, 4 en `uevent.rs` y 2 en
-`replay_tests.rs`, 26 en total) cubren el árbol, los atributos, los symlinks
-de clase y `/sys/dev/{char,block}` (tipo, modo, tamaño, payload, inodo distinto
-del objetivo, resolución por el VFS), los cinco tty del replay con su `dev`,
-`uevent` y `subsystem`, `ttyS0` (`dev`/`uevent`/`subsystem` y ausencia de
-`device`/`driver`), la escritura de `uevent` con acciones/UUID/argumentos
-válidos e inválidos, el hook y su ausencia, el evento canónico al escribir por
-`/sys/class/tty/ttyS0/uevent`, `truncate`, `EROFS` en nodos que no deben
-escribirse, la unicidad de inodos y la escritura VFS en montaje RW.
+Los tests de `sysfs` (20 en `tests.rs`, 4 en `uevent.rs`, 2 en
+`replay_tests.rs` y 2 en `tpm_tests.rs`, 28 en total) cubren el árbol, los
+atributos, los symlinks de clase y `/sys/dev/{char,block}` (tipo, modo, tamaño,
+payload, inodo distinto del objetivo, resolución por el VFS), los cinco tty del
+replay con su `dev`, `uevent` y `subsystem`, `ttyS0` (`dev`/`uevent`/`subsystem`
+y ausencia de `device`/`driver`), `lo`/`eth0` en `net` (`ifindex`, `type`,
+`address`, `uevent` con `INTERFACE`/`IFINDEX` y ausencia de `dev`), `tpm0`
+(`dev=10:224`, `uevent`, `tpm_version_major=2` y `/sys/dev/char/10:224`), la
+escritura de `uevent` con
+acciones/UUID/argumentos válidos e inválidos, el hook y su ausencia, el evento
+canónico al escribir por `/sys/class/tty/ttyS0/uevent`, `truncate`, `EROFS` en
+nodos que no deben escribirse, la unicidad de inodos y la escritura VFS en
+montaje RW.
 
 QEMU, en orden (sólo el operador del smoke):
 
