@@ -25,7 +25,7 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::vfs::{DirEntry, FileType, Inode, InodeRef, S_IFDIR};
 
-use super::attr::{Attribute, LINK_MODE, ParentAttr, SubAttr, Subdir};
+use super::attr::{ATTR_MODE, Attribute, LINK_MODE, ParentAttr, SubAttr, Subdir};
 use super::catalog::{Class, Device};
 use super::uevent::{self, Uevent};
 
@@ -70,6 +70,8 @@ const INPUT_SUBDIR_INO_STRIDE: u64 = 16;
 ///
 /// The input nested range ends at 1120 and the class links start at 2048, so
 /// 1280 keeps the parent directories separate from both families.
+const INPUT_PARENT_SUBSYSTEM_INO: u64 = 10000;
+const INPUT_PARENT_UEVENT_INO: u64 = 10001;
 const DRM_PARENT_INO_BASE: u64 = 1280;
 /// Inode gap between the DRM parent directories.
 const DRM_PARENT_INO_STRIDE: u64 = 64;
@@ -147,6 +149,11 @@ enum Node {
         slot: usize,
         attr: ParentAttr,
     },
+    ParentDrm {
+        slot: usize,
+    },
+    InputParentSubsystem,
+    InputParentUevent,
 }
 
 impl Node {
@@ -177,6 +184,9 @@ impl Node {
             } => input_subdir_ino(*slot, *subdir) + 1 + attr.index(),
             Self::ParentDevice { slot } => drm_parent_ino(*slot),
             Self::ParentAttr { slot, attr } => drm_parent_ino(*slot) + 1 + attr.index(),
+            Self::ParentDrm { slot } => drm_parent_ino(*slot) + 8,
+            Self::InputParentSubsystem => INPUT_PARENT_SUBSYSTEM_INO,
+            Self::InputParentUevent => INPUT_PARENT_UEVENT_INO,
         }
     }
 
@@ -186,6 +196,8 @@ impl Node {
             Self::Attr { attr, .. } => attr.mode(),
             Self::SubAttr { attr, .. } => attr.mode(),
             Self::ParentAttr { attr, .. } => attr.mode(),
+            Self::InputParentSubsystem => Mode::new(LINK_MODE),
+            Self::InputParentUevent => Mode::new(ATTR_MODE),
             _ => Mode::new(DIR_MODE),
         }
     }
@@ -196,6 +208,8 @@ impl Node {
             Self::Attr { attr, .. } => attr.file_type(),
             Self::SubAttr { attr, .. } => attr.file_type(),
             Self::ParentAttr { attr, .. } => attr.file_type(),
+            Self::InputParentSubsystem => FileType::Symlink,
+            Self::InputParentUevent => FileType::File,
             _ => FileType::Dir,
         }
     }
@@ -217,6 +231,8 @@ impl Node {
                 .content(device)
                 .map_or(0, |content| content.len() as u64),
             Self::ParentAttr { attr, .. } => attr.content().len() as u64,
+            Self::InputParentSubsystem => INPUT_PARENT_SUBSYSTEM.len() as u64,
+            Self::InputParentUevent => INPUT_PARENT_UEVENT.len() as u64,
             _ => 0,
         }
     }
@@ -249,7 +265,15 @@ impl Node {
                 .map(|class| Self::DevicesVirtualClass(*class))
                 .ok_or(KernelError::NotFound)?,
             Self::ClassDir(class) => Self::lookup_class_link(*class, name)?,
-            Self::DevicesVirtualClass(class) => Self::lookup_device(*class, name)?,
+            Self::DevicesVirtualClass(class) => {
+                if *class == Class::Input && name == "subsystem" {
+                    Self::InputParentSubsystem
+                } else if *class == Class::Input && name == "uevent" {
+                    Self::InputParentUevent
+                } else {
+                    Self::lookup_device(*class, name)?
+                }
+            }
             Self::Bus => match name {
                 "virtio" => Self::BusVirtio,
                 _ => return Err(KernelError::NotFound),
@@ -301,8 +325,16 @@ impl Node {
                 }
             }
             Self::ParentDevice { slot } => {
-                let attr = ParentAttr::from_name(name).ok_or(KernelError::NotFound)?;
-                Self::ParentAttr { slot: *slot, attr }
+                if name == "drm" {
+                    Self::ParentDrm { slot: *slot }
+                } else {
+                    let attr = ParentAttr::from_name(name).ok_or(KernelError::NotFound)?;
+                    Self::ParentAttr { slot: *slot, attr }
+                }
+            }
+            Self::ParentDrm { .. } => return Err(KernelError::NotFound),
+            Self::InputParentSubsystem | Self::InputParentUevent => {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
             }
             Self::Attr { .. }
             | Self::SubAttr { .. }
@@ -411,6 +443,14 @@ impl Node {
             Self::DevicesVirtualClass(class) => {
                 push_dots(&mut entries, self.ino(), DEVICES_VIRTUAL_INO);
                 push_devices(&mut entries, *class);
+                if *class == Class::Input {
+                    entries.push(entry(
+                        "subsystem",
+                        INPUT_PARENT_SUBSYSTEM_INO,
+                        FileType::Symlink,
+                    ));
+                    entries.push(entry("uevent", INPUT_PARENT_UEVENT_INO, FileType::File));
+                }
             }
             Self::Bus => {
                 push_dots(&mut entries, self.ino(), ROOT_INO);
@@ -481,6 +521,13 @@ impl Node {
                 for attr in ParentAttr::ALL {
                     entries.push(entry(attr.name(), base + attr.index(), attr.file_type()));
                 }
+                entries.push(entry("drm", drm_parent_ino(*slot) + 8, FileType::Dir));
+            }
+            Self::ParentDrm { slot } => {
+                push_dots(&mut entries, self.ino(), drm_parent_ino(*slot));
+            }
+            Self::InputParentSubsystem | Self::InputParentUevent => {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
             }
             Self::Attr { .. } | Self::SubAttr { .. } | Self::ParentAttr { .. } => {
                 return Err(KernelError::Abi(Errno::ENOTDIR));
@@ -508,10 +555,22 @@ impl Node {
                 Ok(copy_out(&content, offset, buffer))
             }
             Self::ParentAttr { attr, .. } => Ok(copy_out(attr.content(), offset, buffer)),
+            Self::InputParentSubsystem => {
+                Ok(copy_out(INPUT_PARENT_SUBSYSTEM.as_bytes(), offset, buffer))
+            }
+            Self::InputParentUevent => Ok(copy_out(INPUT_PARENT_UEVENT.as_bytes(), offset, buffer)),
             _ => Err(KernelError::Abi(Errno::EISDIR)),
         }
     }
 }
+
+/// Synthetic parent input device shared by the evdev nodes.
+///
+/// libseat/systemd-logind resolve the evdev parent through
+/// `/sys/devices/virtual/input/device`; exposing `subsystem` and `uevent`
+/// makes the directory a valid input device with a udev `seat` tag.
+const INPUT_PARENT_SUBSYSTEM: &str = "/sys/class/input";
+const INPUT_PARENT_UEVENT: &str = "NAME=\"input\"\n";
 
 /// Parse a canonical `MAJOR:MINOR` sysfs link name.
 ///

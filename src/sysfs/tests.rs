@@ -599,7 +599,10 @@ fn input_publishes_event0_and_event1_with_dev_and_uevent() {
 
     let virtual_input = lookup(&root, "devices/virtual/input");
     assert_eq!(virtual_input.ino(), Ino::new(Class::Input.devices_ino()));
-    expect_names(&virtual_input, &[".", "..", "event0", "event1"]);
+    expect_names(
+        &virtual_input,
+        &[".", "..", "event0", "event1", "subsystem", "uevent"],
+    );
     let mirror = virtual_input.lookup("event0").unwrap();
     assert_eq!(mirror.ino(), event.ino());
     assert_eq!(
@@ -638,8 +641,13 @@ fn drm_devices_expose_a_virtio_parent_device_for_libdrm() {
                 "revision",
                 "subsystem_vendor",
                 "subsystem_device",
+                "drm",
             ],
         );
+
+        let drm_dir = parent.lookup("drm").unwrap();
+        assert_eq!(drm_dir.file_type(), FileType::Dir);
+        expect_names(&drm_dir, &[".", ".."]);
 
         let subsystem = parent.lookup("subsystem").unwrap();
         assert_eq!(subsystem.file_type(), FileType::Symlink);
@@ -674,6 +682,10 @@ fn drm_devices_expose_a_virtio_parent_device_for_libdrm() {
         let target = vfs.resolve(&subsystem_path).unwrap();
         assert_eq!(target.ino(), Ino::new(BUS_VIRTIO_INO));
         assert_eq!(target.file_type(), FileType::Dir);
+
+        let drm_path = format!("{dev_path}/drm");
+        let drm_dir = vfs.resolve(&drm_path).unwrap();
+        assert_eq!(drm_dir.file_type(), FileType::Dir);
 
         let uevent_path = format!("{dev_path}/uevent");
         vfs.open(&uevent_path, OpenFlags::RDONLY)
