@@ -8,9 +8,11 @@
 //! `/sys/class/<class>/<name>` and `/sys/dev/{char,block}/MAJOR:MINOR` are
 //! symlinks whose relative payload points at the canonical device directory.
 //! The VFS resolves them with the generic `readlink` path, matching Linux so
-//! libudev canonicalizes enumeration and uevent paths identically. `uevent`
-//! attributes accept synthetic action writes; the rest of the tree is
-//! read-only.
+//! libudev canonicalizes enumeration and uevent paths identically. DRM
+//! devices add a synthetic `device/` parent directory (virtio-pci) and
+//! `/sys/bus/virtio` so libdrm's `drmGetDevice2()` can classify the bus and
+//! parse its device identifiers. `uevent` attributes accept synthetic action
+//! writes; the rest of the tree is read-only.
 
 use alloc::format;
 use alloc::string::String;
@@ -23,7 +25,7 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::vfs::{DirEntry, FileType, Inode, InodeRef, S_IFDIR};
 
-use super::attr::{Attribute, LINK_MODE};
+use super::attr::{Attribute, LINK_MODE, ParentAttr, SubAttr, Subdir};
 use super::catalog::{Class, Device};
 use super::uevent::{self, Uevent};
 
@@ -45,11 +47,32 @@ pub(super) const DEV_INO: u64 = 15;
 pub(super) const DEV_CHAR_INO: u64 = 16;
 /// Inode of `/sys/dev/block`.
 pub(super) const DEV_BLOCK_INO: u64 = 17;
+/// Inode of `/sys/bus`.
+pub(super) const BUS_INO: u64 = 22;
+/// Inode of `/sys/bus/virtio`, the target of the DRM parent `subsystem` link.
+pub(super) const BUS_VIRTIO_INO: u64 = 23;
 /// Directory mode.
 pub(super) const DIR_MODE: u32 = S_IFDIR | 0o555;
 /// Number of inodes reserved per device: one directory plus up to seven
 /// attributes.
 const DEVICE_INO_STRIDE: u64 = 8;
+/// First inode of the nested input directories (`capabilities/`, `id/`).
+///
+/// The fixed device ranges end at 847 and class links start at 2048, so this
+/// range does not overlap other inode families.
+const INPUT_SUB_INO_BASE: u64 = 1024;
+/// Inodes reserved per input device for nested directories and attributes.
+const INPUT_SUB_INO_STRIDE: u64 = 64;
+/// Inodes reserved per nested directory (one directory plus up to fifteen
+/// attributes).
+const INPUT_SUBDIR_INO_STRIDE: u64 = 16;
+/// First inode of the DRM parent (`device/`) directories.
+///
+/// The input nested range ends at 1120 and the class links start at 2048, so
+/// 1280 keeps the parent directories separate from both families.
+const DRM_PARENT_INO_BASE: u64 = 1280;
+/// Inode gap between the DRM parent directories.
+const DRM_PARENT_INO_STRIDE: u64 = 64;
 /// First inode of the `/sys/dev/{char,block}` symlinks.
 ///
 /// The class link range starts at 2048, so 4096 keeps both link families
@@ -60,9 +83,9 @@ const DEV_LINK_INO_BASE: u64 = 4096;
 const DEV_LINK_CLASS_STRIDE: u64 = 128;
 /// First inode of the `/sys/class/<class>/<device>` symlinks.
 ///
-/// The device ranges end at 775 (tpm slot 0, attribute index 6) and the
-/// `/sys/dev` links start at 4096; 2048 leaves room for the 5 + 64 + 8 + 8 + 1
-/// class links with a 64-slot stride.
+/// The device ranges end at 843 (drm slot 1) and the `/sys/dev` links start at
+/// 4096; 2048 leaves room for the 6 + 64 + 8 + 8 + 1 + 2 class links with a
+/// 64-slot stride.
 const CLASS_LINK_INO_BASE: u64 = 2048;
 /// Inode gap between the class link ranges of two classes.
 const CLASS_LINK_CLASS_STRIDE: u64 = 64;
@@ -76,6 +99,8 @@ enum Node {
     Devices,
     DevicesVirtual,
     DevicesVirtualClass(Class),
+    Bus,
+    BusVirtio,
     Fs,
     FsCgroup,
     Dev,
@@ -102,6 +127,26 @@ enum Node {
         device: Device,
         attr: Attribute,
     },
+    Subdir {
+        class: Class,
+        slot: usize,
+        device: Device,
+        subdir: Subdir,
+    },
+    SubAttr {
+        class: Class,
+        slot: usize,
+        device: Device,
+        subdir: Subdir,
+        attr: SubAttr,
+    },
+    ParentDevice {
+        slot: usize,
+    },
+    ParentAttr {
+        slot: usize,
+        attr: ParentAttr,
+    },
 }
 
 impl Node {
@@ -113,6 +158,8 @@ impl Node {
             Self::Devices => DEVICES_INO,
             Self::DevicesVirtual => DEVICES_VIRTUAL_INO,
             Self::DevicesVirtualClass(class) => class.devices_ino(),
+            Self::Bus => BUS_INO,
+            Self::BusVirtio => BUS_VIRTIO_INO,
             Self::Fs => FS_INO,
             Self::FsCgroup => FS_CGROUP_INO,
             Self::Dev => DEV_INO,
@@ -124,6 +171,12 @@ impl Node {
             Self::Attr {
                 class, slot, attr, ..
             } => device_ino(*class, *slot) + 1 + attr.index(),
+            Self::Subdir { slot, subdir, .. } => input_subdir_ino(*slot, *subdir),
+            Self::SubAttr {
+                slot, subdir, attr, ..
+            } => input_subdir_ino(*slot, *subdir) + 1 + attr.index(),
+            Self::ParentDevice { slot } => drm_parent_ino(*slot),
+            Self::ParentAttr { slot, attr } => drm_parent_ino(*slot) + 1 + attr.index(),
         }
     }
 
@@ -131,6 +184,8 @@ impl Node {
         match self {
             Self::DevLink { .. } | Self::ClassLink { .. } => Mode::new(LINK_MODE),
             Self::Attr { attr, .. } => attr.mode(),
+            Self::SubAttr { attr, .. } => attr.mode(),
+            Self::ParentAttr { attr, .. } => attr.mode(),
             _ => Mode::new(DIR_MODE),
         }
     }
@@ -139,6 +194,8 @@ impl Node {
         match self {
             Self::DevLink { .. } | Self::ClassLink { .. } => FileType::Symlink,
             Self::Attr { attr, .. } => attr.file_type(),
+            Self::SubAttr { attr, .. } => attr.file_type(),
+            Self::ParentAttr { attr, .. } => attr.file_type(),
             _ => FileType::Dir,
         }
     }
@@ -156,6 +213,10 @@ impl Node {
             } => attr
                 .content(*class, device)
                 .map_or(0, |content| content.len() as u64),
+            Self::SubAttr { device, attr, .. } => attr
+                .content(device)
+                .map_or(0, |content| content.len() as u64),
+            Self::ParentAttr { attr, .. } => attr.content().len() as u64,
             _ => 0,
         }
     }
@@ -166,6 +227,7 @@ impl Node {
         }
         let node = match self {
             Self::Root => match name {
+                "bus" => Self::Bus,
                 "class" => Self::Class,
                 "dev" => Self::Dev,
                 "devices" => Self::Devices,
@@ -188,22 +250,64 @@ impl Node {
                 .ok_or(KernelError::NotFound)?,
             Self::ClassDir(class) => Self::lookup_class_link(*class, name)?,
             Self::DevicesVirtualClass(class) => Self::lookup_device(*class, name)?,
+            Self::Bus => match name {
+                "virtio" => Self::BusVirtio,
+                _ => return Err(KernelError::NotFound),
+            },
+            Self::BusVirtio => return Err(KernelError::NotFound),
             Self::Device {
                 class,
                 slot,
                 device,
             } => {
-                let attr = Attribute::from_name(name)
-                    .filter(|attr| Attribute::list(*class).contains(attr))
-                    .ok_or(KernelError::NotFound)?;
-                Self::Attr {
+                if *class == Class::Drm && name == "device" {
+                    Self::ParentDevice { slot: *slot }
+                } else if *class == Class::Input
+                    && let Some(subdir) = Subdir::from_name(name)
+                {
+                    Self::Subdir {
+                        class: *class,
+                        slot: *slot,
+                        device: device.clone(),
+                        subdir,
+                    }
+                } else {
+                    let attr = Attribute::from_name(name)
+                        .filter(|attr| {
+                            Attribute::list(*class).contains(attr) && attr.applies(*class, device)
+                        })
+                        .ok_or(KernelError::NotFound)?;
+                    Self::Attr {
+                        class: *class,
+                        slot: *slot,
+                        device: device.clone(),
+                        attr,
+                    }
+                }
+            }
+            Self::Subdir {
+                class,
+                slot,
+                device,
+                subdir,
+            } => {
+                let attr = SubAttr::from_name(*subdir, name).ok_or(KernelError::NotFound)?;
+                Self::SubAttr {
                     class: *class,
                     slot: *slot,
                     device: device.clone(),
+                    subdir: *subdir,
                     attr,
                 }
             }
-            Self::Attr { .. } | Self::ClassLink { .. } => {
+            Self::ParentDevice { slot } => {
+                let attr = ParentAttr::from_name(name).ok_or(KernelError::NotFound)?;
+                Self::ParentAttr { slot: *slot, attr }
+            }
+            Self::Attr { .. }
+            | Self::SubAttr { .. }
+            | Self::ParentAttr { .. }
+            | Self::ClassLink { .. } => {
                 return Err(KernelError::Abi(Errno::ENOTDIR));
             }
             Self::Fs => match name {
@@ -282,6 +386,7 @@ impl Node {
         match self {
             Self::Root => {
                 push_dots(&mut entries, self.ino(), self.ino());
+                entries.push(entry("bus", BUS_INO, FileType::Dir));
                 entries.push(entry("class", CLASS_INO, FileType::Dir));
                 entries.push(entry("dev", DEV_INO, FileType::Dir));
                 entries.push(entry("devices", DEVICES_INO, FileType::Dir));
@@ -307,6 +412,11 @@ impl Node {
                 push_dots(&mut entries, self.ino(), DEVICES_VIRTUAL_INO);
                 push_devices(&mut entries, *class);
             }
+            Self::Bus => {
+                push_dots(&mut entries, self.ino(), ROOT_INO);
+                entries.push(entry("virtio", BUS_VIRTIO_INO, FileType::Dir));
+            }
+            Self::BusVirtio => push_dots(&mut entries, self.ino(), BUS_INO),
             Self::Fs => {
                 push_dots(&mut entries, self.ino(), ROOT_INO);
                 entries.push(entry("cgroup", FS_CGROUP_INO, FileType::Dir));
@@ -328,14 +438,53 @@ impl Node {
             Self::DevLink { .. } | Self::ClassLink { .. } => {
                 return Err(KernelError::Abi(Errno::ENOTDIR));
             }
-            Self::Device { class, slot, .. } => {
+            Self::Device {
+                class,
+                slot,
+                device,
+            } => {
                 push_dots(&mut entries, self.ino(), class.devices_ino());
                 let base = device_ino(*class, *slot) + 1;
                 for attr in Attribute::list(*class) {
+                    if attr.applies(*class, device) {
+                        entries.push(entry(attr.name(), base + attr.index(), attr.file_type()));
+                    }
+                }
+                if *class == Class::Input {
+                    for subdir in Subdir::ALL {
+                        entries.push(entry(
+                            subdir.name(),
+                            input_subdir_ino(*slot, *subdir),
+                            FileType::Dir,
+                        ));
+                    }
+                }
+                if *class == Class::Drm {
+                    entries.push(entry("device", drm_parent_ino(*slot), FileType::Dir));
+                }
+            }
+            Self::Subdir {
+                class,
+                slot,
+                subdir,
+                ..
+            } => {
+                push_dots(&mut entries, self.ino(), device_ino(*class, *slot));
+                let base = input_subdir_ino(*slot, *subdir) + 1;
+                for attr in SubAttr::list(*subdir) {
                     entries.push(entry(attr.name(), base + attr.index(), attr.file_type()));
                 }
             }
-            Self::Attr { .. } => return Err(KernelError::Abi(Errno::ENOTDIR)),
+            Self::ParentDevice { slot } => {
+                push_dots(&mut entries, self.ino(), device_ino(Class::Drm, *slot));
+                let base = drm_parent_ino(*slot) + 1;
+                for attr in ParentAttr::ALL {
+                    entries.push(entry(attr.name(), base + attr.index(), attr.file_type()));
+                }
+            }
+            Self::Attr { .. } | Self::SubAttr { .. } | Self::ParentAttr { .. } => {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            }
         }
         Ok(entries)
     }
@@ -354,6 +503,11 @@ impl Node {
                 let content = attr.content(*class, device).ok_or(KernelError::NotFound)?;
                 Ok(copy_out(&content, offset, buffer))
             }
+            Self::SubAttr { device, attr, .. } => {
+                let content = attr.content(device).ok_or(KernelError::NotFound)?;
+                Ok(copy_out(&content, offset, buffer))
+            }
+            Self::ParentAttr { attr, .. } => Ok(copy_out(attr.content(), offset, buffer)),
             _ => Err(KernelError::Abi(Errno::EISDIR)),
         }
     }
@@ -426,6 +580,16 @@ fn push_dev_links(entries: &mut Vec<DirEntry>, classes: &[Class]) {
 
 fn device_ino(class: Class, slot: usize) -> u64 {
     class.device_ino_base() + slot as u64 * DEVICE_INO_STRIDE
+}
+
+fn input_subdir_ino(slot: usize, subdir: Subdir) -> u64 {
+    INPUT_SUB_INO_BASE
+        + slot as u64 * INPUT_SUB_INO_STRIDE
+        + subdir.index() * INPUT_SUBDIR_INO_STRIDE
+}
+
+fn drm_parent_ino(slot: usize) -> u64 {
+    DRM_PARENT_INO_BASE + slot as u64 * DRM_PARENT_INO_STRIDE
 }
 
 fn entry(name: &str, ino: u64, file_type: FileType) -> DirEntry {

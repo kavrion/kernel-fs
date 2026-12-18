@@ -868,11 +868,13 @@ sin remontar. No hay hotplug ni modelo de buses; el único atributo escribible e
 
 ```text
 /sys
-├── class/{tty,block,net,input,tpm}/<device> -> ../../devices/virtual/<class>/<device>
+├── bus/virtio
+├── class/{tty,block,net,input,tpm,drm}/<device> -> ../../devices/virtual/<class>/<device>
 ├── dev
 │   ├── char/<major:minor>   -> ../../devices/virtual/<class>/<device>
 │   └── block/<major:minor>  -> ../../devices/virtual/block/<device>
-├── devices/virtual/{tty,block,net,input,tpm}/<device>/{dev,uevent,subsystem,...}
+├── devices/virtual/{tty,block,net,input,tpm,drm}/<device>/{dev,uevent,subsystem,...}
+│   └── drm/<device>/device/{subsystem,uevent,vendor,device,revision,subsystem_vendor,subsystem_device}
 └── fs/cgroup
 ```
 
@@ -891,12 +893,14 @@ termina en `ENOENT` como en Linux; un `tty` virtual no publica `device` ni
 Cada clase reserva un rango de inodos de ocho posiciones por dispositivo
 (directorio, `dev`, `uevent`, `subsystem`, `size`, `ifindex`, `type` y
 `address`; `size` se publica en todos los block y queda visible a través del
-symlink de clase). Los symlinks de clase usan un rango propio en 2048..2367
-(`CLASS_LINK_INO_BASE = 2048`, paso 64 por clase) y los enlaces `/sys/dev` su
-rango desde 4096 (`DEV_LINK_INO_BASE`, paso 128 por clase). `/sys/dev`,
-`/sys/dev/char`, `/sys/dev/block` usan 15, 16 y 17. El test de inodos recorre
-el árbol completo y verifica que ningún inodo se repite y que cada symlink tiene
-un inodo distinto del directorio canónico al que apunta.
+symlink de clase). Los nodos DRM añaden un directorio padre `device/` con
+inodos propios desde 1280 en adelante (paso 64 por dispositivo) y
+`/sys/bus`/`/sys/bus/virtio` usan 22 y 23. Los symlinks de clase usan un rango
+propio en 2048..2367 (`CLASS_LINK_INO_BASE = 2048`, paso 64 por clase) y los
+enlaces `/sys/dev` su rango desde 4096 (`DEV_LINK_INO_BASE`, paso 128 por
+clase). `/sys/dev`, `/sys/dev/char`, `/sys/dev/block` usan 15, 16 y 17. El test
+de inodos recorre el árbol completo y verifica que ningún inodo se repite y que
+cada symlink tiene un inodo distinto del directorio canónico al que apunta.
 
 `/sys/dev` es el mapa inverso que libudev usa en
 `sd_device_new_from_devnum()`: dado `stat("/dev/ttyS0")` (`4:64`), abre
@@ -921,6 +925,7 @@ ficheros regulares `0444` y `uevent` es `0644`.
 | net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `lo` (ifindex 1, `ARPHRD_LOOPBACK` 772, `00:00:00:00:00:00`) y `eth0` (ifindex 2, `ARPHRD_ETHER` 1, `00:00:00:00:00:00`); `uevent` con `INTERFACE=<nombre>\nIFINDEX=<n>\n` (`INTERFACE=lo\nIFINDEX=1\n` y `INTERFACE=eth0\nIFINDEX=2\n`) |
 | input | `dev`, `uevent`, `subsystem` | major 13 y `DEVNAME=input/event0` |
 | tpm | `dev`, `uevent`, `subsystem`, `tpm_version_major` | `10:224\n`; `MAJOR=10\nMINOR=224\nDEVNAME=tpm0\n`; `2\n`; enlace a `/sys/class/tpm` |
+| drm | `dev`, `uevent`, `subsystem`, `device/` | `card0` (`226:0`) y `renderD128` (`226:128`); el padre `device/` expone `subsystem` -> `../../../../../bus/virtio` (basename `virtio`), `uevent` `PCI_SLOT_NAME=0000:00:01.0\n`, `vendor=0x1af4\n`, `device=0x1050\n`, `revision=0x01\n`, `subsystem_vendor=0x1af4\n` y `subsystem_device=0x0001\n` |
 
 En el modelo actual la clase `tpm` publica `tpm0` con `dev=10:224`,
 `uevent` canónico, `subsystem` y `tpm_version_major=2` de solo lectura, más el
@@ -942,7 +947,14 @@ al mismo inodo y `/sys/dev/char/MAJOR:MINOR` apunta también allí. `ttyS0`
 publica `dev=4:64`, `uevent` con `MAJOR=4`, `MINOR=64` y `DEVNAME=ttyS0`, y
 `subsystem` enlazando a `/sys/class/tty`; `device` y `driver` devuelven `ENOENT`
 de forma deliberada, igual que en un tty virtual de Linux. `udevadm info -a
-/sys/class/tty/ttyS0` resuelve el conjunto completo.
+/sys/class/tty/ttyS0` resuelve el conjunto completo. La clase `drm` publica
+`card0` y `renderD128`; cada uno añade un directorio sintético `device/` que
+modela su función virtio-pci padre, con `subsystem` enlazado relativamente a
+`/sys/bus/virtio`, `uevent` con `PCI_SLOT_NAME=0000:00:01.0` y los atributos
+`vendor`, `device`, `revision`, `subsystem_vendor` y `subsystem_device` que lee
+libdrm en `drmGetDevice2()`/`drmParsePciDeviceInfo()`. `<device>` cuelga de
+`/sys/dev/char/226:{0,128}/device` y de `/sys/class/drm/<device>/device`,
+resolviendo al mismo nodo que `/sys/devices/virtual/drm/<device>/device`.
 
 ### Escritura de `uevent` y hook de re-emisión
 
@@ -1071,15 +1083,17 @@ cargo clippy -p kernel-fs --all-targets --offline -- -D warnings
 cargo fmt --check
 ```
 
-Los tests de `sysfs` (20 en `tests.rs`, 4 en `uevent.rs`, 2 en
-`replay_tests.rs` y 2 en `tpm_tests.rs`, 28 en total) cubren el árbol, los
+Los tests de `sysfs` (22 en `tests.rs`, 4 en `uevent.rs`, 2 en
+`replay_tests.rs` y 2 en `tpm_tests.rs`, 30 en total) cubren el árbol, los
 atributos, los symlinks de clase y `/sys/dev/{char,block}` (tipo, modo, tamaño,
 payload, inodo distinto del objetivo, resolución por el VFS), los cinco tty del
 replay con su `dev`, `uevent` y `subsystem`, `ttyS0` (`dev`/`uevent`/`subsystem`
 y ausencia de `device`/`driver`), `lo`/`eth0` en `net` (`ifindex`, `type`,
 `address`, `uevent` con `INTERFACE`/`IFINDEX` y ausencia de `dev`), `tpm0`
-(`dev=10:224`, `uevent`, `tpm_version_major=2` y `/sys/dev/char/10:224`), la
-escritura de `uevent` con
+(`dev=10:224`, `uevent`, `tpm_version_major=2` y `/sys/dev/char/10:224`),
+`card0`/`renderD128` con el padre virtio `device/` (`/sys/dev/char/226:*` y
+`/sys/class/drm/*/device`, `subsystem` a `/sys/bus/virtio`, `uevent` con
+`PCI_SLOT_NAME` y atributos PCI), la escritura de `uevent` con
 acciones/UUID/argumentos válidos e inválidos, el hook y su ausencia, el evento
 canónico al escribir por `/sys/class/tty/ttyS0/uevent`, `truncate`, `EROFS` en
 nodos que no deben escribirse, la unicidad de inodos y la escritura VFS en

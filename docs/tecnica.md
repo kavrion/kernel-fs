@@ -16,7 +16,7 @@ directorios LRU de 16384 entradas en `ext4_fs/dir_cache.rs`), 9p RW, overlay RW
 y sysfs con `lo`/`eth0` en `net`; cgroup2 con
 atributos core, `memory.*`/`pids.*`/`cpu.*`, `cgroup.events` con hook
 `set_event_hook` (`Populated`/`Frozen`/`Removed`, sin locks), `cpu.stat` con
-`CpuTimes` y hook, `Cgroup2Mount`/`CgroupHandle` y `pids.events` estable; 340
+`CpuTimes` y hook, `Cgroup2Mount`/`CgroupHandle` y `pids.events` estable; 343
 tests de host.
 
 El detalle está dividido por dominio. Este archivo solo indexa; no repite
@@ -28,7 +28,7 @@ contratos ni tablas de operaciones.
 |---|---|---|
 | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) | Arquitectura, mapa de módulos, contrato de `Inode` (metadatos/enlaces/xattrs/`mknod`), permisos POSIX DAC (`Credentials`/`AccessMode`/`InodeMeta`, root/capabilities/sticky y variantes `*_as`), identidad de caché e invalidación, CpioFs, resolución de paths, montajes (`MountNamespace` clonable, propagación no-op, `MountAttrUpdate`, `DetachedMountTree`/`OpenTree`) y `Vfs` sobre el namespace. | Para consumir el VFS, añadir un filesystem o depurar un path, permiso o montaje. |
 | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | tmpfs (symlinks, hard links, FIFOs, metadatos, rename, xattrs y opciones `mode=`/`size=` con contabilidad), procfs (incluidos `/proc/<pid>/ns/{mnt,uts}`), devtmpfs (nodos de carácter con `tty0`, registro de bloque y symlinks dinámicos), overlay, ext4 RO/RW, btrfs, 9P2000.L read-write, cgroup2 (`memory.*`/`pids.*`/`cpu.*`, `cgroup.events`/hooks, `Cgroup2Mount`/`CgroupHandle`) y sysfs (`lo`/`eth0` en `net`). | Para entender o modificar el comportamiento de un driver concreto. |
-| [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) | Contrato de errores, suite de host (340 tests, cgroup2 23) y limitaciones/próximos pasos. | Para validar un cambio, revisar deuda o planificar F3. |
+| [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) | Contrato de errores, suite de host (343 tests, cgroup2 23) y limitaciones/próximos pasos. | Para validar un cambio, revisar deuda o planificar F3. |
 
 ## Regla de lectura
 

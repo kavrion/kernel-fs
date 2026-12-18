@@ -28,7 +28,9 @@ struct LabTty {
 /// Terminals matched by the fixed devtmpfs nodes and the uevent replay.
 ///
 /// Sorted by name so class listings and inode slots are deterministic.
-const TTY_DEVICES: [LabTty; 5] = [
+/// `tty0` is the active virtual console (`4:0`), the node systemd-logind opens
+/// as `/sys/class/tty/tty0/active` and resolves through `/sys/dev/char/4:0`.
+const TTY_DEVICES: [LabTty; 6] = [
     LabTty {
         name: "console",
         major: 5,
@@ -42,6 +44,11 @@ const TTY_DEVICES: [LabTty; 5] = [
     LabTty {
         name: "tty",
         major: 5,
+        minor: 0,
+    },
+    LabTty {
+        name: "tty0",
+        major: 4,
         minor: 0,
     },
     LabTty {
@@ -80,6 +87,25 @@ const NET_DEVICES: [LabNet; 2] = [
     },
 ];
 
+/// Number of 64-bit words in the key-capability bitmap (`KEY_CNT = 0x300`).
+pub(super) const INPUT_KEY_WORDS: usize = 12;
+
+/// Sysfs capability and identity metadata for one input device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct InputMeta {
+    pub(super) ev_bits: u64,
+    pub(super) key_bits: [u64; INPUT_KEY_WORDS],
+    pub(super) rel_bits: u64,
+    pub(super) abs_bits: u64,
+    pub(super) prop_bits: u64,
+    pub(super) bustype: u16,
+    pub(super) vendor: u16,
+    pub(super) product: u16,
+    pub(super) version: u16,
+    pub(super) phys: &'static str,
+    pub(super) uniq: &'static str,
+}
+
 /// One evdev node of the lab model.
 struct LabInput {
     name: &'static str,
@@ -87,16 +113,74 @@ struct LabInput {
     minor: u32,
     devname: &'static str,
     label: &'static str,
+    meta: InputMeta,
 }
 
-/// Matches the node published by the kernel input driver.
-const INPUT_DEVICES: [LabInput; 1] = [LabInput {
-    name: "event0",
-    major: 13,
-    minor: 64,
-    devname: "input/event0",
-    label: "Kavrion input",
-}];
+/// Keyboard keys: every classic PC key code in `1..=0x7f`.
+const KEYBOARD_KEY_BITS: [u64; INPUT_KEY_WORDS] = [
+    0xffff_ffff_ffff_fffe,
+    0xffff_ffff_ffff_ffff,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// Pointer buttons: `BTN_LEFT`..`BTN_EXTRA` (`0x110..=0x114`, word 4 bits 16..20).
+const POINTER_KEY_BITS: [u64; INPUT_KEY_WORDS] = [0, 0, 0, 0, 0x001f_0000, 0, 0, 0, 0, 0, 0, 0];
+
+/// Evdev nodes published by the kernel input driver: `event0` (keyboard) and
+/// `event1` (pointer). The kernel selects the first keyboard and first pointer
+/// from the probed virtio-input functions; the lab sysfs catalog mirrors that
+/// layout so udev's `input_id` builtin classifies both nodes.
+const INPUT_DEVICES: [LabInput; 2] = [
+    LabInput {
+        name: "event0",
+        major: 13,
+        minor: 64,
+        devname: "input/event0",
+        label: "Kavrion input",
+        meta: InputMeta {
+            ev_bits: 0x0002_0013, // EV_SYN | EV_KEY | EV_MSC | EV_LED
+            key_bits: KEYBOARD_KEY_BITS,
+            rel_bits: 0,
+            abs_bits: 0,
+            prop_bits: 0,
+            bustype: 0x0006,
+            vendor: 0x0627,
+            product: 0x0001,
+            version: 0x0001,
+            phys: "virtio-input/0",
+            uniq: "",
+        },
+    },
+    LabInput {
+        name: "event1",
+        major: 13,
+        minor: 65,
+        devname: "input/event1",
+        label: "Kavrion pointer",
+        meta: InputMeta {
+            ev_bits: 0x0000_0007, // EV_SYN | EV_KEY | EV_REL
+            key_bits: POINTER_KEY_BITS,
+            rel_bits: 0x0000_0103, // REL_X | REL_Y | REL_WHEEL
+            abs_bits: 0,
+            prop_bits: 0x0000_0001, // INPUT_PROP_POINTER
+            bustype: 0x0006,
+            vendor: 0x0627,
+            product: 0x0002,
+            version: 0x0001,
+            phys: "virtio-input/1",
+            uniq: "",
+        },
+    },
+];
 
 /// One TPM character device of the lab model.
 struct LabTpm {
@@ -113,6 +197,32 @@ const TPM_DEVICES: [LabTpm; 1] = [LabTpm {
     minor: 224,
     version_major: 2,
 }];
+
+/// One DRM minor published under `class/drm` and `devices/virtual/drm`.
+struct LabDrm {
+    name: &'static str,
+    major: u32,
+    minor: u32,
+    devname: &'static str,
+}
+
+/// Primary and render DRM nodes exposed by the mem/virtio-gpu backend. Each
+/// node publishes a synthetic virtio-pci parent `device` directory in `attr.rs`
+/// so libdrm can classify the bus and read the device identifiers.
+const DRM_DEVICES: [LabDrm; 2] = [
+    LabDrm {
+        name: "card0",
+        major: 226,
+        minor: 0,
+        devname: "dri/card0",
+    },
+    LabDrm {
+        name: "renderD128",
+        major: 226,
+        minor: 128,
+        devname: "dri/renderD128",
+    },
+];
 
 /// Fallback block device of the lab inventory.
 struct LabBlock {
@@ -169,13 +279,21 @@ pub(super) enum Class {
     Net,
     Input,
     Tpm,
+    Drm,
 }
 
 impl Class {
-    pub(super) const ALL: [Self; 5] = [Self::Tty, Self::Block, Self::Net, Self::Input, Self::Tpm];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Tty,
+        Self::Block,
+        Self::Net,
+        Self::Input,
+        Self::Tpm,
+        Self::Drm,
+    ];
     /// Classes that publish a `major:minor` pair and therefore appear under
     /// `/sys/dev/char`.
-    pub(super) const CHAR: [Self; 3] = [Self::Tty, Self::Input, Self::Tpm];
+    pub(super) const CHAR: [Self; 4] = [Self::Tty, Self::Input, Self::Tpm, Self::Drm];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -184,6 +302,7 @@ impl Class {
             Self::Net => "net",
             Self::Input => "input",
             Self::Tpm => "tpm",
+            Self::Drm => "drm",
         }
     }
 
@@ -197,6 +316,7 @@ impl Class {
             Self::Net => 2,
             Self::Input => 3,
             Self::Tpm => 4,
+            Self::Drm => 5,
         }
     }
 
@@ -208,6 +328,7 @@ impl Class {
             Self::Net => 10,
             Self::Input => 11,
             Self::Tpm => 18,
+            Self::Drm => 20,
         }
     }
 
@@ -219,6 +340,7 @@ impl Class {
             Self::Net => 13,
             Self::Input => 14,
             Self::Tpm => 19,
+            Self::Drm => 21,
         }
     }
 
@@ -231,17 +353,19 @@ impl Class {
             Self::Net => 640,
             Self::Input => 704,
             Self::Tpm => 768,
+            Self::Drm => 832,
         }
     }
 
     /// Maximum devices published for the class.
     pub(super) fn capacity(self) -> usize {
         match self {
-            Self::Tty => 5,
+            Self::Tty => 6,
             Self::Block => 64,
             Self::Net => 8,
             Self::Input => 8,
             Self::Tpm => 1,
+            Self::Drm => 2,
         }
     }
 
@@ -279,6 +403,7 @@ impl Class {
                         minor: input.minor,
                         devname: input.devname,
                         label: input.label,
+                        meta: input.meta,
                     },
                 })
                 .collect(),
@@ -290,6 +415,17 @@ impl Class {
                         major: tpm.major,
                         minor: tpm.minor,
                         version_major: tpm.version_major,
+                    },
+                })
+                .collect(),
+            Self::Drm => DRM_DEVICES
+                .iter()
+                .map(|drm| Device {
+                    name: String::from(drm.name),
+                    kind: DeviceKind::Drm {
+                        major: drm.major,
+                        minor: drm.minor,
+                        devname: drm.devname,
                     },
                 })
                 .collect(),
@@ -327,11 +463,17 @@ pub(super) enum DeviceKind {
         minor: u32,
         devname: &'static str,
         label: &'static str,
+        meta: InputMeta,
     },
     Tpm {
         major: u32,
         minor: u32,
         version_major: u32,
+    },
+    Drm {
+        major: u32,
+        minor: u32,
+        devname: &'static str,
     },
 }
 
@@ -339,7 +481,7 @@ impl Device {
     /// Value published as `DEVNAME` in the uevent payload and hook event.
     pub(super) fn devname(&self) -> &str {
         match &self.kind {
-            DeviceKind::Input { devname, .. } => devname,
+            DeviceKind::Input { devname, .. } | DeviceKind::Drm { devname, .. } => devname,
             _ => self.name.as_str(),
         }
     }
@@ -352,7 +494,8 @@ impl DeviceKind {
             Self::Tty { major, minor }
             | Self::Block { major, minor, .. }
             | Self::Input { major, minor, .. }
-            | Self::Tpm { major, minor, .. } => Some((*major, *minor)),
+            | Self::Tpm { major, minor, .. }
+            | Self::Drm { major, minor, .. } => Some((*major, *minor)),
             Self::Net { .. } => None,
         }
     }

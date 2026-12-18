@@ -174,7 +174,7 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 | `overlay/links.rs` | 142 | Hard links, `take_child`/`put_child` (rename) y `set_parent`: materialización del target, comprobación de `cache_id` y restauración de whiteouts. | `hard_link`, `take_child`, `put_child`, `set_parent`. |
 | `overlay/xattr.rs` | 43 | Xattrs del overlay: lectura del backing efectivo y mutaciones con copy-up. | `get_xattr`, `set_xattr`, `list_xattrs`, `remove_xattr`. |
 | `overlay/tests.rs` | 1234 | Tests de host del overlay con tres `Tmpfs`. | Merge, whiteouts, copy-up, symlinks, metadatos, xattrs, hard links, rename, rollback, directorios, errores y `RDONLY`. |
-| `sysfs/` | ~3200 | `mod.rs` (montaje y re-exports), `catalog.rs` (clases e inventario vivo de block, con los cinco tty del replay, `lo`/`eth0` en `net` y `tpm0`), `attr.rs` (dev/uevent/subsystem, `ifindex`/`type`/`address`, `tpm_version_major` y extras), `node.rs` (árbol, inodos, symlinks de clase y `/sys/dev`), `uevent.rs` (validación de `uevent` y hook `set_uevent_hook`), `replay_tests.rs` (DEVPATH canónico y eventos sobre la clase symlink), `tpm_tests.rs` (2 tests de `tpm0`/`10:224`) y `tests.rs` (20 tests + 4 de `uevent.rs` + 2 de `replay_tests.rs` + 2 de `tpm_tests.rs` = 28). | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook`; publica tty, block, net (`lo`/`eth0`), input y tpm con `/sys/class/...` y `/sys/dev/...` como symlinks, atributos y `uevent` escribible (`INTERFACE`/`IFINDEX` en `net`). |
+| `sysfs/` | ~3400 | `mod.rs` (montaje y re-exports), `catalog.rs` (clases e inventario vivo de block, con los cinco tty del replay, `lo`/`eth0` en `net`, `tpm0` y `card0`/`renderD128` en `drm`), `attr.rs` (dev/uevent/subsystem, `ifindex`/`type`/`address`, `tpm_version_major`, extras y atributos del padre virtio de DRM), `node.rs` (árbol, inodos, symlinks de clase y `/sys/dev`, `bus/virtio`), `uevent.rs` (validación de `uevent` y hook `set_uevent_hook`), `replay_tests.rs` (DEVPATH canónico y eventos sobre la clase symlink), `tpm_tests.rs` (2 tests de `tpm0`/`10:224`) y `tests.rs` (22 tests + 4 de `uevent.rs` + 2 de `replay_tests.rs` + 2 de `tpm_tests.rs` = 30). | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook`; publica tty, block, net (`lo`/`eth0`), input, tpm y drm (`card0`/`renderD128`) con `/sys/class/...` y `/sys/dev/...` como symlinks, atributos, padre virtio sintético (`device/`) para libdrm y `uevent` escribible (`INTERFACE`/`IFINDEX` en `net`). |
 
 ## 3. Mapa de módulos
 
@@ -331,7 +331,12 @@ el mapa solo detalla las dependencias estructurales.
 2. Los dispositivos se publican en `/sys/devices/virtual/<class>/<device>` y
    `/sys/class/<class>/<device>` es un symlink relativo a esa ruta canónica.
    Mantén ambos rangos de inodos separados (dispositivos y symlinks de clase) y
-   actualiza `inodes_are_unique_and_stable_across_both_views`.
+   actualiza `inodes_are_unique_and_stable_across_both_views`. Los nodos DRM
+   añaden `device/` (padre virtio-pci con `subsystem` relativo
+   `../../../../../bus/virtio`, `uevent` con `PCI_SLOT_NAME` y `vendor`/
+   `device`/`revision`/`subsystem_vendor`/`subsystem_device`) y
+   `/sys/bus/virtio` usa los inodos 22/23; el rango del padre DRM empieza en
+   1280.
 3. Solo `Attribute::Uevent` admite `write`/`truncate`; el resto de atributos y
    operaciones de namespace devuelven `EROFS`. Un test de escritura de `uevent`
    debe tomar `sysfs::uevent::TEST_LOCK` para no interferir con el hook global.
@@ -403,9 +408,9 @@ se consumen en `kernel/src/vfs/`.
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
 | `ninep` | 22 | Handshake, `msize`, attach, walk, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
-| `sysfs` | 28 | Clases tty/block/net (`lo`/`eth0` con `ifindex`/`type`/`address` y `uevent` `INTERFACE`/`IFINDEX`)/input/tpm, symlinks de clase y `/sys/dev/{char,block}`, atributos, escritura de `uevent` con validación y hook, `EROFS`, inodos únicos, VFS y replay canónico de todos los tty. |
+| `sysfs` | 30 | Clases tty/block/net (`lo`/`eth0` con `ifindex`/`type`/`address` y `uevent` `INTERFACE`/`IFINDEX`)/input/tpm/drm (`card0`/`renderD128` con padre virtio `device/`, `subsystem` a `/sys/bus/virtio`, `uevent` `PCI_SLOT_NAME` y `vendor`/`device`/`revision`/`subsystem_*`), symlinks de clase y `/sys/dev/{char,block}`, atributos, escritura de `uevent` con validación y hook, `EROFS`, inodos únicos, VFS y replay canónico de todos los tty. |
 | `cgroup2` | 23 | Inventario de atributos, límites `memory.*`/`pids.*`/`cpu.*` por nodo, validación `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, eventos `Populated`/`Frozen`/`Removed` con hook fuera de lock y orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` y `CpuStatHook`, hooks de proceso y montaje por VFS. |
-| **Total** | **340** | |
+| **Total** | **343** | |
 
 Comandos:
 

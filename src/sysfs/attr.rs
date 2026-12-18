@@ -4,7 +4,13 @@
 //! reports `MAJOR:MINOR`, `uevent` the newline-terminated `KEY=VALUE` lines and
 //! `subsystem` is a symlink to `/sys/class/<class>`. `uevent` is writable
 //! (`0644`) to accept `udevadm trigger`; every other attribute stays `0444`.
-//! TPM devices also expose read-only `tpm_version_major`.
+//! TPM devices also expose read-only `tpm_version_major`. Input devices also
+//! publish `name`, `phys`, `uniq`, `properties` and the nested `capabilities/`
+//! (`ev`, `key`, `rel`, `abs`) and `id/` (`bustype`, `vendor`, `product`,
+//! `version`) directories consumed by udev's `input_id` builtin. DRM devices
+//! expose a synthetic `device` directory modeling a virtio-pci parent with
+//! `subsystem`, `uevent`, `vendor`, `device`, `revision`, `subsystem_vendor`
+//! and `subsystem_device`, the files libdrm's `drmGetDevice2()` reads.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -13,7 +19,7 @@ use kernel_abi::types::Mode;
 
 use crate::vfs::{FileType, S_IFLNK, S_IFREG};
 
-use super::catalog::{Class, Device, DeviceKind};
+use super::catalog::{Class, Device, DeviceKind, INPUT_KEY_WORDS};
 
 /// Read-only attribute file mode.
 pub(super) const ATTR_MODE: u32 = S_IFREG | 0o444;
@@ -33,9 +39,19 @@ pub(super) enum Attribute {
     Type,
     Address,
     TpmVersionMajor,
+    Name,
+    Phys,
+    Uniq,
+    Properties,
+    Active,
 }
 
-static TTY_ATTRS: [Attribute; 3] = [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
+static TTY_ATTRS: [Attribute; 4] = [
+    Attribute::Dev,
+    Attribute::Uevent,
+    Attribute::Subsystem,
+    Attribute::Active,
+];
 static BLOCK_ATTRS: [Attribute; 4] = [
     Attribute::Dev,
     Attribute::Uevent,
@@ -49,13 +65,22 @@ static NET_ATTRS: [Attribute; 5] = [
     Attribute::Type,
     Attribute::Address,
 ];
-static INPUT_ATTRS: [Attribute; 3] = [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
+static INPUT_ATTRS: [Attribute; 7] = [
+    Attribute::Dev,
+    Attribute::Uevent,
+    Attribute::Subsystem,
+    Attribute::Name,
+    Attribute::Phys,
+    Attribute::Uniq,
+    Attribute::Properties,
+];
 static TPM_ATTRS: [Attribute; 4] = [
     Attribute::Dev,
     Attribute::Uevent,
     Attribute::Subsystem,
     Attribute::TpmVersionMajor,
 ];
+static DRM_ATTRS: [Attribute; 3] = [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
 
 impl Attribute {
     /// Attributes listed by the canonical device directory.
@@ -69,6 +94,7 @@ impl Attribute {
             Class::Net => &NET_ATTRS,
             Class::Input => &INPUT_ATTRS,
             Class::Tpm => &TPM_ATTRS,
+            Class::Drm => &DRM_ATTRS,
         }
     }
 
@@ -82,7 +108,23 @@ impl Attribute {
             "type" => Some(Self::Type),
             "address" => Some(Self::Address),
             "tpm_version_major" => Some(Self::TpmVersionMajor),
+            "name" => Some(Self::Name),
+            "phys" => Some(Self::Phys),
+            "uniq" => Some(Self::Uniq),
+            "properties" => Some(Self::Properties),
+            "active" => Some(Self::Active),
             _ => None,
+        }
+    }
+
+    /// Whether this attribute is published for `device`.
+    ///
+    /// `active` is a virtual-terminal attribute: Linux exposes it on `tty0`,
+    /// the active VT device used by systemd-logind, not on every tty.
+    pub(super) fn applies(self, _class: Class, device: &Device) -> bool {
+        match self {
+            Self::Active => matches!(device.kind, DeviceKind::Tty { .. }) && device.name == "tty0",
+            _ => true,
         }
     }
 
@@ -96,6 +138,11 @@ impl Attribute {
             Self::Type => "type",
             Self::Address => "address",
             Self::TpmVersionMajor => "tpm_version_major",
+            Self::Name => "name",
+            Self::Phys => "phys",
+            Self::Uniq => "uniq",
+            Self::Properties => "properties",
+            Self::Active => "active",
         }
     }
 
@@ -110,6 +157,11 @@ impl Attribute {
             Self::Type => 5,
             Self::Address => 6,
             Self::TpmVersionMajor => 3,
+            Self::Name => 3,
+            Self::Phys => 4,
+            Self::Uniq => 5,
+            Self::Properties => 6,
+            Self::Active => 3,
         }
     }
 
@@ -160,8 +212,262 @@ impl Attribute {
                 }
                 _ => None,
             },
+            Self::Name => match device.kind {
+                DeviceKind::Input { label, .. } => Some(format!("{label}\n").into_bytes()),
+                _ => None,
+            },
+            Self::Phys => match device.kind {
+                DeviceKind::Input { meta, .. } => Some(format!("{}\n", meta.phys).into_bytes()),
+                _ => None,
+            },
+            Self::Uniq => match device.kind {
+                DeviceKind::Input { meta, .. } => Some(format!("{}\n", meta.uniq).into_bytes()),
+                _ => None,
+            },
+            Self::Properties => match device.kind {
+                DeviceKind::Input { meta, .. } => {
+                    Some(format!("{:x}\n", meta.prop_bits).into_bytes())
+                }
+                _ => None,
+            },
+            Self::Active => device
+                .kind
+                .numbers()
+                .filter(|_| device.name == "tty0")
+                .map(|_| b"tty1\n".to_vec()),
         }
     }
+}
+
+/// Nested attribute directory supported by an input device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Subdir {
+    Capabilities,
+    Id,
+}
+
+static SUBDIRS: [Subdir; 2] = [Subdir::Capabilities, Subdir::Id];
+
+impl Subdir {
+    pub(super) const ALL: &'static [Self] = &SUBDIRS;
+
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|subdir| subdir.name() == name)
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Capabilities => "capabilities",
+            Self::Id => "id",
+        }
+    }
+
+    /// Position within the per-device nested inode range.
+    pub(super) fn index(self) -> u64 {
+        match self {
+            Self::Capabilities => 0,
+            Self::Id => 1,
+        }
+    }
+}
+
+/// One attribute inside a nested input directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubAttr {
+    Ev,
+    Key,
+    Rel,
+    Abs,
+    Bustype,
+    Vendor,
+    Product,
+    Version,
+}
+
+static CAPABILITY_ATTRS: [SubAttr; 4] = [SubAttr::Ev, SubAttr::Key, SubAttr::Rel, SubAttr::Abs];
+static ID_ATTRS: [SubAttr; 4] = [
+    SubAttr::Bustype,
+    SubAttr::Vendor,
+    SubAttr::Product,
+    SubAttr::Version,
+];
+
+impl SubAttr {
+    pub(super) fn list(subdir: Subdir) -> &'static [Self] {
+        match subdir {
+            Subdir::Capabilities => &CAPABILITY_ATTRS,
+            Subdir::Id => &ID_ATTRS,
+        }
+    }
+
+    pub(super) fn from_name(subdir: Subdir, name: &str) -> Option<Self> {
+        Self::list(subdir)
+            .iter()
+            .copied()
+            .find(|attr| attr.name() == name)
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Ev => "ev",
+            Self::Key => "key",
+            Self::Rel => "rel",
+            Self::Abs => "abs",
+            Self::Bustype => "bustype",
+            Self::Vendor => "vendor",
+            Self::Product => "product",
+            Self::Version => "version",
+        }
+    }
+
+    /// Position inside the nested directory inode sub-range.
+    pub(super) fn index(self) -> u64 {
+        match self {
+            Self::Ev => 0,
+            Self::Key => 1,
+            Self::Rel => 2,
+            Self::Abs => 3,
+            Self::Bustype => 0,
+            Self::Vendor => 1,
+            Self::Product => 2,
+            Self::Version => 3,
+        }
+    }
+
+    pub(super) fn mode(self) -> Mode {
+        Mode::new(ATTR_MODE)
+    }
+
+    pub(super) fn file_type(self) -> FileType {
+        FileType::File
+    }
+
+    pub(super) fn content(self, device: &Device) -> Option<Vec<u8>> {
+        let DeviceKind::Input { meta, .. } = device.kind else {
+            return None;
+        };
+        let bytes = match self {
+            Self::Ev => format!("{:x}\n", meta.ev_bits).into_bytes(),
+            Self::Key => format_bitmap(&meta.key_bits),
+            Self::Rel => format!("{:x}\n", meta.rel_bits).into_bytes(),
+            Self::Abs => format!("{:x}\n", meta.abs_bits).into_bytes(),
+            Self::Bustype => format!("{:04x}\n", meta.bustype).into_bytes(),
+            Self::Vendor => format!("{:04x}\n", meta.vendor).into_bytes(),
+            Self::Product => format!("{:04x}\n", meta.product).into_bytes(),
+            Self::Version => format!("{:04x}\n", meta.version).into_bytes(),
+        };
+        Some(bytes)
+    }
+}
+
+/// One attribute of the synthetic parent (`device/`) directory of a DRM node.
+///
+/// libdrm resolves `/sys/dev/char/<major>:<minor>/device` and inspects the
+/// `subsystem` link basename to classify the bus. A `virtio` basename selects
+/// `DRM_BUS_VIRTIO`, after which PCI identity files are parsed for the
+/// device's bus/device/vendor information.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParentAttr {
+    Subsystem,
+    Uevent,
+    Vendor,
+    Device,
+    Revision,
+    SubsystemVendor,
+    SubsystemDevice,
+}
+
+static PARENT_ATTRS: [ParentAttr; 7] = [
+    ParentAttr::Subsystem,
+    ParentAttr::Uevent,
+    ParentAttr::Vendor,
+    ParentAttr::Device,
+    ParentAttr::Revision,
+    ParentAttr::SubsystemVendor,
+    ParentAttr::SubsystemDevice,
+];
+
+impl ParentAttr {
+    pub(super) const ALL: &'static [Self] = &PARENT_ATTRS;
+
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|attr| attr.name() == name)
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Subsystem => "subsystem",
+            Self::Uevent => "uevent",
+            Self::Vendor => "vendor",
+            Self::Device => "device",
+            Self::Revision => "revision",
+            Self::SubsystemVendor => "subsystem_vendor",
+            Self::SubsystemDevice => "subsystem_device",
+        }
+    }
+
+    /// Position inside the parent device inode range.
+    pub(super) fn index(self) -> u64 {
+        match self {
+            Self::Subsystem => 0,
+            Self::Uevent => 1,
+            Self::Vendor => 2,
+            Self::Device => 3,
+            Self::Revision => 4,
+            Self::SubsystemVendor => 5,
+            Self::SubsystemDevice => 6,
+        }
+    }
+
+    pub(super) fn mode(self) -> Mode {
+        match self {
+            Self::Subsystem => Mode::new(LINK_MODE),
+            _ => Mode::new(ATTR_MODE),
+        }
+    }
+
+    pub(super) fn file_type(self) -> FileType {
+        match self {
+            Self::Subsystem => FileType::Symlink,
+            _ => FileType::File,
+        }
+    }
+
+    /// Attribute bytes or symlink payload. The parent is fixed as virtio-pci
+    /// slot `0000:00:01.0` with virtio's PCI IDs (`1af4:1050`, subsystem
+    /// `1af4:0001`, revision 1). The relative `subsystem` target resolves to
+    /// `/sys/bus/virtio` when sysfs is mounted at `/sys` and also works when
+    /// sysfs itself is the walk root.
+    pub(super) fn content(self) -> &'static [u8] {
+        match self {
+            Self::Subsystem => b"../../../../../bus/virtio",
+            Self::Uevent => b"PCI_SLOT_NAME=0000:00:01.0\n",
+            Self::Vendor => b"0x1af4\n",
+            Self::Device => b"0x1050\n",
+            Self::Revision => b"0x01\n",
+            Self::SubsystemVendor => b"0x1af4\n",
+            Self::SubsystemDevice => b"0x0001\n",
+        }
+    }
+}
+
+/// Format a key bitmap the way Linux `input_print_bitmap` does: 64-bit words
+/// from the highest to the lowest, space-separated, newline terminated.
+fn format_bitmap(words: &[u64; INPUT_KEY_WORDS]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut first = true;
+    for word in words.iter().rev() {
+        if !first {
+            out.push(b' ');
+        }
+        first = false;
+        out.extend_from_slice(format!("{word:x}").as_bytes());
+    }
+    out.push(b'\n');
+    out
 }
 
 /// Hotplug-style `KEY=VALUE` lines for one device, newline terminated.
@@ -189,10 +495,17 @@ fn uevent(device: &Device) -> Vec<u8> {
             minor,
             devname,
             label,
+            ..
         } => format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={devname}\nNAME=\"{label}\"\n")
             .into_bytes(),
         DeviceKind::Tpm { major, minor, .. } => {
             format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={}\n", device.name).into_bytes()
         }
+        DeviceKind::Drm {
+            major,
+            minor,
+            devname,
+        } => format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={devname}\nDEVTYPE=drm_minor\n")
+            .into_bytes(),
     }
 }

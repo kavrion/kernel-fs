@@ -13,10 +13,11 @@ use super::*;
 use crate::vfs::{FileType, Vfs};
 
 /// TTY nodes replayed by `kernel/src/net/uevent.rs`, with their devfs numbers.
-const REPLAY_TTYS: [(&str, u32, u32); 5] = [
+const REPLAY_TTYS: [(&str, u32, u32); 6] = [
     ("console", 5, 1),
     ("ptmx", 5, 2),
     ("tty", 5, 0),
+    ("tty0", 4, 0),
     ("tty1", 4, 1),
     ("ttyS0", 4, 64),
 ];
@@ -87,6 +88,19 @@ fn replay_tty_devpaths_match_canonical_sysfs_nodes() {
         let subsystem = device.lookup("subsystem").expect("subsystem");
         assert_eq!(subsystem.file_type(), FileType::Symlink);
         assert_eq!(read_all(&subsystem), b"/sys/class/tty");
+
+        if name == "tty0" {
+            assert_eq!(
+                read_all(&device.lookup("active").expect("tty0 active")),
+                b"tty1\n"
+            );
+        } else {
+            assert_eq!(
+                device.lookup("active").err(),
+                Some(KernelError::NotFound),
+                "{name} must not expose active"
+            );
+        }
 
         let class_path = format!("/sys/class/tty/{name}");
         let class_link = vfs.resolve_nofollow(&class_path).expect("class link");

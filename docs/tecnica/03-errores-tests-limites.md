@@ -32,11 +32,11 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
 | `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
 | `overlay::tests::*` | 39 | lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY` |
-| `sysfs::tests::*` + `sysfs::uevent::tests::*` + `sysfs::replay_tests::*` + `sysfs::tpm_tests::*` | 28 | clases tty/block/net/input/tpm, symlinks de clase y `/sys/dev/{char,block}`, atributos y los cinco tty del replay, `lo`/`eth0` en `net` (`ifindex`/`type`/`address` y `uevent` con `INTERFACE`/`IFINDEX`), `tpm0` (`10:224`, versión 2), escritura/validación de `uevent` y hook, evento canónico, `EROFS`, inodos únicos y VFS |
+| `sysfs::tests::*` + `sysfs::uevent::tests::*` + `sysfs::replay_tests::*` + `sysfs::tpm_tests::*` | 30 | clases tty/block/net/input/tpm/drm, symlinks de clase y `/sys/dev/{char,block}`, atributos y los cinco tty del replay, `lo`/`eth0` en `net` (`ifindex`/`type`/`address` y `uevent` con `INTERFACE`/`IFINDEX`), `tpm0` (`10:224`, versión 2), `card0`/`renderD128` con padre virtio `device/` (`subsystem` a `/sys/bus/virtio`, `uevent` `PCI_SLOT_NAME` y `vendor`/`device`/`revision`/`subsystem_*`), escritura/validación de `uevent` y hook, evento canónico, `EROFS`, inodos únicos y VFS |
 | `cgroup2::tests::*` + `tests/{attributes,memory,pids,tree,events,cpu}.rs` | 23 | inventario de atributos, `memory.*`/`pids.*`/`cpu.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, `cgroup.events`/`populated`/`frozen`/`Removed` con hook fuera de lock, orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` saturante y `CpuStatHook`, hooks de proceso y VFS |
 | `block::tests::*` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura reenviada y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
-| **Total** | **340** | |
+| **Total** | **343** | |
 
 ## 3. Limitaciones y próximos pasos
 

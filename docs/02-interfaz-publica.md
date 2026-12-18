@@ -173,11 +173,15 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `CpuTimes` en vivo para `cpu.stat`; `CONTROLLERS` es la lista publicada por
   `cgroup.controllers`.
 - `sysfs`: `SysFs` monta un árbol sintético con
-  `/sys/class/{tty,block,net,input,tpm}/<device>` como symlinks relativos a
-  `/sys/devices/virtual/<class>/<device>`, `/sys/dev/{char,block}/MAJ:MIN`,
-  `/sys/fs/cgroup` y los atributos `dev`/`uevent`/`subsystem` (más
-  `size`/`ifindex`/`type`/`address` según la clase y `tpm_version_major` en
-  `tpm`). La clase `net` publica `lo` (ifindex 1, `ARPHRD_LOOPBACK` 772,
+  `/sys/class/{tty,block,net,input,tpm,drm}/<device>` como symlinks relativos
+  a `/sys/devices/virtual/<class>/<device>`, `/sys/dev/{char,block}/MAJ:MIN`,
+  `/sys/fs/cgroup`, `/sys/bus/virtio` y los atributos
+  `dev`/`uevent`/`subsystem` (más `size`/`ifindex`/`type`/`address` según la
+  clase y `tpm_version_major` en `tpm`). La clase `drm` publica `card0` y
+  `renderD128` con un padre virtio `device/` (`subsystem` relativo a
+  `/sys/bus/virtio`, `uevent` con `PCI_SLOT_NAME=0000:00:01.0` y
+  `vendor`/`device`/`revision`/`subsystem_vendor`/`subsystem_device`) para
+  libdrm. La clase `net` publica `lo` (ifindex 1, `ARPHRD_LOOPBACK` 772,
   dirección `00:00:00:00:00:00`) y `eth0` (ifindex 2, `ARPHRD_ETHER` 1) con
   `uevent`, `subsystem`, `ifindex`, `type` y `address`; su `uevent` emite
   `INTERFACE=<nombre>\nIFINDEX=<n>\n`, y el snapshot

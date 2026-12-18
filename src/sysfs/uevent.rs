@@ -409,6 +409,15 @@ mod tests {
                 Some(13),
                 Some(64),
             ),
+            (
+                "devices/virtual/input/event1/uevent",
+                "add",
+                "/devices/virtual/input/event1",
+                "input",
+                "input/event1",
+                Some(13),
+                Some(65),
+            ),
         ] {
             let node = lookup(&root, path);
             set_uevent_hook(capture);

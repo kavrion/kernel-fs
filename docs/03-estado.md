@@ -5,7 +5,7 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
   política `cache_sharable`/`shared_writable`, VFS partido con permisos POSIX
   DAC, namespaces de montaje clonables, atributos/árboles de montaje y tmpfs
-  `mode=`/`size=`: implementados; la suite de host suma 340 tests (cgroup2 23).
+  `mode=`/`size=`: implementados; la suite de host suma 343 tests (cgroup2 23).
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -121,11 +121,14 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   redirect_dir ni workdir real. La implementación se reparte entre
   `overlay.rs`, `overlay/copy.rs`, `overlay/links.rs` y `overlay/xattr.rs`. El
   prefijo `.wh.` queda reservado en upper.
-- sysfs: árbol sintético con `/sys/class/{tty,block,net,input,tpm}/<device>`
+- sysfs: árbol sintético con `/sys/class/{tty,block,net,input,tpm,drm}/<device>`
   como symlinks relativos a `/sys/devices/virtual/<class>/<device>` y el mapa
   inverso `/sys/dev/{char,block}/MAJ:MIN`. Cada dispositivo publica `dev`,
   `uevent` y `subsystem` (más `size`/`ifindex`/`type`/`address` según la clase);
-  `tpm0` añade `tpm_version_major=2` y `dev=10:224`; `size` de bloque queda
+  `tpm0` añade `tpm_version_major=2` y `dev=10:224`; `card0`/`renderD128`
+  publican un directorio padre virtio `device/` (`subsystem` a
+  `/sys/bus/virtio`, `uevent` `PCI_SLOT_NAME=0000:00:01.0` y atributos PCI
+  `0x1af4`/`0x1050`/revisión `0x01`) para libdrm; `size` de bloque queda
   visible también a través del symlink de clase. `uevent` es `0644`: valida
   acciones/UUID/argumentos, acepta `truncate` y llama al hook
   `set_uevent_hook` con `Uevent { action, devpath, subsystem, devname, major,
