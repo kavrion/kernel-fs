@@ -1,7 +1,8 @@
 //! Fixed lab inventories and the live block-device snapshot.
 //!
-//! The device model is intentionally small. `tty`, `net`, `input` and `tpm`
-//! publish fixed lab entries; `block` merges the fixed inventory below with the names
+//! The device model is intentionally small. `tty` and `tpm` publish fixed lab
+//! entries; `net` and `input` query the live registration hooks with a fixed
+//! lab fallback; `block` merges the fixed inventory below with the names
 //! registered in [`crate::devfs`]. When a name is registered, its `major`/
 //! `minor` pair and size come from the registry so `/sys` and `/dev` agree.
 //! Unregistered lab names keep stable fallback values so udev can resolve the
@@ -13,7 +14,11 @@
 //! exercised deterministically; the live lookup is a thin delegation.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use super::input;
+use super::net;
 
 #[cfg(not(test))]
 use crate::block::SECTOR_SIZE;
@@ -60,125 +65,6 @@ const TTY_DEVICES: [LabTty; 6] = [
         name: "ttyS0",
         major: 4,
         minor: 64,
-    },
-];
-
-/// One network interface of the lab model.
-struct LabNet {
-    name: &'static str,
-    ifindex: u32,
-    arp_type: u32,
-    address: &'static str,
-}
-
-/// Loopback and Ethernet interfaces without a `major:minor` pair.
-const NET_DEVICES: [LabNet; 2] = [
-    LabNet {
-        name: "eth0",
-        ifindex: 2,
-        arp_type: 1,
-        address: "00:00:00:00:00:00",
-    },
-    LabNet {
-        name: "lo",
-        ifindex: 1,
-        arp_type: 772,
-        address: "00:00:00:00:00:00",
-    },
-];
-
-/// Number of 64-bit words in the key-capability bitmap (`KEY_CNT = 0x300`).
-pub(super) const INPUT_KEY_WORDS: usize = 12;
-
-/// Sysfs capability and identity metadata for one input device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct InputMeta {
-    pub(super) ev_bits: u64,
-    pub(super) key_bits: [u64; INPUT_KEY_WORDS],
-    pub(super) rel_bits: u64,
-    pub(super) abs_bits: u64,
-    pub(super) prop_bits: u64,
-    pub(super) bustype: u16,
-    pub(super) vendor: u16,
-    pub(super) product: u16,
-    pub(super) version: u16,
-    pub(super) phys: &'static str,
-    pub(super) uniq: &'static str,
-}
-
-/// One evdev node of the lab model.
-struct LabInput {
-    name: &'static str,
-    major: u32,
-    minor: u32,
-    devname: &'static str,
-    label: &'static str,
-    meta: InputMeta,
-}
-
-/// Keyboard keys: every classic PC key code in `1..=0x7f`.
-const KEYBOARD_KEY_BITS: [u64; INPUT_KEY_WORDS] = [
-    0xffff_ffff_ffff_fffe,
-    0xffff_ffff_ffff_ffff,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-];
-
-/// Pointer buttons: `BTN_LEFT`..`BTN_EXTRA` (`0x110..=0x114`, word 4 bits 16..20).
-const POINTER_KEY_BITS: [u64; INPUT_KEY_WORDS] = [0, 0, 0, 0, 0x001f_0000, 0, 0, 0, 0, 0, 0, 0];
-
-/// Evdev nodes published by the kernel input driver: `event0` (keyboard) and
-/// `event1` (pointer). The kernel selects the first keyboard and first pointer
-/// from the probed virtio-input functions; the lab sysfs catalog mirrors that
-/// layout so udev's `input_id` builtin classifies both nodes.
-const INPUT_DEVICES: [LabInput; 2] = [
-    LabInput {
-        name: "event0",
-        major: 13,
-        minor: 64,
-        devname: "input/event0",
-        label: "Kavrion input",
-        meta: InputMeta {
-            ev_bits: 0x0002_0013, // EV_SYN | EV_KEY | EV_MSC | EV_LED
-            key_bits: KEYBOARD_KEY_BITS,
-            rel_bits: 0,
-            abs_bits: 0,
-            prop_bits: 0,
-            bustype: 0x0006,
-            vendor: 0x0627,
-            product: 0x0001,
-            version: 0x0001,
-            phys: "virtio-input/0",
-            uniq: "",
-        },
-    },
-    LabInput {
-        name: "event1",
-        major: 13,
-        minor: 65,
-        devname: "input/event1",
-        label: "Kavrion pointer",
-        meta: InputMeta {
-            ev_bits: 0x0000_0007, // EV_SYN | EV_KEY | EV_REL
-            key_bits: POINTER_KEY_BITS,
-            rel_bits: 0x0000_0103, // REL_X | REL_Y | REL_WHEEL
-            abs_bits: 0,
-            prop_bits: 0x0000_0001, // INPUT_PROP_POINTER
-            bustype: 0x0006,
-            vendor: 0x0627,
-            product: 0x0002,
-            version: 0x0001,
-            phys: "virtio-input/1",
-            uniq: "",
-        },
     },
 ];
 
@@ -351,9 +237,19 @@ impl Class {
             Self::Tty => 64,
             Self::Block => 128,
             Self::Net => 640,
-            Self::Input => 704,
-            Self::Tpm => 768,
-            Self::Drm => 832,
+            Self::Input => 768,
+            Self::Tpm => 832,
+            Self::Drm => 848,
+        }
+    }
+
+    /// Inode stride between consecutive devices of the class. Network
+    /// interfaces publish more than seven attributes, so their slots reserve
+    /// sixteen inodes while the other classes keep eight.
+    pub(super) fn device_ino_stride(self) -> u64 {
+        match self {
+            Self::Net => 16,
+            _ => 8,
         }
     }
 
@@ -383,30 +279,8 @@ impl Class {
                 })
                 .collect(),
             Self::Block => block_devices(),
-            Self::Net => NET_DEVICES
-                .iter()
-                .map(|net| Device {
-                    name: String::from(net.name),
-                    kind: DeviceKind::Net {
-                        ifindex: net.ifindex,
-                        arp_type: net.arp_type,
-                        address: net.address,
-                    },
-                })
-                .collect(),
-            Self::Input => INPUT_DEVICES
-                .iter()
-                .map(|input| Device {
-                    name: String::from(input.name),
-                    kind: DeviceKind::Input {
-                        major: input.major,
-                        minor: input.minor,
-                        devname: input.devname,
-                        label: input.label,
-                        meta: input.meta,
-                    },
-                })
-                .collect(),
+            Self::Net => net::devices(),
+            Self::Input => input::devices(),
             Self::Tpm => TPM_DEVICES
                 .iter()
                 .map(|tpm| Device {
@@ -441,7 +315,7 @@ pub(super) struct Device {
 }
 
 /// Class-specific attributes of one device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DeviceKind {
     Tty {
         major: u32,
@@ -454,16 +328,13 @@ pub(super) enum DeviceKind {
         size_sectors: u64,
     },
     Net {
-        ifindex: u32,
-        arp_type: u32,
-        address: &'static str,
+        info: Arc<net::NetDeviceInfo>,
     },
     Input {
         major: u32,
         minor: u32,
-        devname: &'static str,
-        label: &'static str,
-        meta: InputMeta,
+        devname: String,
+        info: Arc<input::InputDeviceInfo>,
     },
     Tpm {
         major: u32,
@@ -481,7 +352,8 @@ impl Device {
     /// Value published as `DEVNAME` in the uevent payload and hook event.
     pub(super) fn devname(&self) -> &str {
         match &self.kind {
-            DeviceKind::Input { devname, .. } | DeviceKind::Drm { devname, .. } => devname,
+            DeviceKind::Input { devname, .. } => devname.as_str(),
+            DeviceKind::Drm { devname, .. } => devname,
             _ => self.name.as_str(),
         }
     }

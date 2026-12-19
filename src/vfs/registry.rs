@@ -325,6 +325,20 @@ impl Vfs {
         Ok((mount, normalized))
     }
 
+    /// Like [`Self::mount_snapshot`] but avoids re-normalizing paths that are
+    /// already canonical absolute paths.
+    pub fn mount_snapshot_absolute(&self, path: &str) -> KernelResult<(MountPoint, String)> {
+        if !path::is_normalized_absolute(path) {
+            return self.mount_snapshot(path);
+        }
+        let mount = self
+            .namespace
+            .covering_mount(path)
+            .ok_or(KernelError::NotFound)?
+            .clone();
+        Ok((mount, String::from(path)))
+    }
+
     /// Open `path` with the given flags, enforcing the mount's `ro` flag.
     ///
     /// Uses root credentials, matching the historical no-credential path.

@@ -42,6 +42,10 @@ pub fn normalize(path: &str) -> KernelResult<String> {
         return Err(KernelError::InvalidArgument);
     }
 
+    if path.starts_with('/') && is_simple_absolute(path) {
+        return Ok(String::from(path));
+    }
+
     let absolute = is_absolute(path);
     let mut parts: Vec<&str> = Vec::new();
 
@@ -85,6 +89,52 @@ pub fn normalize(path: &str) -> KernelResult<String> {
         out.push('.');
     }
     Ok(out)
+}
+
+/// True when `path` is already the canonical form of an absolute path.
+///
+/// Public wrapper used by callers that keep normalized paths between syscall
+/// layers so they can skip a second normalization pass.
+pub fn is_normalized_absolute(path: &str) -> bool {
+    path.starts_with('/') && is_simple_absolute(path)
+}
+
+/// True when `path` is already the canonical form of an absolute path.
+///
+/// Rejects empty components, trailing slashes, `.`/`..`, over-long names and
+/// excessive depth so the caller can return it without allocating the
+/// component vector and output buffer used by the general normalizer.
+fn is_simple_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.first() != Some(&b'/') || bytes.len() > MAX_PATH_LEN || bytes.contains(&0) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut start = 1usize;
+    let mut index = 1usize;
+    while index <= bytes.len() {
+        let at_end = index == bytes.len();
+        if at_end || bytes[index] == b'/' {
+            let length = index - start;
+            if length == 0 {
+                if !at_end || index > 1 {
+                    return false;
+                }
+            } else {
+                let component = &path[start..index];
+                if component == "." || component == ".." || length > MAX_NAME_LEN {
+                    return false;
+                }
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return false;
+                }
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    true
 }
 
 /// Resolve a possibly relative path against an absolute `cwd`.
@@ -223,6 +273,34 @@ mod tests {
             normalize(&format!("/{}", "a/".repeat(MAX_DEPTH + 1))).unwrap_err(),
             KernelError::Abi(Errno::ELOOP)
         );
+    }
+
+    #[test]
+    fn simple_absolute_fast_path_matches_normalizer() {
+        assert_eq!(
+            normalize("/usr/lib/libc.so.6").unwrap(),
+            "/usr/lib/libc.so.6"
+        );
+        assert!(is_normalized_absolute("/usr/lib/libc.so.6"));
+        assert!(is_normalized_absolute("/"));
+        for path in [
+            "",
+            "relative",
+            "//double",
+            "/trailing/",
+            "/dot/./x",
+            "/dot/../x",
+            "/a\0b",
+        ] {
+            assert!(
+                !is_normalized_absolute(path),
+                "unexpected fast path for {path:?}"
+            );
+        }
+        let long = alloc::format!("/{}", "a".repeat(MAX_NAME_LEN + 1));
+        assert!(!is_normalized_absolute(&long));
+        let deep = alloc::format!("/{}", "a/".repeat(MAX_DEPTH + 1));
+        assert!(!is_normalized_absolute(&deep));
     }
 
     #[test]

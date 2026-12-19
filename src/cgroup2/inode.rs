@@ -15,7 +15,7 @@ use crate::vfs::{DirEntry, FileSystem, FileType, Inode, InodeRef, S_IFDIR, S_IFR
 
 use super::attr::Attr;
 use super::hooks::{
-    CgroupEventKind, CpuTimes, PendingEvent, cpu_stat_from_hook, current_pid, emit_events,
+    CgroupEventKind, CpuTimes, PendingEvent, cpu_stat_from_hook, emit_events, pid_exists,
 };
 use super::state::{DirNode, Inner, dir_ino, format_cpu_stat};
 
@@ -23,9 +23,11 @@ use super::state::{DirNode, Inner, dir_ino, format_cpu_stat};
 const ATTR_INO_BASE: u64 = 1 << 20;
 /// Inode numbers reserved per cgroup directory for its attributes.
 const ATTR_INO_STRIDE: u64 = 32;
-/// Directory mode: owner/group/other read and execute.
+/// Directory mode used by the tests as the default permissions.
+#[cfg(test)]
 pub(crate) const DIR_MODE: u32 = S_IFDIR | 0o755;
-/// Attribute file mode: owner write, everyone read.
+/// Attribute file mode used by the tests as the default permissions.
+#[cfg(test)]
 pub(crate) const FILE_MODE: u32 = S_IFREG | 0o644;
 
 fn attr_ino(index: usize, attr: Attr) -> u64 {
@@ -227,7 +229,18 @@ impl Inode for CgroupDir {
     }
 
     fn mode(&self) -> Mode {
-        Mode::new(DIR_MODE)
+        let state = self.inner.state.lock();
+        Mode::new(S_IFDIR | state.dir_meta(self.index).perms)
+    }
+
+    fn uid(&self) -> u32 {
+        let state = self.inner.state.lock();
+        state.dir_meta(self.index).uid
+    }
+
+    fn gid(&self) -> u32 {
+        let state = self.inner.state.lock();
+        state.dir_meta(self.index).gid
     }
 
     fn size(&self) -> u64 {
@@ -283,7 +296,7 @@ impl Inode for CgroupDir {
         Ok(entries)
     }
 
-    fn mkdir(&self, name: &str, _mode: Mode) -> KernelResult<InodeRef> {
+    fn mkdir(&self, name: &str, mode: Mode) -> KernelResult<InodeRef> {
         if !valid_name(name) {
             return Err(KernelError::InvalidArgument);
         }
@@ -296,9 +309,11 @@ impl Inode for CgroupDir {
             return Err(KernelError::AlreadyExists);
         }
         let index = state.nodes.len();
-        state
-            .nodes
-            .push(Some(DirNode::new(String::from(name), self.index)));
+        state.nodes.push(Some(DirNode::new(
+            String::from(name),
+            self.index,
+            mode.get() & 0o7777,
+        )));
         if let Some(node) = state.nodes.get_mut(self.index).and_then(Option::as_mut) {
             node.children.push(index);
         }
@@ -382,17 +397,14 @@ impl Inode for CgroupDir {
         Err(KernelError::Abi(Errno::EROFS))
     }
 
-    fn set_mode(&self, _mode: Mode) -> KernelResult<()> {
-        // systemd normalizes the mode of the cgroup root and its slices after
-        // creating them; cgroupfs accepts the call even though the synthetic
-        // tree does not store per-directory modes.
-        Ok(())
+    fn set_mode(&self, mode: Mode) -> KernelResult<()> {
+        let mut state = self.inner.state.lock();
+        state.set_dir_mode(self.index, mode.get())
     }
 
-    fn set_owner(&self, _uid: u32, _gid: u32) -> KernelResult<()> {
-        // Same for ownership: every node is owned by 0:0, but the delegation
-        // path expects chown(2) to succeed.
-        Ok(())
+    fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
+        let mut state = self.inner.state.lock();
+        state.set_dir_owner(self.index, uid, gid)
     }
 
     fn set_times(&self, _atime: Option<Timespec>, _mtime: Option<Timespec>) -> KernelResult<()> {
@@ -412,22 +424,36 @@ struct CgroupAttr {
 }
 
 impl CgroupAttr {
-    fn current_pid(&self) -> u64 {
-        match self.attr {
-            Attr::Procs | Attr::Threads => current_pid(),
-            _ => 0,
-        }
-    }
-
     /// Build the current attribute payload.
     ///
-    /// `cpu.stat` resolves the optional kernel provider without holding the
-    /// tree lock, so the hook may read the hierarchy or call back into it.
+    /// `cgroup.procs` and `cgroup.threads` list the PIDs recorded in this
+    /// node, filtering entries whose process already exited. `cpu.stat`
+    /// resolves the optional kernel provider without holding the tree lock,
+    /// so the hook may read the hierarchy or call back into it.
     fn content(&self) -> Vec<u8> {
+        if matches!(self.attr, Attr::Procs | Attr::Threads) {
+            let recorded = {
+                let state = self.inner.state.lock();
+                let Ok(node) = state.node(self.dir) else {
+                    return Vec::new();
+                };
+                if self.attr == Attr::Procs {
+                    node.limits.pids.clone()
+                } else {
+                    node.limits.threads.clone()
+                }
+            };
+            let mut text = String::new();
+            for pid in recorded {
+                if pid_exists(pid) {
+                    text.push_str(&alloc::format!("{pid}\n"));
+                }
+            }
+            return text.into_bytes();
+        }
         if self.attr != Attr::CpuStat {
-            let pid = self.current_pid();
             let state = self.inner.state.lock();
-            return self.attr.content(&state, self.dir, pid);
+            return self.attr.content(&state, self.dir);
         }
         let (path, stored) = {
             let state = self.inner.state.lock();
@@ -450,7 +476,18 @@ impl Inode for CgroupAttr {
     }
 
     fn mode(&self) -> Mode {
-        Mode::new(FILE_MODE)
+        let state = self.inner.state.lock();
+        Mode::new(S_IFREG | state.attr_meta(self.dir, self.attr.index() as usize).perms)
+    }
+
+    fn uid(&self) -> u32 {
+        let state = self.inner.state.lock();
+        state.attr_meta(self.dir, self.attr.index() as usize).uid
+    }
+
+    fn gid(&self) -> u32 {
+        let state = self.inner.state.lock();
+        state.attr_meta(self.dir, self.attr.index() as usize).gid
     }
 
     fn size(&self) -> u64 {
@@ -501,12 +538,14 @@ impl Inode for CgroupAttr {
         Err(KernelError::Abi(Errno::ENOTDIR))
     }
 
-    fn set_mode(&self, _mode: Mode) -> KernelResult<()> {
-        Ok(())
+    fn set_mode(&self, mode: Mode) -> KernelResult<()> {
+        let mut state = self.inner.state.lock();
+        state.set_attr_mode(self.dir, self.attr.index() as usize, mode.get())
     }
 
-    fn set_owner(&self, _uid: u32, _gid: u32) -> KernelResult<()> {
-        Ok(())
+    fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
+        let mut state = self.inner.state.lock();
+        state.set_attr_owner(self.dir, self.attr.index() as usize, uid, gid)
     }
 
     fn set_times(&self, _atime: Option<Timespec>, _mtime: Option<Timespec>) -> KernelResult<()> {

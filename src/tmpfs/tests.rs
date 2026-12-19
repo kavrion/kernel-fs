@@ -240,6 +240,32 @@ fn directory_lookup_and_readdir() {
 }
 
 #[test]
+fn readdir_cached_reuses_snapshot_until_namespace_mutation() {
+    let (_fs, root) = fresh();
+    root.create("a", Mode::new(0o644)).unwrap();
+    let first = root.readdir_cached().unwrap();
+    let second = root.readdir_cached().unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(first.iter().any(|entry| entry.name == "a"));
+
+    let child = root.lookup("a").unwrap();
+    child.write(0, b"data").unwrap();
+    let third = root.readdir_cached().unwrap();
+    assert!(Arc::ptr_eq(&first, &third));
+
+    root.create("b", Mode::new(0o644)).unwrap();
+    let after_create = root.readdir_cached().unwrap();
+    assert!(!Arc::ptr_eq(&first, &after_create));
+    assert!(after_create.iter().any(|entry| entry.name == "b"));
+    assert!(!first.iter().any(|entry| entry.name == "b"));
+
+    root.unlink("a").unwrap();
+    let after_unlink = root.readdir_cached().unwrap();
+    assert!(!after_unlink.iter().any(|entry| entry.name == "a"));
+    assert!(after_unlink.iter().any(|entry| entry.name == "b"));
+}
+
+#[test]
 fn directory_errors() {
     let (_fs, root) = fresh();
     let file = root.create("f", Mode::new(0o644)).unwrap();
@@ -519,4 +545,93 @@ fn xattr_limits() {
         .set_xattr("user.big", b"tiny", xattr::REPLACE)
         .unwrap();
     values.set_xattr("user.extra", b"x", 0).unwrap();
+}
+
+#[test]
+fn wall_clock_helper_advances_with_uptime_and_clamps_epoch() {
+    use super::node::wall_clock_timespec;
+    assert_eq!(
+        wall_clock_timespec(1_700_000_000, 0),
+        kernel_abi::structs::Timespec::new(1_700_000_000, 0)
+    );
+    assert_eq!(
+        wall_clock_timespec(1_700_000_000, 1_250_000_000),
+        kernel_abi::structs::Timespec::new(1_700_000_001, 250_000_000)
+    );
+    assert_eq!(
+        wall_clock_timespec(1_700_000_000, 5_999_999_999),
+        kernel_abi::structs::Timespec::new(1_700_000_005, 999_999_999)
+    );
+    assert_eq!(
+        wall_clock_timespec(-10, 2_500_000_000),
+        kernel_abi::structs::Timespec::new(0, 500_000_000)
+    );
+}
+
+#[test]
+fn timestamps_track_creation_writes_truncates_and_set_times() {
+    use kernel_abi::structs::Timespec;
+    let original_epoch = kernel_core::time::realtime_epoch();
+    kernel_core::time::set_realtime_epoch(1_700_000_000);
+    let (_fs, root) = fresh();
+
+    let file = root.create("stamped", Mode::new(0o644)).unwrap();
+    let created = file.mtime();
+    assert!(created.tv_sec >= 1_700_000_000);
+    assert_eq!(file.atime(), created);
+    assert_eq!(file.ctime(), created);
+    assert!(root.mtime().tv_sec >= 1_700_000_000);
+
+    kernel_core::time::set_realtime_epoch(1_700_000_100);
+    file.write(0, b"hello").unwrap();
+    let written = file.mtime();
+    assert_eq!(written.tv_sec, 1_700_000_100);
+    assert_eq!(file.ctime(), written);
+    // Explicit timestamps are stored and ctime follows the wall clock.
+    let explicit = Timespec::new(1_500_000_000, 123);
+    file.set_times(Some(explicit), Some(explicit)).unwrap();
+    assert_eq!(file.atime(), explicit);
+    assert_eq!(file.mtime(), explicit);
+    assert_eq!(file.ctime().tv_sec, 1_700_000_100);
+
+    kernel_core::time::set_realtime_epoch(1_700_000_200);
+    file.truncate(2).unwrap();
+    assert_eq!(file.mtime().tv_sec, 1_700_000_200);
+    assert_eq!(file.ctime().tv_sec, 1_700_000_200);
+    assert_eq!(file.atime(), explicit);
+
+    // Namespace mutations refresh the parent directory timestamps too.
+    let dir = root.mkdir("sub", Mode::new(0o755)).unwrap();
+    assert_eq!(dir.mtime().tv_sec, 1_700_000_200);
+    kernel_core::time::set_realtime_epoch(1_700_000_300);
+    root.unlink("stamped").unwrap();
+    assert_eq!(root.mtime().tv_sec, 1_700_000_300);
+
+    kernel_core::time::set_realtime_epoch(original_epoch.max(0) as u64);
+}
+
+#[test]
+fn truncate_to_max_size_stays_sparse() {
+    let (fs, root) = fresh();
+    let file = root.create("ring", Mode::new(0o600)).unwrap();
+    file.truncate(TMPFS_MAX_FILE_SIZE).unwrap();
+    assert_eq!(file.size(), TMPFS_MAX_FILE_SIZE);
+    assert_eq!(fs.used_bytes(), TMPFS_MAX_FILE_SIZE);
+
+    let mut tail = [0xffu8; 16];
+    assert_eq!(file.read(TMPFS_MAX_FILE_SIZE - 16, &mut tail).unwrap(), 16);
+    assert!(tail.iter().all(|byte| *byte == 0));
+
+    file.write(0, b"header").unwrap();
+    let mut head = [0u8; 6];
+    assert_eq!(file.read(0, &mut head).unwrap(), 6);
+    assert_eq!(&head, b"header");
+
+    // Shrinking releases the logical accounting and keeps the written prefix.
+    file.truncate(8).unwrap();
+    assert_eq!(file.size(), 8);
+    assert_eq!(fs.used_bytes(), 8);
+    let mut small = [0xffu8; 8];
+    assert_eq!(file.read(0, &mut small).unwrap(), 8);
+    assert_eq!(&small, b"header\0\0");
 }

@@ -26,6 +26,10 @@ const SYSCTL_FILE_MODE: u32 = S_IFREG | 0o444;
 const SYSCTL_WRITE_MODE: u32 = S_IFREG | 0o644;
 const HOSTNAME_MAX: usize = 64;
 const DEFAULT_HOSTNAME: &[u8] = b"kavrion";
+/// Largest GID accepted by `net.ipv4.ping_group_range` (positive `gid_t`).
+const PING_GROUP_RANGE_MAX: u32 = 0x7fff_ffff;
+/// Fallback `net.ipv4.ping_group_range` used without a registered backend.
+const DEFAULT_PING_GROUP_RANGE: (u32, u32) = (0, PING_GROUP_RANGE_MAX);
 
 struct Hostname {
     bytes: [u8; HOSTNAME_MAX],
@@ -80,6 +84,8 @@ impl DomainName {
 }
 
 static DOMAINNAME: SpinLock<DomainName> = SpinLock::new(DomainName::new());
+/// Local `net.ipv4.ping_group_range` used when no backend is registered.
+static PING_GROUP_RANGE: SpinLock<(u32, u32)> = SpinLock::new(DEFAULT_PING_GROUP_RANGE);
 
 /// Files under `/proc/sys`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +99,7 @@ pub(super) enum SysFile {
     BootId,
     FileMax,
     NrOpen,
+    PingGroupRange,
 }
 
 impl SysFile {
@@ -107,13 +114,14 @@ impl SysFile {
             Self::BootId => 6,
             Self::FileMax => 7,
             Self::NrOpen => 8,
+            Self::PingGroupRange => 10,
         }
     }
 
     fn writable(self) -> bool {
         matches!(
             self,
-            Self::Hostname | Self::Domainname | Self::FileMax | Self::NrOpen
+            Self::Hostname | Self::Domainname | Self::FileMax | Self::NrOpen | Self::PingGroupRange
         )
     }
 
@@ -152,6 +160,12 @@ impl SysFile {
             Self::BootId => b"00000000-0000-4000-8000-000000000001\n".to_vec(),
             Self::FileMax => b"9223372036854775807\n".to_vec(),
             Self::NrOpen => b"1048576\n".to_vec(),
+            Self::PingGroupRange => {
+                let (low, high) = super::backend()
+                    .and_then(|backend| backend.ping_group_range())
+                    .unwrap_or_else(|| *PING_GROUP_RANGE.lock());
+                format!("{low} {high}\n").into_bytes()
+            }
         }
     }
 
@@ -207,9 +221,49 @@ impl SysFile {
                 }
                 Ok(data.len())
             }
+            Self::PingGroupRange => {
+                let (low, high) = parse_ping_group_range(data)?;
+                if let Some(backend) = super::backend()
+                    && let Some(result) = backend.set_ping_group_range(low, high)
+                {
+                    result?;
+                    return Ok(data.len());
+                }
+                *PING_GROUP_RANGE.lock() = (low, high);
+                Ok(data.len())
+            }
             _ => Err(KernelError::Abi(Errno::EROFS)),
         }
     }
+}
+
+/// Parse `net.ipv4.ping_group_range` as two GIDs in `0..=0x7fffffff`.
+///
+/// Linux accepts whitespace-separated decimal integers and allows `low >
+/// high` to disable unprivileged ping sockets. Negative values, overflow,
+/// signs and any token other than the two integers are `EINVAL`.
+fn parse_ping_group_range(data: &[u8]) -> KernelResult<(u32, u32)> {
+    let text = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
+    let mut fields = text.split_ascii_whitespace();
+    let low = fields.next().ok_or(KernelError::InvalidArgument)?;
+    let high = fields.next().ok_or(KernelError::InvalidArgument)?;
+    if fields.next().is_some() {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok((parse_gid_token(low)?, parse_gid_token(high)?))
+}
+
+fn parse_gid_token(token: &str) -> KernelResult<u32> {
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let value = token
+        .parse::<u32>()
+        .map_err(|_| KernelError::InvalidArgument)?;
+    if value > PING_GROUP_RANGE_MAX {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(value)
 }
 
 /// Nodes of the `/proc/sys` tree.
@@ -219,6 +273,8 @@ pub(super) enum SysNode {
     Kernel,
     KernelRandom,
     Fs,
+    Net,
+    NetIpv4,
     File(SysFile),
 }
 
@@ -229,6 +285,8 @@ impl SysNode {
             Self::Kernel => 2,
             Self::KernelRandom => 3,
             Self::Fs => 4,
+            Self::Net => 5,
+            Self::NetIpv4 => 6,
             Self::File(file) => 16 + file.index(),
         };
         SYSCTL_INO_BASE.wrapping_add(offset)
@@ -237,13 +295,18 @@ impl SysNode {
     pub(super) fn is_dir(self) -> bool {
         matches!(
             self,
-            Self::Root | Self::Kernel | Self::KernelRandom | Self::Fs
+            Self::Root | Self::Kernel | Self::KernelRandom | Self::Fs | Self::Net | Self::NetIpv4
         )
     }
 
     pub(super) fn mode(self) -> Mode {
         match self {
-            Self::Root | Self::Kernel | Self::KernelRandom | Self::Fs => Mode::new(SYSCTL_DIR_MODE),
+            Self::Root
+            | Self::Kernel
+            | Self::KernelRandom
+            | Self::Fs
+            | Self::Net
+            | Self::NetIpv4 => Mode::new(SYSCTL_DIR_MODE),
             Self::File(file) if file.writable() => Mode::new(SYSCTL_WRITE_MODE),
             Self::File(_) => Mode::new(SYSCTL_FILE_MODE),
         }
@@ -261,6 +324,15 @@ impl SysNode {
         Ok(copy_out(&data, offset, buf))
     }
 
+    /// Whether this node is a writable control file.
+    ///
+    /// `echo value > /proc/sys/...` and `sysctl -w` open with `O_TRUNC`, so
+    /// the VFS asks writable control files to truncate to zero before the
+    /// actual write.
+    pub(super) fn writable(self) -> bool {
+        matches!(self, Self::File(file) if file.writable())
+    }
+
     pub(super) fn write(self, data: &[u8]) -> KernelResult<usize> {
         match self {
             Self::File(file) => file.write(data),
@@ -276,6 +348,7 @@ impl SysNode {
             Self::Root => match name {
                 "kernel" => Some(Self::Kernel),
                 "fs" => Some(Self::Fs),
+                "net" => Some(Self::Net),
                 _ => None,
             },
             Self::Kernel => match name {
@@ -297,13 +370,25 @@ impl SysNode {
                 "nr_open" => Some(Self::File(SysFile::NrOpen)),
                 _ => None,
             },
+            Self::Net => match name {
+                "ipv4" => Some(Self::NetIpv4),
+                _ => None,
+            },
+            Self::NetIpv4 => match name {
+                "ping_group_range" => Some(Self::File(SysFile::PingGroupRange)),
+                _ => None,
+            },
             Self::File(_) => None,
         }
     }
 
     pub(super) fn entries(self) -> KernelResult<Vec<DirEntry>> {
         let children: &[(&str, SysNode)] = match self {
-            Self::Root => &[("kernel", Self::Kernel), ("fs", Self::Fs)],
+            Self::Root => &[
+                ("fs", Self::Fs),
+                ("kernel", Self::Kernel),
+                ("net", Self::Net),
+            ],
             Self::Kernel => &[
                 ("cap_last_cap", Self::File(SysFile::CapLastCap)),
                 ("domainname", Self::File(SysFile::Domainname)),
@@ -318,6 +403,8 @@ impl SysNode {
                 ("file-max", Self::File(SysFile::FileMax)),
                 ("nr_open", Self::File(SysFile::NrOpen)),
             ],
+            Self::Net => &[("ipv4", Self::NetIpv4)],
+            Self::NetIpv4 => &[("ping_group_range", Self::File(SysFile::PingGroupRange))],
             Self::File(_) => return Err(KernelError::Abi(Errno::ENOTDIR)),
         };
         let mut entries = Vec::with_capacity(children.len() + 2);

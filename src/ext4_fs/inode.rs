@@ -4,7 +4,6 @@
 //! reads reuse the parsed `ext4_ro::Inode` and every handle of the same inode
 //! sees `write`/`truncate` updates to its extents, size and timestamps.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,7 +15,9 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::vfs::{CacheId, DirEntry, FileType, Inode, InodeRef, notify_modified};
-use ext4_ro::{CreateOptions, Ext4 as Ext4Reader, FileType as Ext4FileType, MAX_PATH_LEN};
+use ext4_ro::{
+    CreateOptions, Error as Ext4Error, Ext4 as Ext4Reader, FileType as Ext4FileType, MAX_PATH_LEN,
+};
 
 use super::dir_cache::{DirCache, DirLookup};
 use super::inode_cache::{self, InodeCache, InodeSlot};
@@ -73,11 +74,6 @@ impl Ext4Inode {
             file_type,
             slot,
         }
-    }
-
-    /// Build a VFS inode for a child created or looked up in this directory.
-    pub(super) fn child(&self, path: String, inode: &ext4_ro::Inode) -> InodeRef {
-        Arc::new(Self::from_inode(self.ctx.clone(), path, inode))
     }
 
     fn child_slot(&self, path: String, slot: Arc<InodeSlot>) -> InodeRef {
@@ -164,62 +160,94 @@ impl Inode for Ext4Inode {
         let path = child_path(&self.path, name);
         match self.ctx.dirs.lookup(self.ino, name) {
             Some(DirLookup::Hit(slot)) => return Ok(self.child_slot(path, slot)),
+            Some(DirLookup::Pending(ino)) => {
+                let inode = {
+                    let mut filesystem = self.ctx.state.lock();
+                    filesystem.inode(ino).map_err(map_error)?
+                };
+                let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
+                self.ctx.dirs.resolve(self.ino, name, Arc::clone(&slot));
+                return Ok(self.child_slot(path, slot));
+            }
             Some(DirLookup::Absent) => return Err(KernelError::NotFound),
             None => {}
         }
-        let parsed = {
+        // Cold or partial cache: resolve only the requested child instead of
+        // parsing every inode in the directory.
+        let result = {
             let mut filesystem = self.ctx.state.lock();
-            let entries = filesystem.readdir_inode(self.ino).map_err(map_error)?;
-            let mut parsed = Vec::new();
-            parsed
-                .try_reserve(entries.len())
-                .map_err(|_| KernelError::NoMemory)?;
-            for entry in entries {
-                let name = entry.name_str().map_err(|_| KernelError::Corrupted)?;
-                let inode = filesystem.inode(entry.inode).map_err(map_error)?;
-                parsed.push((String::from(name), inode));
-            }
-            parsed
+            filesystem.lookup(self.ino, name)
         };
-        let mut cached = BTreeMap::new();
-        for (name, inode) in parsed {
-            let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
-            cached.insert(name, slot);
-        }
-        let found = cached.get(name).cloned();
-        self.ctx.dirs.insert(self.ino, cached);
-        match found {
-            Some(slot) => Ok(self.child_slot(path, slot)),
-            None => Err(KernelError::NotFound),
+        match result {
+            Ok(inode) => {
+                let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
+                self.ctx
+                    .dirs
+                    .insert_partial_entry(self.ino, name, Arc::clone(&slot));
+                Ok(self.child_slot(path, slot))
+            }
+            Err(Ext4Error::NotFound) => {
+                // Complete the directory cache lazily so repeated negative
+                // lookups do not rescan the directory.
+                let _ = self.readdir_cached()?;
+                Err(KernelError::NotFound)
+            }
+            Err(error) => Err(map_error(error)),
         }
     }
 
     fn readdir(&self) -> KernelResult<Vec<DirEntry>> {
-        let entries = self
-            .ctx
-            .state
-            .lock()
-            .readdir(&self.path)
-            .map_err(map_error)?;
+        let entries = self.readdir_cached()?;
+        Ok(entries.as_ref().clone())
+    }
+
+    fn readdir_cached(&self) -> KernelResult<Arc<Vec<DirEntry>>> {
+        if let Some(listing) = self.ctx.dirs.listing(self.ino) {
+            return Ok(listing);
+        }
+        // Directory entries need at least 12 bytes each on disk; reserve an
+        // upper-bound estimate so each push only checks the fallback path.
+        let estimate = usize::try_from(self.slot.size() / 12 + 2)
+            .unwrap_or(0)
+            .min(65_536);
         let mut output = Vec::new();
         output
-            .try_reserve(entries.len())
+            .try_reserve(estimate)
             .map_err(|_| KernelError::NoMemory)?;
-        for entry in entries {
-            let name = entry.name_str().map_err(|_| KernelError::Corrupted)?;
-            output.push(DirEntry::new(
-                String::from(name),
-                Ino::new(u64::from(entry.inode)),
-                map_file_type(entry.file_type),
-            ));
+        {
+            let mut filesystem = self.ctx.state.lock();
+            filesystem
+                .for_each_entry_in(self.ino, |ino, file_type, name| {
+                    let mut bytes = Vec::new();
+                    bytes
+                        .try_reserve(name.len())
+                        .map_err(|_| Ext4Error::NoMemory)?;
+                    bytes.extend_from_slice(name);
+                    let name = String::from_utf8(bytes).map_err(|_| Ext4Error::Corrupted)?;
+                    if output.try_reserve(1).is_err() {
+                        return Err(Ext4Error::NoMemory);
+                    }
+                    output.push(DirEntry::new(
+                        name,
+                        Ino::new(u64::from(ino)),
+                        map_file_type(file_type),
+                    ));
+                    Ok(())
+                })
+                .map_err(map_error)?;
+            // Install the snapshot while the filesystem lock still excludes
+            // concurrent namespace mutations, so a stale listing cannot be
+            // stored after a create/unlink/rename.
+            let listing = Arc::new(output);
+            self.ctx.dirs.store_listing(self.ino, Arc::clone(&listing));
+            Ok(listing)
         }
-        Ok(output)
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
         let mut filesystem = self.ctx.state.lock();
         if self.file_type == FileType::Symlink {
-            let target = filesystem.readlink(&self.path).map_err(map_error)?;
+            let target = filesystem.readlink_ino(self.ino).map_err(map_error)?;
             return copy_range(&target, offset, buf);
         }
         let inode = self.slot.snapshot();
@@ -240,37 +268,10 @@ impl Inode for Ext4Inode {
         if !inode.is_regular() {
             return Err(KernelError::Abi(Errno::EISDIR));
         }
-        let old_size = inode.size;
-        let new_len = usize::try_from(old_size.max(end)).map_err(|_| KernelError::NoMemory)?;
-        let mut contents = Vec::new();
-        contents
-            .try_reserve_exact(new_len)
-            .map_err(|_| KernelError::NoMemory)?;
-        contents.resize(new_len, 0);
-        if old_size > 0 {
-            let old_len = usize::try_from(old_size).map_err(|_| KernelError::NoMemory)?;
-            let prefix = contents.get_mut(..old_len).ok_or(KernelError::Corrupted)?;
-            filesystem.read_at(&inode, 0, prefix).map_err(map_error)?;
-        }
-        let start = usize::try_from(offset).map_err(|_| KernelError::InvalidArgument)?;
-        let write_end = start
-            .checked_add(data.len())
-            .ok_or(KernelError::InvalidArgument)?;
-        contents
-            .get_mut(start..write_end)
-            .ok_or(KernelError::InvalidArgument)?
-            .copy_from_slice(data);
-        // The library only rewrites empty files, so reuse `set_len(0)` to
-        // release the old map before writing the spliced contents.
-        if old_size > 0 {
-            let cleared = filesystem
-                .set_len(self.ino, 0, time)
-                .map_err(map_write_error)?;
-            self.slot.update(&cleared);
-        }
         let updated = filesystem
-            .write_file_data(self.ino, &contents, time)
+            .write_file_at(self.ino, offset, data, time)
             .map_err(map_write_error)?;
+        let _ = end;
         self.slot.update(&updated);
         drop(filesystem);
         self.modified();
@@ -285,10 +286,13 @@ impl Inode for Ext4Inode {
             .ctx
             .state
             .lock()
-            .create_file(&path, &options)
+            .create_file_at(self.ino, name, &options)
             .map_err(map_write_error)?;
-        self.ctx.dirs.invalidate(self.ino);
-        Ok(self.child(path, &inode))
+        let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
+        self.ctx
+            .dirs
+            .insert_entry(self.ino, name, Arc::clone(&slot));
+        Ok(self.child_slot(path, slot))
     }
 
     fn mkdir(&self, name: &str, mode: Mode) -> KernelResult<InodeRef> {
@@ -299,36 +303,37 @@ impl Inode for Ext4Inode {
             .ctx
             .state
             .lock()
-            .mkdir(&path, &options)
+            .mkdir_at(self.ino, name, &options)
             .map_err(map_write_error)?;
-        self.ctx.dirs.invalidate(self.ino);
-        Ok(self.child(path, &inode))
+        let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
+        self.ctx
+            .dirs
+            .insert_entry(self.ino, name, Arc::clone(&slot));
+        Ok(self.child_slot(path, slot))
     }
 
     fn unlink(&self, name: &str) -> KernelResult<()> {
         self.require_writable()?;
-        let path = child_path(&self.path, name);
         let time = now_seconds();
         self.ctx
             .state
             .lock()
-            .unlink(&path, time)
+            .unlink_at(self.ino, name, time)
             .map_err(map_write_error)?;
-        self.ctx.dirs.invalidate(self.ino);
+        self.ctx.dirs.remove_entry(self.ino, name);
         self.modified();
         Ok(())
     }
 
     fn rmdir(&self, name: &str) -> KernelResult<()> {
         self.require_writable()?;
-        let path = child_path(&self.path, name);
         let time = now_seconds();
         self.ctx
             .state
             .lock()
-            .rmdir(&path, time)
+            .rmdir_at(self.ino, name, time)
             .map_err(map_write_error)?;
-        self.ctx.dirs.invalidate(self.ino);
+        self.ctx.dirs.remove_entry(self.ino, name);
         self.modified();
         Ok(())
     }
@@ -341,10 +346,13 @@ impl Inode for Ext4Inode {
             .ctx
             .state
             .lock()
-            .symlink(&path, target, &options)
+            .symlink_at(self.ino, name, target, &options)
             .map_err(map_write_error)?;
-        self.ctx.dirs.invalidate(self.ino);
-        Ok(self.child(path, &inode))
+        let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
+        self.ctx
+            .dirs
+            .insert_entry(self.ino, name, Arc::clone(&slot));
+        Ok(self.child_slot(path, slot))
     }
 
     fn hard_link(&self, name: &str, target: &InodeRef) -> KernelResult<()> {
@@ -352,18 +360,16 @@ impl Inode for Ext4Inode {
         if target.filesystem_id() != Some(self.ctx.fs_id) {
             return Err(KernelError::Abi(Errno::EXDEV));
         }
-        let existing = target
-            .relative_path()
-            .ok_or(KernelError::Abi(Errno::EXDEV))?;
-        let new_path = child_path(&self.path, name);
+        let target_ino =
+            u32::try_from(target.ino().get()).map_err(|_| KernelError::InvalidArgument)?;
         let time = now_seconds();
         let mut filesystem = self.ctx.state.lock();
         let updated = filesystem
-            .hardlink(existing, &new_path, time)
+            .hardlink_at(target_ino, self.ino, name, time)
             .map_err(map_write_error)?;
-        inode_cache::store(&self.ctx.inodes, &updated);
+        let slot = inode_cache::acquire(&self.ctx.inodes, &updated);
         drop(filesystem);
-        self.ctx.dirs.invalidate(self.ino);
+        self.ctx.dirs.insert_entry(self.ino, name, slot);
         self.modified();
         Ok(())
     }
@@ -373,21 +379,18 @@ impl Inode for Ext4Inode {
         if new_parent.filesystem_id() != Some(self.ctx.fs_id) {
             return Err(KernelError::Abi(Errno::EXDEV));
         }
-        let new_directory = new_parent
-            .relative_path()
-            .ok_or(KernelError::Abi(Errno::EXDEV))?;
-        let old_path = child_path(&self.path, old_name);
-        let new_path = child_path(new_directory, new_name);
+        let new_parent_ino =
+            u32::try_from(new_parent.ino().get()).map_err(|_| KernelError::Abi(Errno::EXDEV))?;
         let time = now_seconds();
         self.ctx
             .state
             .lock()
-            .rename(&old_path, &new_path, time)
+            .rename_at(self.ino, old_name, new_parent_ino, new_name, time)
             .map_err(map_write_error)?;
+        // A rename changes two names in one or two directories; drop both
+        // listings so lazy lookups rebuild them consistently.
         self.ctx.dirs.invalidate(self.ino);
-        if let Ok(parent_ino) = u32::try_from(new_parent.ino().get()) {
-            self.ctx.dirs.invalidate(parent_ino);
-        }
+        self.ctx.dirs.invalidate(new_parent_ino);
         self.modified();
         Ok(())
     }
@@ -424,10 +427,20 @@ impl Inode for Ext4Inode {
     }
 }
 
+/// Wall-clock Unix seconds from the boot epoch plus calibrated monotonic
+/// uptime, clamped to ext4's 32-bit timestamp range.
+pub(super) fn wall_clock_seconds(epoch: i64, monotonic_nanos: u64) -> u32 {
+    let monotonic_seconds = monotonic_nanos / 1_000_000_000;
+    let now = kernel_core::time::realtime_seconds(epoch, monotonic_seconds);
+    u32::try_from(now.max(0)).unwrap_or(u32::MAX)
+}
+
 /// Current wall-clock time truncated to ext4's second-resolution timestamps.
 fn now_seconds() -> u32 {
-    let epoch = kernel_core::time::realtime_epoch();
-    u32::try_from(epoch.max(0)).unwrap_or(u32::MAX)
+    wall_clock_seconds(
+        kernel_core::time::realtime_epoch(),
+        kernel_core::arch::monotonic_nanos(),
+    )
 }
 
 /// Build library creation options from a VFS mode.

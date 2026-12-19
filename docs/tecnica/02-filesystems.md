@@ -10,15 +10,20 @@ Cada nodo `TmpInode` guarda:
   asignar inodos hijos;
 - `SpinLock<FileMeta>` con `mode`, `uid`, `gid`, `nlink`, `atime`, `mtime` y
   `ctime`;
-- `SpinLock<NodeData>` con `File(Vec<u8>)`, `Dir(BTreeMap<String, ...>)`,
-  `Symlink(String)` o `Fifo`;
+- `SpinLock<NodeData>` con `File(TmpFile)` (longitud lógica más `Vec<u8>`
+  materializado solo hasta lo escrito), `Dir(BTreeMap<String, ...>)`,
+  `Symlink(String)`, `Fifo` o `Device`;
 - `SpinLock<BTreeMap<String, Arc<[u8]>>>` con los xattrs del inodo.
 
 Los locks son por nodo, no globales. `readdir` devuelve `.` y `..` seguidos de
 los hijos en orden determinista. Las escrituras dispersas rellenan con ceros y
-el tamaño máximo por fichero es 64 MiB (`EFBIG`). `write`/`truncate` usan
-`try_reserve` y devuelven `NoMemory` si falla la reserva; no hay `unwrap` en
-código de kernel. Una FIFO no tiene buffer en el inodo: `read`/`write`/`truncate`
+el tamaño máximo por fichero es 64 MiB (`EFBIG`). `truncate`/`fallocate` al
+crecer reservan solo la contabilidad lógica y no asignan heap hasta que se
+escribe: `TmpFile` mantiene `len` separado de `bytes`, `read` sintetiza ceros
+fuera de lo materializado y `write` llama a `materialize(end)` con
+`try_reserve` (fallo → `NoMemory`). Así un `ftruncate(fd, 64 MiB)` de un memfd
+(por ejemplo los anillos de PulseAudio) no consume 64 MiB de heap. No hay
+`unwrap` en código de kernel. Una FIFO no tiene buffer en el inodo: `read`/`write`/`truncate`
 directos devuelven `ENXIO`/`EINVAL` porque la E/S la resuelve la capa de
 descriptores del kernel.
 
@@ -30,7 +35,7 @@ separada por comas (tokens vacíos ignorados):
 - `mode=` acepta octal estricto (`0`–`7`, hasta `0o7777`; `0755`, `1777`);
   vacío, `mode` sin `=`, dígitos no octales, `0x…`, negativos o > `0o7777`
   devuelven `EINVAL`. Sin `mode=` la raíz usa `TMPFS_DEFAULT_ROOT_MODE =
-  0o755`; `root_permissions()` aplica el recorte `& 0o7777`.
+  0o1777` (como Linux: `0777 | S_ISVTX`, necesario para `/dev/shm`); `root_permissions()` aplica el recorte `& 0o7777`.
 - `size=` acepta dígitos decimales con sufijo binario opcional `K`/`M`/`G`
   (mayúscula o minúscula; `K=1024`, `M=1024²`, `G=1024³`) y sin sufijo bytes;
   vacío, negativos, sufijos desconocidos (`T`, `KB`), no dígitos o overflow
@@ -44,9 +49,10 @@ separada por comas (tokens vacíos ignorados):
   montar desde el VFS.
 
 La contabilidad (`TmpAccounting { used, limit }`) suma **solo los bytes vivos
-de ficheros regulares** (crecimientos por `write`/`truncate`/`fallocate`, menos
-shrink y datos liberados al morir el último `Arc` del inodo; hard links
-comparten el `Arc`). `write`/`truncate`/`fallocate` comprueban primero el tope
+de ficheros regulares** por su tamaño lógico (crecimientos por
+`write`/`truncate`/`fallocate`, menos shrink y datos liberados al morir el
+último `Arc` del inodo; hard links comparten el `Arc`), aunque el heap solo se
+materialice al escribir. `write`/`truncate`/`fallocate` comprueban primero el tope
 por fichero (`TMPFS_MAX_FILE_SIZE`, `EFBIG`) y después reservan el crecimiento;
 si el límite `size=` se supera devuelve `ENOSPC` y no cambia los datos. Un
 `size=0` rechaza cualquier crecimiento (`ENOSPC`) salvo escrituras de longitud
@@ -65,12 +71,17 @@ en la documentación de `kernel` (`tecnica/03-memoria-y-page-cache.md`).
 
 ### Metadatos y enlaces
 
-- **Metadatos**: `FileMeta::new` arranca con `uid = gid = 0`, `nlink = 1` y los
-  tres timestamps a cero. `metadata_for` los lee con los getters; `stat`/`statx`
-  los reportan. `set_mode` conserva los bits de tipo y recorta a `0o7777`;
-  `set_owner` fija uid/gid; `set_times` acepta `Option<Timespec>` y actualiza
-  `ctime` con el nuevo `mtime`. `write`/`truncate` **no** actualizan `mtime`
-  todavía.
+- **Metadatos**: `FileMeta::new` arranca con `uid = gid = 0`, `nlink = 1` y
+  `atime`/`mtime`/`ctime` tomados del reloj de pared de `kernel-core`
+  (`realtime_epoch` + `monotonic_nanos`, con segundos saturados a cero y
+  nanosegundos en `0..1e9`). `metadata_for` los lee con los getters;
+  `stat`/`statx` los reportan. `write` y `truncate` actualizan `mtime`/`ctime`;
+  `create`/`mkdir`/`mknod`/`symlink` crean el hijo con la hora actual y
+  refrescan `mtime`/`ctime` del padre; `unlink`/`rmdir`/`take_child`/`put_child`
+  refrescan el padre. `add_link`/`drop_link` y `set_mode`/`set_owner` mueven
+  `ctime`; `set_mode` conserva los bits de tipo y recorta a `0o7777`;
+  `set_owner` fija uid/gid; `set_times` acepta `Option<Timespec>`, guarda los
+  valores presentes y actualiza `ctime` con la hora actual si se pasó alguno.
 - **Symlinks**: `symlink(name, target)` valida el nombre y que el target no esté
   vacío, no tenga NUL y quepa en `MAX_PATH_LEN`; crea un nodo `S_IFLNK | 0777`
   cuyo `size()` es la longitud del target. `read` devuelve el payload y
@@ -137,13 +148,16 @@ ausente), `ERANGE` (nombre largo), `E2BIG` (valor grande) y `ENOSPC`
 validados, con contenido resuelto bajo demanda. El
 crate `kernel` registra un `ProcBackend` object-safe (`set_backend`) que
 suministra uptime, meminfo, mounts, ids de proceso, `ProcProcess` (estado,
-cmdline, maps, exe, fds), `self_pid`, `readlink` y, de forma opcional, los
-nombres UTS (`hostname`/`domainname` y sus setters `set_hostname`/
-`set_domainname` para `/proc/sys/kernel/*`). Los inodos dinámicos
-consultan el backend en `read`/`readdir`/`lookup`, mientras que
+cmdline, maps, exe, fds y los cinco conjuntos de capabilities del status),
+`self_pid`, `readlink` y, de forma opcional, los nombres UTS
+(`hostname`/`domainname` y sus setters `set_hostname`/`set_domainname` para
+`/proc/sys/kernel/*`) y el rango ping (`ping_group_range`/
+`set_ping_group_range` para `/proc/sys/net/ipv4/ping_group_range`). Los inodos
+dinámicos consultan el backend en `read`/`readdir`/`lookup`, mientras que
 `/proc/self` es un directorio alias resuelto al pid actual. Sin backend,
-`/proc/sys/kernel/{hostname,domainname}` conservan el buffer estático de
-fallback (`kavrion`/`(none)`). `/proc/version` usa
+`/proc/sys/kernel/{hostname,domainname}` y
+`/proc/sys/net/ipv4/ping_group_range` conservan el fallback estático
+(`kavrion`/`(none)` y `0 2147483647`). `/proc/version` usa
 `kernel_abi::identity::VERSION_LINE` (`Linux version 0.1.0-kavrion (Kavrion) #1
 Kavrion 0.1.0`) y `/proc/sys/kernel/{ostype,osrelease,version}` usan las
 constantes de identidad (`SYSNAME="Linux"`, `OS_RELEASE="0.1.0-kavrion"`,
@@ -152,7 +166,11 @@ constantes de identidad (`SYSNAME="Linux"`, `OS_RELEASE="0.1.0-kavrion"`,
 Archivos soportados: `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`,
 `mounts`, `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fd/N,fdinfo,fdinfo/N,
 ns/mnt,ns/uts,oom_score,oom_score_adj,loginuid,uid_map,limits}` y
-`/proc/self/...`. El directorio `/proc/<pid>/ns` se crea solo con backend y
+`/proc/self/...`. `/proc/<pid>/status` emite tras `Threads:` las líneas
+`CapInh:`, `CapPrm:`, `CapEff:`, `CapBnd:` y `CapAmb:` con 16 dígitos hex
+minúsculas (el backend las rellena desde las credenciales del PID, con root
+para el PID 1 sintético y ceros si no hay credenciales; nunca `u64::MAX`).
+El directorio `/proc/<pid>/ns` se crea solo con backend y
 solo lista `mnt` y `uts` si el PID existe; ambos nodos son symlinks
 (`S_IFLNK | 0o777`) visibles en `lookup`/`readdir` que `kernel` resuelve como
 enlaces mágicos `mnt:[id]`/`uts:[id]` en la resolución de paths y en `access`;
@@ -170,10 +188,19 @@ fd cerrado y el nivel de descriptores conserva `-EBADF`. Si no hay backend, se
 mantiene un árbol estático de fallback con el contenido anterior para no
 romper el boot ni los tests.
 
+`/proc/sys/net/ipv4/ping_group_range` es un fichero 0644 que lee y escribe
+`"<low> <high>\n"` con ambos GIDs en `0..=0x7fffffff`; `low > high` es válido y
+deniega todos los grupos sin `CAP_NET_RAW`. La escritura rechaza signos,
+negativos, overflow, tokens no numéricos o un número de campos distinto de dos
+con `EINVAL` y actualiza el rango efectivo mediante
+`ProcBackend::set_ping_group_range` (el backend del kernel delega en
+`kernel::net::icmp_socket`).
+
 Limitaciones: `MemTotal` es una cota inferior del allocator, `PageTables` y
-`Buffers` quedan a 0, `starttime` es 0, un hijo sin `execve` muestra cmdline
-vacía, `fd/N` de fichero usa `file:[N]` y `mounts` usa el nombre del driver como
-source. `fdinfo` de pipes, sockets y pidfds reporta el `mnt_id` del montaje
+`Buffers` quedan a 0, `starttime` es 0, `fd/N` de fichero usa `file:[N]` y
+`mounts` usa el nombre del driver como source. El backend del kernel hereda
+cmdline/exe del padre en `fork`/`clone` antes del `execve` y poda entradas de
+PIDs muertos de su tabla de comandos (256 slots). `fdinfo` de pipes, sockets y pidfds reporta el `mnt_id` del montaje
 raíz porque esos objetos no tienen ruta montada propia; los ficheros usan la
 ruta guardada al abrir, que puede quedar obsoleta tras un rename o un cambio de
 montaje. El `ino` y el `Pid:` sí son reales.
@@ -450,16 +477,27 @@ los extent headers validan magic, contadores y profundidad.
   `WritableBlockDevice` de `ext4-ro`; cualquier error del bloque se traduce a
   `ext4_ro::Error::Io` (salvo `NoMemory`/`InvalidArgument`). Vive en
   `ext4_fs/device.rs` y posee la caché de bloques del montaje
-  (`ext4_fs/block_cache.rs`): tabla directa de 512 entradas de 4 KiB (2 MiB),
+  (`ext4_fs/block_cache.rs`): tabla LRU acotada de 512 entradas de 4 KiB (2 MiB),
   indexada por `offset / 4096`. Las lecturas de 4 KiB (o rangos mayores, que
   se trocean en bloques de 4 KiB) se sirven de la caché; un fallo carga el
   bloque pedido y hasta 8 bloques físicamente contiguos (32 KiB) en una sola
   petición de read-ahead, con reintento de un solo bloque si el rango se sale
   del dispositivo. Las lecturas más pequeñas (por ejemplo, 512 bytes de la
-  tabla de inodos) comparten la misma entrada de 4 KiB. `write_blocks` invalida
-  todas las entradas solapadas con el rango escrito tras un write correcto.
-  Con tamaños de bloque de dispositivo que no dividen 4 KiB o si falla una
-  reserva, el adaptador reenvía la lectura directamente al `BlockDevice`.
+  tabla de inodos) comparten la misma entrada de 4 KiB. Las escrituras pequeñas
+  (< 64 KiB) se aplican a las entradas de la caché y se marcan como sucias; en
+  el `barrier()` de fin de operación se escriben juntas las entradas contiguas
+  en una petición y se limpian, de modo que una mutación de ext4 hace
+  exactamente un volcado coherente de sus bloques de metadata y datos
+  (repetir las escrituras a un mismo bloque dentro de la operación no suma
+  peticiones). Las escrituras >= 64 KiB van directas al dispositivo y reflejan
+  sus bytes en las entradas cacheadas con `update_range` sin invalidarlas. Al
+  leer un bloque ausente se carga desde el dispositivo; si una entrada sucia
+  debe expulsarse por capacidad se vuelca antes. Con tamaños de bloque de
+  dispositivo que no dividen 4 KiB o si falla una reserva, el adaptador
+  reenvía la lectura directamente al `BlockDevice`; las lecturas alineadas de
+  >= 64 KiB se reenvían sin pasar por la caché de metadatos (el page cache ya
+  las retiene) y ext4 agrupa runs contiguos con
+  `read_fs_blocks`/`write_fs_blocks`.
 - `Ext4Fs::new(device)`: llama `ext4_ro::Ext4::mount`, valida el inodo raíz
   (`ino` 2), guarda el parser y el dispositivo dentro de
   `Arc<SpinLock<Ext4<Ext4Device>>>`, recuerda si el dispositivo es escribible
@@ -483,18 +521,23 @@ los extent headers validan magic, contadores y profundidad.
   (`mode`/`uid`/`gid`/`mtime`/`ctime`/`size`) salen del slot, con los
   overrides de `meta.rs` aplicados encima.
 - `ext4_fs/dir_cache.rs`: caché de entradas de directorio por montaje con
-  presupuesto global de 16384 entradas y expulsión LRU por directorio. Mapea
-  inodo de directorio a `BTreeMap<String, Arc<InodeSlot>>`; `lookup` devuelve
-  `DirLookup::Hit(slot)` o `DirLookup::Absent` (o `None` si el directorio no
-  está cacheado), no cachea un directorio mayor que el presupuesto y
-  `invalidate(dir_ino)` lo retira. `lookup` en `inode.rs` la consulta y, si no
-  está cacheada, la rellena con `ext4_ro::Ext4::readdir_inode(ino)` (que
-  `readdir(path)` delega en `path.rs`); create/mkdir/unlink/rmdir/symlink/
-  hard_link/rename invalidan el directorio padre afectado (y el padre origen en
-  rename). Guarda los mismos `Arc<InodeSlot>` que los handles, de modo que los
-  cambios de metadatos siguen siendo coherentes.
+  presupuesto global de 16384 entradas y expulsión LRU por directorio. Cada
+  entrada es `DirSlot::Ready(Arc<InodeSlot>)` o `DirSlot::Pending { ino }`;
+  `lookup` devuelve `DirLookup::Hit(slot)`, `DirLookup::Pending(ino)` o
+  `DirLookup::Absent` (o `None` si el directorio no está cacheado o es parcial).
+  `readdir` guarda el listado completo con entradas `Pending` sin leer la tabla
+  de inodos, y `lookup` materializa el `InodeSlot` solo al consultar ese
+  nombre (`resolve`) o resuelve el componente con `ext4_ro::lookup(ino, name)`
+  e inserta una entrada parcial (`insert_partial_entry`) que no responde
+  ausencias. Un directorio mayor que el presupuesto no se cachea;
+  `insert_entry`/`remove_entry` mantienen coherentes las altas y bajas, y
+  `invalidate(dir_ino)` se usa en `rename` (padre origen y destino) y cuando
+  una entrada excede el presupuesto. Guarda los mismos `Arc<InodeSlot>` que
+  los handles, de modo que los cambios de metadatos siguen siendo coherentes.
 - Efecto medido en VM: `os.stat /usr/bin/ls` pasa de 1.004 ms a 0.068 ms y
-  `scandir+stat` de todo `/usr/bin` de 1365.6 ms a 186.7 ms.
+  `scandir+stat` de todo `/usr/bin` de 1365.6 ms a 186.7 ms (con la caché de
+  directorios; ahora los listados grandes usan entradas perezosas y el bloque
+  de tabla de inodos se reutiliza en `ext4-ro`).
 - `ext4_fs/inode.rs` contiene `MountContext` y `Ext4Inode`; `ext4_fs/error.rs`
   concentra el mapeo de `ext4_ro::Error`, `WriteError` y errores de bloque a
   `KernelError`.
@@ -508,13 +551,13 @@ slot. Las operaciones son:
 | Operación | Implementación |
 |---|---|
 | `ino`/`mode`/`uid`/`gid`/`atime`/`mtime`/`ctime`/`size`/`file_type` | Valores base del `InodeSlot` (segundos convertidos a `Timespec`); `mode`/`uid`/`gid`/`atime`/`mtime` aplican el override por ino si existe; `size` sale del `AtomicU64` del slot, actualizado tras `write`/`truncate`; `nlink` sigue en el default 1. |
-| `lookup(name)` | Consulta `DirCache` (`Hit` devuelve el hijo sin tocar disco, `Absent` da `NotFound`); si no está cacheado, `ext4.readdir_inode(ino)` construye la tabla de hijos con `InodeSlot` compartidos, la inserta en `DirCache` y devuelve el hijo con ruta `parent/name`. |
-| `readdir()` | `ext4.readdir(path)` (que delega en `readdir_inode`) y mapeo de `DirEntry`/`FileType`. |
-| `read(offset, buf)` | Toma una instantánea del `InodeSlot` (sin releer la tabla de inodos) y llama `ext4.read_at`; para symlinks, `ext4.readlink(path)`. |
-| `write(offset, data)` | Lee el contenido actual, hace splice (rellena huecos con cero) y reescribe con `set_len(0)` + `write_file_data`; O(size). Actualiza el slot con el inodo resultante (también si el `set_len(0)` deja el fichero vacío antes de un fallo) y notifica el page cache. |
-| `create`/`mkdir` | `create_file`/`mkdir` con `CreateOptions` (modo, uid/gid 0, timestamp real); invalidan la `DirCache` del directorio padre. |
-| `unlink`/`rmdir`/`rename` | `unlink`/`rmdir`/`rename` por ruta absoluta interna; `rename` valida `EXDEV` por `fs_id` e invalida la `DirCache` del padre origen y del destino; `unlink`/`rmdir` invalidan la del padre. |
-| `symlink`/`hard_link` | `symlink` y `hardlink`; el hard link usa `relative_path()` del inodo destino, refresca el slot del inodo enlazado e invalida la `DirCache` del padre. |
+| `lookup(name)` | Consulta `DirCache` (`Hit` devuelve el hijo, `Pending(ino)` lee solo ese inodo y guarda el slot, `Absent` da `NotFound`); si no está cacheado o la entrada es parcial, llama `ext4.lookup(ino, name)` (sin recorrer la ruta), inserta una entrada parcial y, en `NotFound`, rellena el listado completo con entradas `Pending`. |
+| `readdir()` | `ext4.readdir_inode(ino)`, mapeo de `DirEntry`/`FileType` y siembra de `DirCache` con entradas `Pending` para acelerar los `lookup` posteriores. |
+| `read(offset, buf)` | Toma una instantánea del `InodeSlot` (sin releer la tabla de inodos) y llama `ext4.read_at`; para symlinks, `ext4.readlink_ino(ino)`. |
+| `write(offset, data)` | Escribe in-place con `ext4-ro::write_file_at`: lee-modifica solo los bloques límite, escribe los bloques completos por runs con `write_fs_blocks` (peticiones bulk), asigna únicamente huecos/cola nueva y reconstruye el mapa solo si cambian bloques o tamaño; actualiza el slot con el inodo resultante y notifica el page cache. |
+| `create`/`mkdir` | `create_file_at`/`mkdir_at(self.ino, ...)` con `CreateOptions` (modo, uid/gid 0, timestamp real `epoch + uptime`); actualizan una sola entrada de la `DirCache` padre. |
+| `unlink`/`rmdir`/`rename` | `unlink_at`/`rmdir_at`/`rename_at` por inodo padre; `rename` valida `EXDEV` por `fs_id` e invalida la `DirCache` del padre origen y del destino; `unlink`/`rmdir` quitan la entrada del padre. |
+| `symlink`/`hard_link` | `symlink_at` y `hardlink_at` con el inodo destino, refrescan el slot del inodo enlazado e insertan la entrada en la `DirCache` del padre. |
 | `truncate(size)` | `set_len(ino, size, time)`, actualización del slot (tamaño/extents/tiempos) y notificación al page cache. |
 | `set_mode(mode)` | Exige `require_writable()` (`EROFS` si el dispositivo es RO); conserva `S_IFMT` del modo efectivo actual y aplica `mode & 0o7777` en la tabla de overrides. |
 | `set_owner(uid, gid)` | Exige `require_writable()`; guarda `uid`/`gid` en la tabla de overrides. |
@@ -556,23 +599,30 @@ escritura añaden `ENOSPC`, `EEXIST`, `EFBIG`, `ENOTEMPTY`, `EMLINK` y `EINVAL`
 Limitaciones: sin journal replay ni consistencia ante caídas (la librería no
 escribe el journal), sin xattrs, ACLs ni `mknod`; los directorios htree se
 rechazan con `NotSupported`; un solo dispositivo por montaje. La caché de
-bloques es directa y acotada a 2 MiB por montaje (las colisiones se resuelven
-releyendo) con read-ahead de 32 KiB; la caché de inodos guarda `Weak<InodeSlot>`
-y los slots los poseen los handles vivos y la caché de directorios. La caché de
-directorios (`dir_cache.rs`) es por montaje, acotada a 16384 entradas con LRU y
-se invalida en las mutaciones; no hay dentry cache global en el VFS, de modo que
-un `lookup` cacheado no lee el directorio pero el path walk sigue resolviendo
-cada componente. Las lecturas de ficheros regulares por descriptor pasan además
+bloques es LRU de 512 entradas (2 MiB) por montaje con read-ahead de 32 KiB,
+escritura diferida por barrera con coalescencia de bloques contiguos y bypass
+directo en lecturas/escrituras grandes; la caché de inodos guarda
+`Weak<InodeSlot>` y los slots los poseen los handles vivos y la caché de
+directorios. La caché de directorios (`dir_cache.rs`) es por montaje, acotada
+a 16384 entradas con LRU, usa entradas `Pending`/parciales y se invalida en
+`rename`; no hay dentry cache global en el VFS, de modo que un `lookup`
+cacheado no lee el directorio pero el path walk sigue resolviendo cada
+componente. `ext4-ro` reutiliza el último bloque de tabla de inodos y omite
+escrituras de inodo sin cambios; las mutaciones usan las APIs por inodo. Las lecturas de ficheros regulares por descriptor pasan además
 por el page cache read-through de `kernel` (`fd_read`/`fd_pread` ->
-`page_cache::read_page`), que es LRU de 4096 páginas (16 MiB) y se invalida con
+`page_cache::read_page`), que es LRU de 6144 páginas (24 MiB, presupuesto
+dinámico por RAM) con read-ahead de 512 KiB y se invalida con
 `notify_modified` en `write`/`truncate`; `pread`/`read` de inodos sin
-`cache_id` siguen el camino directo. Las escrituras offset son reescrituras
-completas. Los cambios de
+`cache_id` siguen el camino directo. Las escrituras offset usan
+`ext4-ro::write_file_at` in-place (solo bloques tocados, runs contiguos en
+peticiones bulk, mapa reconstruido solo al asignar bloques o cambiar tamaño).
+Los cambios de
 `mode`/`owner`/`atime`/`mtime` son overrides en memoria por montaje que no se
 persisten en disco (el rootfs Arch del laboratorio es RW, pero el driver
 subyacente no tiene primitiva de escritura de metadata de inodo); `nlink`
 sigue en el default 1 y `ctime` no se actualiza con esas mutaciones, aunque
-`write`/`truncate` sí actualizan `mtime`/`ctime` del inodo ext4 y del slot. El
+`write`/`truncate` sí actualizan `mtime`/`ctime` del inodo ext4 y del slot con
+la hora real (`realtime_epoch + monotonic_nanos/1e9`). El
 `barrier` del bloque es no-op en virtio-blk legacy porque no se negocia
 `VIRTIO_BLK_F_FLUSH`. El path walk del VFS no resuelve los symlinks on-disk al
 recorrer componentes. El overlay es un driver independiente y no envuelve a
@@ -697,6 +747,12 @@ añadieron tres nodos sintéticos que no dependen del snapshot `ProcProcess`:
   `rlimit_for` (`Max open files 512`, `Max stack size 8388608`, CPU/core/etc a
   0, address/data/processes `unlimited`), leído por `pam_limits`.
 
+`/proc/<pid>/status` incluye los cinco conjuntos de capabilities que necesita
+`systemd` 262 (`pidref_get_capability()`): `CapInh`, `CapPrm`, `CapEff`,
+`CapBnd` y `CapAmb`, en hex de 16 dígitos y sin `u64::MAX`. El fichero
+`/proc/sys/net/ipv4/ping_group_range` (0644) forma parte de `proc_sys` y su
+escritura actualiza el rango efectivo de sockets ping `SOCK_DGRAM`.
+
 El montaje de `proc` ya no fuerza `RDONLY`; el resto de nodos rechazan la
 escritura con `EROFS`.
 
@@ -728,8 +784,12 @@ acepta 1..=10 000 y por defecto es 100. Los límites se guardan pero no se
 aplican (no hay scheduler ni contabilidad real).
 Cada `mount` crea un árbol vacío con raíz en el inodo 1; `mkdir` y `rmdir`
 crean y retiran nodos, y cada directorio expone los atributos estándar. Los
-directorios son `0755`, los atributos `0644`, todos con owner `0:0`. Los inodos
-de atributo son sintéticos (`ATTR_INO_BASE + índice * 32 + atributo`). No hay
+directorios nuevos heredan el modo de `mkdir` (`0755` por defecto), los
+atributos `0644`; `set_owner`/`set_mode` guardan uid/gid/permisos por nodo y
+por atributo (los atributos siguen al dueño del directorio hasta un `chown`
+explícito), lo que permite la delegación de systemd (`cg_set_access`) y que el
+gestor de usuario cree `init.scope` y escriba `cgroup.procs`. Los inodos de
+atributo son sintéticos (`ATTR_INO_BASE + índice * 32 + atributo`). No hay
 controladores reales: los límites se almacenan y se leen, pero no se aplican.
 
 La implementación se divide en `src/cgroup2/mod.rs` (declaraciones y
@@ -799,32 +859,32 @@ ni reclaim: escribir un límite inferior al uso actual no dispara nada.
 | `pids.events` | `max 0` | `EROFS` |
 | `pids.peak` | Máximo histórico de PIDs registrados | `EROFS` |
 
-El modelo de PIDs es local al nodo y no hay notificación de salida de procesos:
+El modelo de PIDs registra migraciones por nodo y filtra procesos muertos al leer:
 
 - Una escritura en `cgroup.procs` valida cada PID (distinto de cero y aceptado
-  por el hook `PidExists`) y luego lo inserta, ordenado y sin duplicados, en el
-  nodo destino. La escritura es atómica: si un PID falla, no se registra
-  ninguno. `cgroup.threads` hace lo mismo en la lista de hilos del nodo.
-- `cgroup.threads` comparte la validación y registra los TIDs deduplicados por
-  nodo en su propia lista; un cgroup con solo hilos queda `populated 1` pero
-  `pids.current` sigue a `0` (solo cuenta `cgroup.procs`).
-- `pids.current` es el número de PIDs registrados en el propio nodo; no agrega
-  descendientes. `pids.peak` guarda el mayor valor que alcanzó ese contador;
-  `pids.events` publica siempre `max 0\n` (estable).
-- `pids.max` se almacena pero no se aplica: se pueden registrar más PIDs que el
-  límite, igual que el kernel permite `pids.current > pids.max` mediante
-  migraciones, y `pids.events:max` permanece a `0`.
-- No se notifica la salida de procesos ni se migran PIDs entre nodos. Las
-  entradas viven hasta que el nodo se elimina con `rmdir`, que no comprueba los
-  PIDs registrados y los descarta con el nodo.
+  por el hook `PidExists`) y lo migra al nodo destino: lo inserta ordenado y sin
+  duplicados y lo retira de cualquier otro nodo. La escritura es atómica: si un
+  PID falla, no se registra ninguno. `cgroup.threads` hace lo mismo con los TIDs
+  en la lista de hilos.
+- `cgroup.procs`/`cgroup.threads` de lectura listan las entradas del nodo
+  filtrando las que el hook `PidExists` da por muertas (el kernel excluye
+  zombis/muertos), de modo que systemd deja de ver "procesos restantes" falsos.
+- `cgroup.events:populated` cuenta PIDs/hilos vivos del nodo y sus
+  descendientes; cuando el proceso sale o queda zombi `populated` vuelve a `0` y
+  systemd puede completar el stop de la unidad. `frozen` refleja `cgroup.freeze`.
+- `pids.current` filtra PIDs vivos del propio nodo; `pids.peak` conserva el
+  máximo histórico; `pids.events` publica `max 0\n`.
+- `pids.max` se almacena pero no se aplica (`pids.current > pids.max` es
+  posible vía migraciones).
+- El hook `PidCgroupHook(pid, path)` avisa de cada migración para que `kernel`
+  actualice `/proc/<pid>/cgroup` (`0::<ruta>`); las entradas sin escritura
+  explícita heredan la ruta del `ppid` en `proc_backend`.
 
 `cgroup.events:populated` es coherente con ese estado: en nodos no raíz vale
-`1` si el nodo o algún descendiente tiene PIDs o hilos registrados y `0` en caso
-contrario; `frozen` refleja `cgroup.freeze`. Los cambios de `populated` y
-`frozen` avisan al hook `CgroupEventHook` fuera del lock del árbol; la raíz
-conserva el valor histórico de laboratorio `2` y no emite eventos de población.
-`cgroup.procs` de lectura mantiene el contrato previo: con hook devuelve el PID
-actual; sin hook, vacío. No lista los PIDs registrados.
+`1` si el nodo o algún descendiente tiene PIDs o hilos vivos y `0` en caso
+contrario. Los cambios de `populated` y `frozen` avisan al hook
+`CgroupEventHook` fuera del lock del árbol; la raíz conserva el valor histórico
+de laboratorio `2` y no emite eventos de población.
 
 ### Errores y hooks
 
@@ -836,9 +896,10 @@ actual; sin hook, vacío. No lista los PIDs registrados.
   atributo: `AlreadyExists`; `rmdir` de un atributo: `ENOTDIR`; `rmdir` de un
   directorio con hijos: `ENOTEMPTY`.
 - `set_process_hooks(current_pid, pid_exists)` y `clear_process_hooks()`
-  gestionan el estado global. Sin hooks, `cgroup.procs` lee vacío y cualquier
-  PID distinto de cero es válido; con hooks, la lectura devuelve el PID actual
-  y la escritura exige que `pid_exists` lo acepte.
+  gestionan el estado global. Sin hooks, toda entrada registrada se considera
+  viva y cualquier PID distinto de cero es válido; con hooks, escritura y
+  lectura exigen que `pid_exists` acepte el PID. `set_pid_cgroup_hook`/
+  `clear_pid_cgroup_hook` notifican migraciones a `/proc/<pid>/cgroup`.
 - `set_event_hook`/`clear_event_hook` (eventos `Populated`/`Frozen`/`Removed`)
   y `set_cpu_stat_hook`/`clear_cpu_stat_hook` (override de `cpu.stat`) son
   opcionales; sin hook de eventos no se notifica a inotify y sin hook de CPU se
@@ -846,10 +907,10 @@ actual; sin hook, vacío. No lista los PIDs registrados.
   `cgroup2` y encola `IN_MODIFY` sobre `cgroup.events` (los `Removed` los emite
   el VFS con `rmdir`).
 
-Los tests de host (`tests/{attributes,memory,pids,tree,events,cpu}.rs`, 23 en
+Los tests de host (`tests/{attributes,memory,pids,tree,events,cpu}.rs`, 26 en
 total) cubren el inventario completo de atributos, lecturas por defecto,
 escrituras válidas e inválidas, aislamiento de límites por nodo,
-`EINVAL`/`EROFS`, PIDs y hilos deduplicados sin hooks, `populated` recursivo,
+`EINVAL`/`EROFS`, PIDs y hilos deduplicados sin hooks, `populated` recursivo y filtrado de vivos, migración de PIDs, ownership/delegación,
 transiciones `populated`/`frozen` con hook sin locks, orden de `rmdir`
 (`Removed` antes de soltar el estado, `Populated` del padre después), `pids.events`
 estable, `cpu.stat`/`cpu.max`/`cpu.weight`, contadores `CgroupHandle` saturantes
@@ -858,11 +919,14 @@ y override por `CpuStatHook`.
 ## 9. sysfs
 
 `SysFs` publica un modelo de dispositivos sintético para el laboratorio de
-systemd/udev. El árbol se deriva del inventario fijo de `catalog.rs` y, para
-bloque, del registro vivo de devtmpfs: un nombre registrado con
+systemd/udev. El árbol se deriva de `catalog.rs`, del registro vivo de devtmpfs
+para bloque y de los hooks `set_input_devices_hook`/`set_net_devices_hook` para
+input y net (con fallback de laboratorio): un nombre registrado con
 `register_block_device` cambia el `major:minor` y el tamaño que sysfs publica
-sin remontar. No hay hotplug ni modelo de buses; el único atributo escribible es
-`uevent`, que valida la acción y llama al hook de re-emisión del kernel.
+sin remontar, y el registro de evdev/interfaces se refleja en cada
+`lookup`/`readdir`. No hay modelo de buses ni hotplug físico; el único atributo
+escribible es `uevent`, que valida la acción y llama al hook de re-emisión del
+kernel.
 
 ### Árbol e inodos
 
@@ -890,12 +954,16 @@ termina en `ENOENT` como en Linux; un `tty` virtual no publica `device` ni
 `driver` y la regla de udev que degrada `SYSTEMD_READY` solo se aplica si
 `DRIVERS=="serial8250"`.
 
-Cada clase reserva un rango de inodos de ocho posiciones por dispositivo
-(directorio, `dev`, `uevent`, `subsystem`, `size`, `ifindex`, `type` y
-`address`; `size` se publica en todos los block y queda visible a través del
-symlink de clase). Los nodos DRM añaden un directorio padre `device/` con
-inodos propios desde 1280 en adelante (paso 64 por dispositivo) y
-`/sys/bus`/`/sys/bus/virtio` usan 22 y 23. Los symlinks de clase usan un rango
+Cada clase reserva un rango de inodos por dispositivo: ocho posiciones para
+tty/block/input/tpm/drm (directorio, `dev`, `uevent`, `subsystem`, `size`,
+`ifindex`, `type` y `address`; `size` se publica en todos los block y queda
+visible a través del symlink de clase) y dieciséis para `net`, que publica
+catorce atributos (`uevent`, `subsystem`, `iflink`, `ifindex`, `type`,
+`address`, `addr_len`, `addr_assign_type`, `dev_id`, `flags`, `mtu`,
+`operstate`, `carrier` y `speed`). Input reserva además 64 inodos por nodo en
+1024..1535 para `capabilities/` (ocho bitmaps) e `id/` (cuatro enteros), y los
+nodos DRM añaden un directorio padre `device/` con inodos propios desde 1536
+(paso 64 por dispositivo); `/sys/bus`/`/sys/bus/virtio` usan 22 y 23. Los symlinks de clase usan un rango
 propio en 2048..2367 (`CLASS_LINK_INO_BASE = 2048`, paso 64 por clase) y los
 enlaces `/sys/dev` su rango desde 4096 (`DEV_LINK_INO_BASE`, paso 128 por
 clase). `/sys/dev`, `/sys/dev/char`, `/sys/dev/block` usan 15, 16 y 17. El test
@@ -922,8 +990,8 @@ ficheros regulares `0444` y `uevent` es `0644`.
 |---|---|---|
 | tty | `dev`, `uevent`, `subsystem` | `4:64\n`; `MAJOR=4\nMINOR=64\nDEVNAME=ttyS0\n`; enlace a `/sys/class/tty` |
 | block | `dev`, `uevent`, `subsystem`, `size` | `dev`/`uevent` con el par vivo; `size` en sectores de 512 bytes |
-| net | `uevent`, `subsystem`, `ifindex`, `type`, `address` | sin `dev`; `lo` (ifindex 1, `ARPHRD_LOOPBACK` 772, `00:00:00:00:00:00`) y `eth0` (ifindex 2, `ARPHRD_ETHER` 1, `00:00:00:00:00:00`); `uevent` con `INTERFACE=<nombre>\nIFINDEX=<n>\n` (`INTERFACE=lo\nIFINDEX=1\n` y `INTERFACE=eth0\nIFINDEX=2\n`) |
-| input | `dev`, `uevent`, `subsystem` | major 13 y `DEVNAME=input/event0` |
+| net | `uevent`, `subsystem`, `ifindex`, `iflink`, `type`, `addr_len`, `addr_assign_type`, `dev_id`, `flags`, `mtu`, `address`, `operstate`, `carrier`, `speed` (opcional) | sin `dev`; `flags` en hex (`0x...`), `speed` solo si el enlace la reporta; `lo` (ifindex 1, tipo 772, MTU 65536, flags `0x49`, operstate `unknown`, sin `speed`) y `eth0` (ifindex 2, tipo 1, MTU 1500, flags `0x43`, operstate `up`, `speed=10000`); `uevent` con `INTERFACE=<nombre>\nIFINDEX=<n>\n` |
+| input | `dev`, `uevent`, `subsystem`, `name`, `phys`, `uniq`, `properties`, `capabilities/{ev,key,rel,abs,msc,sw,led,snd}`, `id/{bustype,vendor,product,version}` | `event0..eventN` (major 13, minor `64+N`), bitmaps de 64 bits (key de 12 palabras, orden Linux de mayor a menor), ids en hex de 4 dígitos, `NAME="<name>"` en `uevent` |
 | tpm | `dev`, `uevent`, `subsystem`, `tpm_version_major` | `10:224\n`; `MAJOR=10\nMINOR=224\nDEVNAME=tpm0\n`; `2\n`; enlace a `/sys/class/tpm` |
 | drm | `dev`, `uevent`, `subsystem`, `device/` | `card0` (`226:0`) y `renderD128` (`226:128`); el padre `device/` expone `subsystem` -> `../../../../../bus/virtio` (basename `virtio`), `uevent` `PCI_SLOT_NAME=0000:00:01.0\n`, `vendor=0x1af4\n`, `device=0x1050\n`, `revision=0x01\n`, `subsystem_vendor=0x1af4\n` y `subsystem_device=0x0001\n` |
 
@@ -932,12 +1000,17 @@ En el modelo actual la clase `tpm` publica `tpm0` con `dev=10:224`,
 symlink `/sys/dev/char/10:224` y `/sys/devices/virtual/tpm/tpm0`. El nodo
 `/dev/tpm0` solo aparece cuando `kernel` llama a
 `DevFs::register_tpm_device` tras un probe TPM2 correcto. La clase `net`
-publica `/sys/class/net/lo` y `/sys/class/net/eth0` como symlinks de clase a
-`/sys/devices/virtual/net/<interfaz>`; los atributos `ifindex`, `type` y
-`address` devuelven `1`/`772`/`00:00:00:00:00:00` para `lo` y
-`2`/`1`/`00:00:00:00:00:00` para `eth0`, y el snapshot
-`NETLINK_KOBJECT_UEVENT` del kernel incluye ambas interfaces con `INTERFACE` e
-`IFINDEX`. La clase `tty` publica los cinco nodos del replay de
+consulta `NetDevicesHook` en cada operación: `kernel/src/net/uevent.rs`
+registra `sysfs_net_devices()`, que traduce el snapshot de
+`kernel_net::netlink::route_snapshot()` (MAC real, MTU, flags, `operstate`,
+tipo ARPHRD y `speed` para interfaces no loopback) a `NetDeviceInfo`; sin hook
+se usa el fallback `lo`/`eth0`. La clase `input` consulta el
+`InputDevicesHook` que registra `kernel/src/input.rs` al inicializar el driver
+(hasta ocho nodos `event0..event7` con la información real de `InputInfo`);
+sin hook se publica el fallback de laboratorio `event0` (teclado) y `event1`
+(puntero). El snapshot `NETLINK_KOBJECT_UEVENT` del kernel incluye las
+interfaces y los evdev registrados con `INTERFACE`/`IFINDEX` y
+`MAJOR`/`MINOR`/`DEVNAME`. La clase `tty` publica los cinco nodos del replay de
 `kernel/src/net/uevent.rs`: `console` (5:1), `ptmx` (5:2), `tty` (5:0),
 `tty1` (4:1) y `ttyS0` (4:64); `tty0` no se publica en sysfs (solo existe como
 alias en devtmpfs). Para cada uno, el `DEVPATH` del replay
@@ -983,6 +1056,7 @@ pub struct Uevent<'a> {
     pub devname: &'a str,       // "ttyS0" o "input/event0"
     pub major: Option<u32>,
     pub minor: Option<u32>,
+    pub ifindex: Option<u32>,   // Some(n) en net; el kernel emite IFINDEX
     pub uuid: Option<&'a str>,
 }
 
@@ -999,8 +1073,10 @@ devolviendo éxito y no emite nada. El kernel lo registra en
 forma perezosa al crear el primer socket `KOBJECT_UEVENT`; el callback formatea
 `ACTION`/`DEVPATH`/`SUBSYSTEM`/`DEVNAME`/`MAJOR`/`MINOR`/`SYNTH_UUID`/`SEQNUM`
 y llama a `kernel_net::netlink::broadcast_uevent` (grupo kernel 1) sin bloquear
-ni reentrar en sysfs. El coldplug sigue apoyándose además en el replay del
-inventario al enlazar el socket kernel.
+ni reentrar en sysfs; en interfaces de red el payload sintético incluye
+`INTERFACE` e `IFINDEX` (necesario para `net_driver`/`net_id` de udev). El
+coldplug sigue apoyándose además en el replay del inventario al enlazar el
+socket kernel.
 
 ### Consumidores: systemd 262, udev y `path_is_mount_point`
 
@@ -1084,16 +1160,14 @@ cargo fmt --check
 ```
 
 Los tests de `sysfs` (22 en `tests.rs`, 4 en `uevent.rs`, 2 en
-`replay_tests.rs` y 2 en `tpm_tests.rs`, 30 en total) cubren el árbol, los
-atributos, los symlinks de clase y `/sys/dev/{char,block}` (tipo, modo, tamaño,
-payload, inodo distinto del objetivo, resolución por el VFS), los cinco tty del
-replay con su `dev`, `uevent` y `subsystem`, `ttyS0` (`dev`/`uevent`/`subsystem`
-y ausencia de `device`/`driver`), `lo`/`eth0` en `net` (`ifindex`, `type`,
-`address`, `uevent` con `INTERFACE`/`IFINDEX` y ausencia de `dev`), `tpm0`
-(`dev=10:224`, `uevent`, `tpm_version_major=2` y `/sys/dev/char/10:224`),
-`card0`/`renderD128` con el padre virtio `device/` (`/sys/dev/char/226:*` y
-`/sys/class/drm/*/device`, `subsystem` a `/sys/bus/virtio`, `uevent` con
-`PCI_SLOT_NAME` y atributos PCI), la escritura de `uevent` con
+`replay_tests.rs`, 2 en `tpm_tests.rs`, 4 en `input_tests.rs`, 3 en
+`net_tests.rs` + 2 unitarios de los modelos, 39 en total) cubren el árbol, los
+atributos, los symlinks de clase y `/sys/dev/{char,block}`, el catálogo
+dinámico de input (`event0..event2`, capacidades reales, `id/*`, uevent por
+dispositivo, tope de ocho nodos, hook vacío que retira nodos/enlaces y
+restauración del fallback), el catálogo dinámico de net (atributos estándar,
+`speed` opcional, hook vacío y fallback), los cinco tty del replay, `tpm0`,
+`card0`/`renderD128` con el padre virtio `device/`, la escritura de `uevent` con
 acciones/UUID/argumentos válidos e inválidos, el hook y su ausencia, el evento
 canónico al escribir por `/sys/class/tty/ttyS0/uevent`, `truncate`, `EROFS` en
 nodos que no deben escribirse, la unicidad de inodos y la escritura VFS en

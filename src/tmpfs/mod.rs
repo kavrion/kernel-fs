@@ -32,7 +32,7 @@ mod tests;
 
 pub use options::{
     TMPFS_DEFAULT_ROOT_MODE, TmpfsMountOptions, parse_decimal_u32, parse_mount_options,
-    parse_octal_mode, parse_positive_u64, parse_size, set_total_memory_bytes,
+    parse_octal_mode, parse_positive_u64, parse_size, set_total_memory_bytes, total_memory_bytes,
 };
 
 use node::{FIRST_FREE_INO, NodeData, ROOT_INO, TMPFS_UNLIMITED, TmpAccounting, TmpInode};

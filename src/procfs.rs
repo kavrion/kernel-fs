@@ -58,6 +58,10 @@ const DEVICES: &[u8] =
     b"Character devices:\n  1 mem\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n\nBlock devices:\n";
 /// Fixed `partitions` fallback header.
 const PARTITIONS: &[u8] = b"major minor  #blocks  name\n";
+/// Fixed `loadavg` fallback contents.
+const LOADAVG: &[u8] = b"0.00 0.00 0.00 1/1 1\n";
+/// Fixed `/proc/kmsg` fallback contents.
+const KMSG: &[u8] = b"";
 /// Fixed `uptime` fallback contents (idle seconds, total seconds).
 const UPTIME: &[u8] = b"0.00 0.00\n";
 /// Fixed `meminfo` fallback contents.
@@ -112,6 +116,10 @@ const UID_MAP_FILE_OFFSET: u64 = 61;
 const LIMITS_FILE_OFFSET: u64 = 62;
 /// Offset of `/proc/<pid>/exe` inside the PID range.
 const EXE_LINK_OFFSET: u64 = 48;
+/// Offset of `/proc/<pid>/root` inside the PID range.
+const ROOT_LINK_OFFSET: u64 = 49;
+/// Offset of `/proc/<pid>/cwd` inside the PID range.
+const CWD_LINK_OFFSET: u64 = 50;
 /// Base offset of `/proc/<pid>/fd/<fd>` links inside the PID range.
 const FD_LINK_OFFSET: u64 = 1024;
 /// Base offset of `/proc/<pid>/fdinfo/<fd>` files inside the PID range.
@@ -144,6 +152,36 @@ pub struct ProcProcess {
     pub rss_pages: Option<u64>,
     /// Start time in timer ticks, or zero when the backend does not track it.
     pub start_ticks: u64,
+    /// User-mode CPU time in Linux `USER_HZ` (100 Hz) clock ticks.
+    pub utime_ticks: u64,
+    /// Kernel-mode CPU time in Linux `USER_HZ` (100 Hz) clock ticks.
+    pub stime_ticks: u64,
+    /// Inheritable capability set (`CapInh`).
+    pub cap_inheritable: u64,
+    /// Permitted capability set (`CapPrm`).
+    pub cap_permitted: u64,
+    /// Effective capability set (`CapEff`).
+    pub cap_effective: u64,
+    /// Bounding capability set (`CapBnd`).
+    pub cap_bounding: u64,
+    /// Ambient capability set (`CapAmb`).
+    pub cap_ambient: u64,
+    /// Real user ID.
+    pub uid: u32,
+    /// Effective user ID.
+    pub euid: u32,
+    /// Saved set-user-ID.
+    pub suid: u32,
+    /// Filesystem user ID.
+    pub fsuid: u32,
+    /// Real group ID.
+    pub gid: u32,
+    /// Effective group ID.
+    pub egid: u32,
+    /// Saved set-group-ID.
+    pub sgid: u32,
+    /// Filesystem group ID.
+    pub fsgid: u32,
 }
 /// Per-descriptor metadata for `/proc/<pid>/fdinfo/<fd>`.
 ///
@@ -203,6 +241,11 @@ pub trait ProcBackend: Send + Sync {
     fn cgroup(&self) -> Vec<u8> {
         CGROUP.to_vec()
     }
+    /// Text for `/proc/<pid>/cgroup`; backends with membership tracking
+    /// override this while the default mirrors [`Self::cgroup`].
+    fn cgroup_for(&self, _pid: u64) -> Vec<u8> {
+        self.cgroup()
+    }
     /// Text for `/proc/devices`; the default lists the fixed character nodes.
     fn devices(&self) -> Vec<u8> {
         DEVICES.to_vec()
@@ -211,11 +254,52 @@ pub trait ProcBackend: Send + Sync {
     fn partitions(&self) -> Vec<u8> {
         PARTITIONS.to_vec()
     }
+    /// Text for `/proc/loadavg`.
+    ///
+    /// The default derives `running/total` and `last_pid` from the process
+    /// snapshot and reports zero load averages when no scheduler load metric
+    /// exists.
+    fn loadavg(&self) -> Vec<u8> {
+        let mut running = 0usize;
+        let mut total = 0usize;
+        let mut last = 0u64;
+        for pid in self.process_ids() {
+            let Some(process) = self.process(pid) else {
+                continue;
+            };
+            total += 1;
+            if matches!(process.state, b'R' | b'D') {
+                running += 1;
+            }
+            last = last.max(pid);
+        }
+        if total == 0 {
+            running = 1;
+            total = 1;
+            last = self.self_pid();
+        }
+        format!("0.00 0.00 0.00 {running}/{total} {last}\n").into_bytes()
+    }
+
+    /// Text for `/proc/kmsg`; the kernel backend returns the captured log.
+    fn kmsg(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
     /// PIDs currently present in the process table.
     fn process_ids(&self) -> Vec<u64>;
 
     /// Live snapshot of `pid`, or `None` when it does not exist.
     fn process(&self, pid: u64) -> Option<ProcProcess>;
+
+    /// Effective user and group IDs reported as the owner of `/proc/<pid>/*`.
+    ///
+    /// Backends with a cheap credential lookup should override this; the
+    /// default reuses the full process snapshot.
+    fn process_owner(&self, pid: u64) -> Option<(u32, u32)> {
+        self.process(pid)
+            .map(|process| (process.euid, process.egid))
+    }
 
     /// Open descriptor numbers of `pid`, used by `/proc/<pid>/fd`.
     fn process_fds(&self, _pid: u64) -> Vec<u64> {
@@ -260,6 +344,23 @@ pub trait ProcBackend: Send + Sync {
     fn set_domainname(&self, _name: &str) -> Option<KernelResult<()>> {
         None
     }
+
+    /// IPv4 ping socket GID range `(low, high)` for
+    /// `/proc/sys/net/ipv4/ping_group_range`.
+    ///
+    /// Returning `None` keeps the local fallback used by early boot and host
+    /// tests without a registered backend.
+    fn ping_group_range(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Update IPv4 ping socket GID range.
+    ///
+    /// Returning `None` falls back to the local static buffer; `Some(Err)`
+    /// propagates validation errors to the writer.
+    fn set_ping_group_range(&self, _low: u32, _high: u32) -> Option<KernelResult<()>> {
+        None
+    }
 }
 
 static BACKEND: SpinLock<Option<&'static dyn ProcBackend>> = SpinLock::new(None);
@@ -284,6 +385,7 @@ fn backend() -> Option<&'static dyn ProcBackend> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaticFile {
     Uptime,
+    Loadavg,
     Meminfo,
     Version,
     Cmdline,
@@ -291,11 +393,13 @@ enum StaticFile {
     Mounts,
     Devices,
     Partitions,
+    Kmsg,
 }
 
 impl StaticFile {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Uptime,
+        Self::Loadavg,
         Self::Meminfo,
         Self::Version,
         Self::Cmdline,
@@ -303,11 +407,13 @@ impl StaticFile {
         Self::Mounts,
         Self::Devices,
         Self::Partitions,
+        Self::Kmsg,
     ];
 
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "uptime" => Some(Self::Uptime),
+            "loadavg" => Some(Self::Loadavg),
             "meminfo" => Some(Self::Meminfo),
             "version" => Some(Self::Version),
             "cmdline" => Some(Self::Cmdline),
@@ -315,12 +421,14 @@ impl StaticFile {
             "mounts" => Some(Self::Mounts),
             "devices" => Some(Self::Devices),
             "partitions" => Some(Self::Partitions),
+            "kmsg" => Some(Self::Kmsg),
             _ => None,
         }
     }
     fn name(self) -> &'static str {
         match self {
             Self::Uptime => "uptime",
+            Self::Loadavg => "loadavg",
             Self::Meminfo => "meminfo",
             Self::Version => "version",
             Self::Cmdline => "cmdline",
@@ -328,6 +436,7 @@ impl StaticFile {
             Self::Mounts => "mounts",
             Self::Devices => "devices",
             Self::Partitions => "partitions",
+            Self::Kmsg => "kmsg",
         }
     }
     fn index(self) -> u64 {
@@ -342,6 +451,7 @@ impl StaticFile {
     fn fallback(self) -> &'static [u8] {
         match self {
             Self::Uptime => UPTIME,
+            Self::Loadavg => LOADAVG,
             Self::Meminfo => MEMINFO,
             Self::Version => VERSION,
             Self::Cmdline => CMDLINE,
@@ -349,6 +459,7 @@ impl StaticFile {
             Self::Mounts => MOUNTS,
             Self::Devices => DEVICES,
             Self::Partitions => PARTITIONS,
+            Self::Kmsg => KMSG,
         }
     }
     fn content(self) -> Vec<u8> {
@@ -357,6 +468,7 @@ impl StaticFile {
         };
         match self {
             Self::Uptime => uptime_text(backend.uptime_ticks(), backend.ticks_per_second()),
+            Self::Loadavg => backend.loadavg(),
             Self::Meminfo => backend.meminfo(),
             Self::Version => backend.version(),
             Self::Cmdline => backend.cmdline(),
@@ -364,6 +476,7 @@ impl StaticFile {
             Self::Mounts => backend.mounts(),
             Self::Devices => backend.devices(),
             Self::Partitions => backend.partitions(),
+            Self::Kmsg => backend.kmsg(),
         }
     }
 }
@@ -446,6 +559,8 @@ enum Node {
     FdInfoDir(ProcPid),
     FdInfoFile { pid: ProcPid, fd: u64 },
     ExeLink(ProcPid),
+    RootLink(ProcPid),
+    CwdLink(ProcPid),
     NsDir(ProcPid),
     NsMnt(ProcPid),
     NsUts(ProcPid),
@@ -466,6 +581,8 @@ impl Node {
                 pid_ino(pid.fallback()).wrapping_add(FDINFO_FILE_OFFSET + fd)
             }
             Self::ExeLink(pid) => pid_ino(pid.fallback()).wrapping_add(EXE_LINK_OFFSET),
+            Self::RootLink(pid) => pid_ino(pid.fallback()).wrapping_add(ROOT_LINK_OFFSET),
+            Self::CwdLink(pid) => pid_ino(pid.fallback()).wrapping_add(CWD_LINK_OFFSET),
             Self::NsDir(pid) => pid_ino(pid.fallback()).wrapping_add(NS_DIR_OFFSET),
             Self::NsMnt(pid) => pid_ino(pid.fallback()).wrapping_add(NS_MNT_OFFSET),
             Self::NsUts(pid) => pid_ino(pid.fallback()).wrapping_add(NS_UTS_OFFSET),
@@ -479,15 +596,19 @@ impl Node {
             | Self::FdInfoDir(_)
             | Self::NsDir(_) => Mode::new(ROOT_MODE),
             Self::Sys(node) => node.mode(),
+            Self::StaticFile(StaticFile::Kmsg) => Mode::new(S_IFREG | 0o400),
             Self::StaticFile(_) | Self::FdInfoFile { .. } => Mode::new(FILE_MODE),
             Self::ProcessFile {
                 file: ProcessFile::OomScoreAdj | ProcessFile::LoginUid,
                 ..
             } => Mode::new(S_IFREG | 0o644),
             Self::ProcessFile { .. } => Mode::new(FILE_MODE),
-            Self::FdLink { .. } | Self::ExeLink(_) | Self::NsMnt(_) | Self::NsUts(_) => {
-                Mode::new(LINK_MODE)
-            }
+            Self::FdLink { .. }
+            | Self::ExeLink(_)
+            | Self::RootLink(_)
+            | Self::CwdLink(_)
+            | Self::NsMnt(_)
+            | Self::NsUts(_) => Mode::new(LINK_MODE),
         }
     }
     fn size(self) -> u64 {
@@ -512,6 +633,12 @@ impl Node {
             Self::ExeLink(pid) => {
                 link_content(pid, "exe").map_or(0, |data| u64::try_from(data.len()).unwrap_or(0))
             }
+            Self::RootLink(pid) => {
+                link_content(pid, "root").map_or(0, |data| u64::try_from(data.len()).unwrap_or(0))
+            }
+            Self::CwdLink(pid) => {
+                link_content(pid, "cwd").map_or(0, |data| u64::try_from(data.len()).unwrap_or(0))
+            }
             Self::NsMnt(_) | Self::NsUts(_) => 0,
         }
     }
@@ -531,6 +658,8 @@ impl Node {
             | Self::FdLink { .. }
             | Self::FdInfoFile { .. }
             | Self::ExeLink(_)
+            | Self::RootLink(_)
+            | Self::CwdLink(_)
             | Self::NsMnt(_)
             | Self::NsUts(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
         }
@@ -548,6 +677,8 @@ impl Node {
             | Self::FdLink { .. }
             | Self::FdInfoFile { .. }
             | Self::ExeLink(_)
+            | Self::RootLink(_)
+            | Self::CwdLink(_)
             | Self::NsMnt(_)
             | Self::NsUts(_) => Err(KernelError::Abi(Errno::ENOTDIR)),
         }
@@ -565,6 +696,8 @@ impl Node {
             }
             Self::FdInfoFile { pid, fd } => fdinfo_content(pid, fd).ok_or(KernelError::NotFound)?,
             Self::ExeLink(pid) => link_content(pid, "exe").ok_or(KernelError::NotFound)?,
+            Self::RootLink(pid) => link_content(pid, "root").ok_or(KernelError::NotFound)?,
+            Self::CwdLink(pid) => link_content(pid, "cwd").ok_or(KernelError::NotFound)?,
             Self::NsMnt(_) | Self::NsUts(_) => {
                 return Err(KernelError::Abi(Errno::EINVAL));
             }
@@ -638,6 +771,12 @@ impl Inode for ProcNode {
     fn mode(&self) -> Mode {
         self.node.mode()
     }
+    fn uid(&self) -> u32 {
+        process_owner(self.node).map_or(0, |(uid, _)| uid)
+    }
+    fn gid(&self) -> u32 {
+        process_owner(self.node).map_or(0, |(_, gid)| gid)
+    }
     fn size(&self) -> u64 {
         self.node.size()
     }
@@ -674,6 +813,14 @@ impl Inode for ProcNode {
                 clear_loginuid(pid.fallback());
                 Ok(())
             }
+            // Shell redirection (`echo value > /proc/sys/...`) and `sysctl -w`
+            // open with `O_TRUNC`; proc control files accept a zero truncate
+            // before the write. Read-only files still reject it.
+            Node::Sys(node) if size == 0 && node.writable() => Ok(()),
+            Node::ProcessFile {
+                file: ProcessFile::OomScoreAdj,
+                ..
+            } if size == 0 => Ok(()),
             _ => Err(KernelError::Abi(Errno::EROFS)),
         }
     }
@@ -803,6 +950,8 @@ fn process_lookup(pid: ProcPid, name: &str) -> KernelResult<InodeRef> {
                     file: ProcessFile::Limits,
                 },
                 "exe" => Node::ExeLink(pid),
+                "root" => Node::RootLink(pid),
+                "cwd" => Node::CwdLink(pid),
                 "fd" => Node::FdDir(pid),
                 "fdinfo" => Node::FdInfoDir(pid),
                 "ns" => Node::NsDir(pid),
@@ -881,6 +1030,16 @@ fn process_entries(pid: ProcPid) -> KernelResult<Vec<DirEntry>> {
         entries.push(DirEntry::new(
             String::from("exe"),
             Ino::new(dir_ino.wrapping_add(EXE_LINK_OFFSET)),
+            FileType::Symlink,
+        ));
+        entries.push(DirEntry::new(
+            String::from("root"),
+            Ino::new(dir_ino.wrapping_add(ROOT_LINK_OFFSET)),
+            FileType::Symlink,
+        ));
+        entries.push(DirEntry::new(
+            String::from("cwd"),
+            Ino::new(dir_ino.wrapping_add(CWD_LINK_OFFSET)),
             FileType::Symlink,
         ));
         entries.push(DirEntry::new(
@@ -1064,6 +1223,32 @@ fn process_exists(pid: u64) -> bool {
         None => pid == FALLBACK_PID,
     }
 }
+
+/// PID reference carried by a per-process procfs node, if any.
+fn node_pid(node: Node) -> Option<ProcPid> {
+    match node {
+        Node::Process(pid)
+        | Node::ProcessFile { pid, .. }
+        | Node::FdDir(pid)
+        | Node::FdLink { pid, .. }
+        | Node::FdInfoDir(pid)
+        | Node::FdInfoFile { pid, .. }
+        | Node::ExeLink(pid)
+        | Node::RootLink(pid)
+        | Node::CwdLink(pid)
+        | Node::NsDir(pid)
+        | Node::NsMnt(pid)
+        | Node::NsUts(pid) => Some(pid),
+        Node::Root | Node::Sys(_) | Node::StaticFile(_) => None,
+    }
+}
+
+/// Owner `(euid, egid)` of the process behind `node`, as Linux reports it on
+/// `/proc/<pid>` entries (`ps` and pam rely on it for `/proc/self/loginuid`).
+fn process_owner(node: Node) -> Option<(u32, u32)> {
+    let pid = node_pid(node)?.resolve()?;
+    backend()?.process_owner(pid)
+}
 fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
     // Login/session metadata is synthetic and does not depend on a live
     // `ProcProcess` snapshot, so it works with or without a backend.
@@ -1094,7 +1279,7 @@ fn process_content(pid: ProcPid, file: ProcessFile) -> Option<Vec<u8>> {
         ProcessFile::Cmdline => process.cmdline,
         ProcessFile::Maps => process.maps,
         ProcessFile::Mountinfo => backend.mountinfo(),
-        ProcessFile::Cgroup => backend.cgroup(),
+        ProcessFile::Cgroup => backend.cgroup_for(pid),
         ProcessFile::OomScore | ProcessFile::OomScoreAdj => b"0\n".to_vec(),
         ProcessFile::LoginUid => loginuid_bytes(pid),
         ProcessFile::UidMap => UID_MAP.to_vec(),
@@ -1151,8 +1336,13 @@ fn stat_text(process: &ProcProcess) -> Vec<u8> {
     for _ in 7..=9 {
         fields.push(String::from("0"));
     }
-    for _ in 10..=17 {
-        fields.push(String::from("0"));
+    for field_number in 10..=17 {
+        let value = match field_number {
+            14 => process.utime_ticks.to_string(),
+            15 => process.stime_ticks.to_string(),
+            _ => String::from("0"),
+        };
+        fields.push(value);
     }
     fields.push(String::from("0"));
     fields.push(String::from("0"));
@@ -1186,8 +1376,8 @@ Pid:\t{}\n\
 PPid:\t{}\n\
 Pgrp:\t{}\n\
 Session:\t{}\n\
-Uid:\t0\t0\t0\t0\n\
-Gid:\t0\t0\t0\t0\n\
+Uid:\t{}\t{}\t{}\t{}\n\
+Gid:\t{}\t{}\t{}\t{}\n\
 VmSize:\t{} kB\n",
         comm(process),
         char::from(letter),
@@ -1197,12 +1387,32 @@ VmSize:\t{} kB\n",
         process.ppid,
         process.pgid,
         process.sid,
+        process.uid,
+        process.euid,
+        process.suid,
+        process.fsuid,
+        process.gid,
+        process.egid,
+        process.sgid,
+        process.fsgid,
         vm_kb,
     );
     if let Some(rss_pages) = process.rss_pages {
         text.push_str(&format!("VmRSS:\t{} kB\n", rss_pages.saturating_mul(4)));
     }
     text.push_str("Threads:\t1\n");
+    text.push_str(&format!(
+        "CapInh:\t{:016x}\n\
+CapPrm:\t{:016x}\n\
+CapEff:\t{:016x}\n\
+CapBnd:\t{:016x}\n\
+CapAmb:\t{:016x}\n",
+        process.cap_inheritable,
+        process.cap_permitted,
+        process.cap_effective,
+        process.cap_bounding,
+        process.cap_ambient,
+    ));
     text.into_bytes()
 }
 fn state_letter(state: u8) -> u8 {

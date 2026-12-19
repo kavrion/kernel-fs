@@ -53,13 +53,11 @@ pub(super) const BUS_INO: u64 = 22;
 pub(super) const BUS_VIRTIO_INO: u64 = 23;
 /// Directory mode.
 pub(super) const DIR_MODE: u32 = S_IFDIR | 0o555;
-/// Number of inodes reserved per device: one directory plus up to seven
-/// attributes.
-const DEVICE_INO_STRIDE: u64 = 8;
 /// First inode of the nested input directories (`capabilities/`, `id/`).
 ///
-/// The fixed device ranges end at 847 and class links start at 2048, so this
-/// range does not overlap other inode families.
+/// The device ranges end below 900 and class links start at 2048; eight input
+/// slots with a 64-inode stride end at 1535, so the nested range does not
+/// overlap other inode families.
 const INPUT_SUB_INO_BASE: u64 = 1024;
 /// Inodes reserved per input device for nested directories and attributes.
 const INPUT_SUB_INO_STRIDE: u64 = 64;
@@ -68,11 +66,11 @@ const INPUT_SUB_INO_STRIDE: u64 = 64;
 const INPUT_SUBDIR_INO_STRIDE: u64 = 16;
 /// First inode of the DRM parent (`device/`) directories.
 ///
-/// The input nested range ends at 1120 and the class links start at 2048, so
-/// 1280 keeps the parent directories separate from both families.
+/// The input nested range ends at 1535 and the class links start at 2048, so
+/// 1536 keeps the parent directories separate from both families.
 const INPUT_PARENT_SUBSYSTEM_INO: u64 = 10000;
 const INPUT_PARENT_UEVENT_INO: u64 = 10001;
-const DRM_PARENT_INO_BASE: u64 = 1280;
+const DRM_PARENT_INO_BASE: u64 = 1536;
 /// Inode gap between the DRM parent directories.
 const DRM_PARENT_INO_STRIDE: u64 = 64;
 /// First inode of the `/sys/dev/{char,block}` symlinks.
@@ -638,7 +636,7 @@ fn push_dev_links(entries: &mut Vec<DirEntry>, classes: &[Class]) {
 }
 
 fn device_ino(class: Class, slot: usize) -> u64 {
-    class.device_ino_base() + slot as u64 * DEVICE_INO_STRIDE
+    class.device_ino_base() + slot as u64 * class.device_ino_stride()
 }
 
 fn input_subdir_ino(slot: usize, subdir: Subdir) -> u64 {
@@ -771,6 +769,10 @@ impl Inode for SysNode {
         let parsed = uevent::parse(data)?;
         let devpath = format!("/devices/virtual/{}/{}", class.name(), device.name.as_str());
         let numbers = device.kind.numbers();
+        let ifindex = match &device.kind {
+            super::catalog::DeviceKind::Net { info } => Some(info.ifindex),
+            _ => None,
+        };
         let event = Uevent {
             action: parsed.action,
             devpath: &devpath,
@@ -778,6 +780,7 @@ impl Inode for SysNode {
             devname: device.devname(),
             major: numbers.map(|(major, _)| major),
             minor: numbers.map(|(_, minor)| minor),
+            ifindex,
             uuid: parsed.uuid,
         };
         uevent::emit(&event);

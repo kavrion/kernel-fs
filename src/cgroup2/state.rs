@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
-use super::hooks::{CgroupEventKind, CpuTimes, PendingEvent};
+use super::hooks::{CgroupEventKind, CpuTimes, PendingEvent, notify_pid_cgroup, pid_exists};
 
 /// Inode number of the root cgroup directory.
 pub(crate) const ROOT_INO: u64 = 1;
@@ -26,9 +26,53 @@ const CPU_WEIGHT_MIN: u64 = 1;
 /// Maximum accepted `cpu.weight`.
 const CPU_WEIGHT_MAX: u64 = 10_000;
 
+/// Number of per-directory attribute metadata slots.
+///
+/// The attribute enum has fewer than 32 entries and inode numbers reserve
+/// 32 slots per directory, so the same bound keeps the metadata array small.
+pub(crate) const ATTR_META_CAP: usize = 32;
+
 /// Directory inode number for a node index.
 pub(crate) fn dir_ino(index: usize) -> u64 {
     index as u64 + ROOT_INO
+}
+
+/// Ownership and permission bits for one cgroup node or attribute file.
+///
+/// cgroup v2 exposes delegation through directory ownership and permissions:
+/// systemd's executor calls `chown`/`chmod` on the unit cgroup and on
+/// `cgroup.procs`/`cgroup.subtree_control` before dropping privileges, and a
+/// user manager creates sub-cgroups inside that delegated directory. The
+/// synthetic driver therefore stores these values instead of discarding them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeMeta {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) perms: u32,
+    /// Attribute files inherit the directory owner until chowned explicitly,
+    /// matching kernfs creating files with `current_fsuid()` while the new
+    /// directory is created by its owner.
+    pub(crate) owner_set: bool,
+}
+
+impl NodeMeta {
+    pub(crate) const fn dir(perms: u32) -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            perms: perms & 0o7777,
+            owner_set: true,
+        }
+    }
+
+    pub(crate) const fn file() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            perms: 0o644,
+            owner_set: false,
+        }
+    }
 }
 
 /// Memory controller state of one cgroup.
@@ -131,18 +175,22 @@ pub(crate) struct DirNode {
     /// Enabled `cgroup.subtree_control` controller bits.
     pub(crate) subtree: u8,
     pub(crate) frozen: bool,
+    pub(crate) meta: NodeMeta,
+    pub(crate) attrs: [NodeMeta; ATTR_META_CAP],
     pub(crate) limits: Limits,
     pub(crate) cpu: Cpu,
 }
 
 impl DirNode {
-    pub(crate) fn new(name: String, parent: usize) -> Self {
+    pub(crate) fn new(name: String, parent: usize, perms: u32) -> Self {
         Self {
             name,
             parent,
             children: Vec::new(),
             subtree: 0,
             frozen: false,
+            meta: NodeMeta::dir(perms),
+            attrs: [NodeMeta::file(); ATTR_META_CAP],
             limits: Limits::default(),
             cpu: Cpu::default(),
         }
@@ -150,8 +198,9 @@ impl DirNode {
 
     /// Record the PIDs written to `cgroup.procs`, ignoring duplicates.
     ///
-    /// The driver has no process-exit notification and no migration between
-    /// nodes, so entries stay until the node is removed.
+    /// The driver has no process-exit notification; dead PIDs are filtered out
+    /// when counters, attributes and `cgroup.events:populated` are read, and
+    /// entries disappear with the node.
     pub(crate) fn record_pids(&mut self, pids: &[u64]) {
         for pid in pids {
             if let Err(position) = self.limits.pids.binary_search(pid) {
@@ -177,13 +226,27 @@ impl DirNode {
     }
 
     pub(crate) fn pids_current(&self) -> u64 {
-        u64::try_from(self.limits.pids.len()).unwrap_or(u64::MAX)
+        let live = self
+            .limits
+            .pids
+            .iter()
+            .filter(|pid| pid_exists(**pid))
+            .count();
+        u64::try_from(live).unwrap_or(u64::MAX)
+    }
+
+    fn live_threads(&self) -> u64 {
+        let live = self
+            .limits
+            .threads
+            .iter()
+            .filter(|thread| pid_exists(**thread))
+            .count();
+        u64::try_from(live).unwrap_or(u64::MAX)
     }
 
     fn local_tasks(&self) -> u64 {
-        let pids = u64::try_from(self.limits.pids.len()).unwrap_or(u64::MAX);
-        let threads = u64::try_from(self.limits.threads.len()).unwrap_or(u64::MAX);
-        pids.saturating_add(threads)
+        self.pids_current().saturating_add(self.live_threads())
     }
 }
 
@@ -195,8 +258,73 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn new() -> Self {
         Self {
-            nodes: alloc::vec![Some(DirNode::new(String::from("/"), 0))],
+            nodes: alloc::vec![Some(DirNode::new(String::from("/"), 0, 0o755))],
         }
+    }
+
+    pub(crate) fn dir_meta(&self, index: usize) -> NodeMeta {
+        self.node(index)
+            .map_or_else(|_| NodeMeta::dir(0o755), |node| node.meta)
+    }
+
+    /// Effective ownership and mode of attribute `slot` inside directory
+    /// `index`; files created without an explicit chown follow the directory
+    /// owner.
+    pub(crate) fn attr_meta(&self, index: usize, slot: usize) -> NodeMeta {
+        let Ok(node) = self.node(index) else {
+            return NodeMeta::file();
+        };
+        let Some(mut meta) = node.attrs.get(slot).copied() else {
+            return NodeMeta::file();
+        };
+        if !meta.owner_set {
+            meta.uid = node.meta.uid;
+            meta.gid = node.meta.gid;
+        }
+        meta
+    }
+
+    pub(crate) fn set_dir_mode(&mut self, index: usize, mode: u32) -> KernelResult<()> {
+        self.node_mut(index)?.meta.perms = mode & 0o7777;
+        Ok(())
+    }
+
+    pub(crate) fn set_dir_owner(&mut self, index: usize, uid: u32, gid: u32) -> KernelResult<()> {
+        let node = self.node_mut(index)?;
+        node.meta.uid = uid;
+        node.meta.gid = gid;
+        Ok(())
+    }
+
+    pub(crate) fn set_attr_mode(
+        &mut self,
+        index: usize,
+        slot: usize,
+        mode: u32,
+    ) -> KernelResult<()> {
+        let node = self.node_mut(index)?;
+        let Some(meta) = node.attrs.get_mut(slot) else {
+            return Err(KernelError::InvalidArgument);
+        };
+        meta.perms = mode & 0o7777;
+        Ok(())
+    }
+
+    pub(crate) fn set_attr_owner(
+        &mut self,
+        index: usize,
+        slot: usize,
+        uid: u32,
+        gid: u32,
+    ) -> KernelResult<()> {
+        let node = self.node_mut(index)?;
+        let Some(meta) = node.attrs.get_mut(slot) else {
+            return Err(KernelError::InvalidArgument);
+        };
+        meta.uid = uid;
+        meta.gid = gid;
+        meta.owner_set = true;
+        Ok(())
     }
 
     pub(crate) fn node(&self, index: usize) -> KernelResult<&DirNode> {
@@ -211,6 +339,51 @@ impl State {
             .get_mut(index)
             .and_then(Option::as_mut)
             .ok_or(KernelError::NotFound)
+    }
+
+    /// Move `pids` to this node, dropping them from every other node.
+    ///
+    /// A write to `cgroup.procs` migrates processes on Linux; keeping the old
+    /// copy would make two cgroups claim the same live PID.
+    pub(crate) fn migrate_pids(&mut self, target: usize, pids: &[u64]) {
+        for (index, slot) in self.nodes.iter_mut().enumerate() {
+            if index == target {
+                continue;
+            }
+            if let Some(node) = slot.as_mut() {
+                node.limits.pids.retain(|pid| !pids.contains(pid));
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(target).and_then(Option::as_mut) {
+            node.record_pids(pids);
+        }
+        if let Some(path) = self.path_of(target) {
+            for pid in pids {
+                notify_pid_cgroup(*pid, &path);
+            }
+        }
+    }
+
+    /// Move thread IDs to this node, dropping them from every other node.
+    pub(crate) fn migrate_threads(&mut self, target: usize, threads: &[u64]) {
+        for (index, slot) in self.nodes.iter_mut().enumerate() {
+            if index == target {
+                continue;
+            }
+            if let Some(node) = slot.as_mut() {
+                node.limits
+                    .threads
+                    .retain(|thread| !threads.contains(thread));
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(target).and_then(Option::as_mut) {
+            node.record_threads(threads);
+        }
+        if let Some(path) = self.path_of(target) {
+            for thread in threads {
+                notify_pid_cgroup(*thread, &path);
+            }
+        }
     }
 
     pub(crate) fn child(&self, index: usize, name: &str) -> Option<usize> {

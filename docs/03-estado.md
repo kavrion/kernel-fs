@@ -5,7 +5,7 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
 - VFS, normalización de paths, montajes, tmpfs, `CpioFs`, identidad de caché y
   política `cache_sharable`/`shared_writable`, VFS partido con permisos POSIX
   DAC, namespaces de montaje clonables, atributos/árboles de montaje y tmpfs
-  `mode=`/`size=`: implementados; la suite de host suma 343 tests (cgroup2 23).
+  `mode=`/`size=`: implementados; la suite de host suma 370 tests (cgroup2 26).
 - F3.1-a: tmpfs amplía la superficie local de metadatos/enlaces con
   `NodeData::Symlink`, `FileMeta` mutable (uid/gid/nlink/atime/mtime/ctime),
   hard links, rename vía `take_child`/`put_child`, `symlink`/`readlink`,
@@ -54,7 +54,10 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `Pid:` para pidfds), `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir`
   (enlaces mágicos `mnt:[id]`/`uts:[id]` que `kernel` resuelve en la resolución
   de paths y en `access`), `oom_score`/`oom_score_adj`, `loginuid` (escritura y
-  truncate),   `uid_map` y `limits`; sin backend mantiene el contenido fijo
+  truncate), `uid_map` y `limits`; `/proc/<pid>/status` publica los cinco
+  conjuntos de capabilities (`CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb`) y
+  `/proc/sys/net/ipv4/ping_group_range` (0644) valida y actualiza el rango de
+  grupos para ping `SOCK_DGRAM`; sin backend mantiene el contenido fijo
   anterior. `/proc/version` usa `kernel_abi::identity::VERSION_LINE` y
   `/proc/sys/kernel/{ostype,osrelease,version}` usan `SYSNAME`, `OS_RELEASE` y
   `VERSION_SYSCTL` (`0.1.0-kavrion`). `MountPoint::id` da identidad estable a
@@ -80,8 +83,8 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   hardlinks, rename, unlink/rmdir y truncate. Montado por el kernel en `/mnt`
   (ver `kernel`); el arranque usa `RDONLY` y el RW se pide explícitamente.
   El adaptador (`ext4_fs.rs`, `ext4_fs/device.rs`, `ext4_fs/inode.rs`) tiene
-  caché de bloques por montaje (`ext4_fs/block_cache.rs`, directa de 512
-  entradas de 4 KiB, read-ahead de 32 KiB, invalidación por `write_blocks`),
+  caché de bloques por montaje (`ext4_fs/block_cache.rs`, LRU de 512
+  entradas de 4 KiB, read-ahead de 32 KiB, bypass >= 64 KiB, invalidación por `write_blocks`),
   caché de inodos (`ext4_fs/inode_cache.rs`: la tabla guarda `Weak<InodeSlot>`,
   los slots los poseen los handles vivos y la caché de directorios, `release`
   retira la entrada débil al soltar el último handle y `InodeSlot::ino()` expone
@@ -90,8 +93,12 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   Arc<InodeSlot>>` por inodo de directorio, `DirLookup::Hit`/`Absent`,
   invalidación en create/mkdir/unlink/rmdir/symlink/hard_link/rename).
   `MountContext` comparte estado, overrides, inodos, directorios, `fs_id` y
-  `writable`; `lookup` consulta/llena la `DirCache` con `readdir_inode` y
-  refresca el `InodeSlot`; `write`/`truncate` actualizan el slot. Medido en VM:
+  `writable`; `lookup` consulta/llena la `DirCache` y refresca el `InodeSlot`;
+  `readdir_cached` guarda además un snapshot inmutable `Arc<Vec<DirEntry>>`
+  junto a la tabla `Pending` y lo construye con
+  `Ext4::for_each_entry_in(ino, visit)` (streaming por bloques con nombre
+  prestado, sin `Vec<u8>` por entrada); `write`/`truncate` actualizan el slot y
+  cualquier mutación de namespace invalida el snapshot. Medido en VM:
   `os.stat /usr/bin/ls` 1.004 ms -> 0.068 ms y `scandir+stat` de `/usr/bin`
   1365.6 ms -> 186.7 ms. Las lecturas
   regulares por descriptor pasan por el page cache read-through de `kernel`
@@ -133,10 +140,14 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   acciones/UUID/argumentos, acepta `truncate` y llama al hook
   `set_uevent_hook` con `Uevent { action, devpath, subsystem, devname, major,
   minor, uuid }`; el resto de mutaciones devuelve `EROFS`. El inventario de
-  block sale de devfs, `lo`/`eth0` (con `ifindex`, `type` y `address`),
-  `event0` y `tpm0` son fijos de laboratorio y la clase `tty` cubre los cinco
-  nodos del replay (`console`, `ptmx`, `tty`, `tty1`, `ttyS0`), con DEVPATH
-  canónico `/devices/virtual/tty/<name>`. La clase `net` publica
+  block sale de devfs; `lo`/`eth0` y `event0..eventN` salen de los hooks
+  `set_net_devices_hook` y `set_input_devices_hook` con fallback de laboratorio
+  (interfaces con `ifindex`/`iflink`/`type`/`addr_len`/`addr_assign_type`/
+  `dev_id`/`flags`/`mtu`/`address`/`operstate`/`carrier`/`speed`, y evdev
+  `event0..event7` con `name`/`phys`/`uniq`/`properties`, `id/*` y
+  `capabilities/{ev,key,rel,abs,msc,sw,led,snd}`). La clase `tty` cubre los
+  cinco nodos del replay (`console`, `ptmx`, `tty`, `tty1`, `ttyS0`), con
+  DEVPATH canónico `/devices/virtual/tty/<name>`. La clase `net` publica
   `/sys/class/net/lo` y `/sys/class/net/eth0`; su `uevent` emite
   `INTERFACE=<nombre>\nIFINDEX=<n>\n` y el snapshot
   `NETLINK_KOBJECT_UEVENT` incluye `lo` y `eth0` con `INTERFACE` e `IFINDEX`.
@@ -148,17 +159,19 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   con `DevFs::register_tpm_device`. El `/proc/self/mountinfo` del kernel usa el
   mismo `MountPoint::id()` que `statx`.
 - cgroup2: árbol en memoria con `mkdir`/`rmdir`, `cgroup.procs`/`threads`
-  validados contra la tabla de procesos y `subtree_control` estilo systemd;
-  `chmod`/`chown`/`utimensat` y `O_TRUNC` se aceptan como en kernfs. Expone
+  validados contra la tabla de procesos, migración entre nodos y filtrado de
+  PIDs muertos/zombis; owner/modo por nodo y atributo con delegación de systemd,
+  hook `PidCgroupHook` para `/proc/<pid>/cgroup`, `subtree_control` estilo
+  systemd y `O_TRUNC` aceptado como en kernfs. Expone
   `memory.current/max/high/low/min/peak`, `memory.swap.current/max`,
   `memory.stat`, `memory.events`, `memory.oom.group`, `pids.current/max`,
   `pids.events` y `pids.peak`; los límites se guardan por nodo con `max`
   (=`u64::MAX`), las escrituras aceptan `max` o dígitos y los archivos de solo
   lectura devuelven `EROFS`. No hay controladores reales (current/stat/events
   son constantes y los límites no se aplican). Los PIDs escritos en
-  `cgroup.procs` se deduplican por nodo y alimentan `pids.current`, `pids.peak`
-  y `cgroup.events:populated` (recursivo en nodos no raíz; la raíz conserva
-  `2`); no hay notificación de salida y las entradas viven hasta el `rmdir`.
+  `cgroup.procs` se deduplican/migran por nodo y alimentan `pids.current`,
+  `pids.peak` y `cgroup.events:populated` (recursivo en nodos no raíz; la raíz
+  conserva `2`); las lecturas filtran los PIDs que el hook da por muertos.
 - El page cache y sus pins viven en `kernel`; este crate solo expone
   `cache_id`, `cache_sharable` y `shared_writable`. El VFS no tiene dentry
   cache global (ext4 mantiene su `DirCache` por montaje);
@@ -167,8 +180,9 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   `fsopen` admite `tmpfs`, `proc` y `sysfs`; el path walk sí resuelve symlinks (`MAX_SYMLINKS` = 40) y tiene
   variantes `nofollow`; los permisos POSIX DAC están en `kernel-fs`
   (`Credentials`/`AccessMode`/`InodeMeta`, variantes `*_as`) y `kernel` ya los
-  cablea en `vfs/permissions.rs` (el `umask` general sigue pendiente; solo se
-  aplica al inodo de socket `AF_UNIX`).
+  cablea en `vfs/permissions.rs`; `kernel` aplica el `umask` del proceso a
+  `open(O_CREAT)`/`creat`, `mkdir`/`mkdirat` y `mknod`/`mknodat` (además del
+  inodo de socket `AF_UNIX` en `vfs/mutate.rs`).
   Los xattrs existen en tmpfs y overlay (el overlay depende del backing);
   `dirfd`, `flock` y la validación de locks POSIX se implementan en `kernel`
   sobre este contrato. `readlink` lo compone el kernel leyendo el payload del

@@ -45,7 +45,7 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 | `tmpfs` | `mod.rs` (fachada y `FileSystem`), `node.rs` (almacén y contabilidad `TmpAccounting`), `inode.rs` (operaciones `Inode`), `options.rs` (`mode=`/`size=`) y tests |
 | `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
 | `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
-| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device` con caché de bloques por montaje, `Ext4Inode` con `MountContext` compartido (estado, overrides, inodos, directorios, `fs_id`, `writable`), caché de inodo con `Weak<InodeSlot>` (`inode_cache.rs`), caché de directorios LRU de 16384 entradas (`dir_cache.rs`), `readdir_inode` en `lookup` y overrides de metadata en memoria (`meta.rs`) |
+| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device` con caché de bloques por montaje (write-back por barrera y coalescencia en `block_cache/`), `Ext4Inode` con `MountContext` compartido (estado, overrides, inodos, directorios, `fs_id`, `writable`), APIs `*_at` por inodo, caché de inodo con `Weak<InodeSlot>` (`inode_cache.rs`), caché de directorios perezosa LRU de 16384 entradas (`dir_cache.rs`) y overrides de metadata en memoria (`meta.rs`) |
 | `ninep` | Cliente 9P2000.L read-write: `NinePFs`, `NinePInode`, `NinePChannel`, fids y mensajes (`ninep/proto.rs`, `ninep/inode.rs`) |
 | `btrfs` | Superbloque, `probe`/`mount_ro` |
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
@@ -89,9 +89,13 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 El trait `Inode` expone tres capas:
 
 - **Lectura y recorrido**: `ino`, `mode`, `size`, `file_type`, `lookup`,
-  `readdir`, `read`, `cache_id`, `cache_sharable` y `shared_writable`.
+  `readdir`, `readdir_cached` (snapshot `Arc<Vec<DirEntry>>`; por defecto
+  envuelve `readdir`), `read`, `cache_id`, `cache_sharable` y `shared_writable`.
 - **Metadatos**: getters `uid`, `gid`, `nlink`, `atime`, `mtime` y `ctime`.
   Los defaults son `0/0/1/{0,0}`; el kernel compone `Metadata` con ellos.
+  `tmpfs` los inicializa y actualiza con el reloj de pared de `kernel-core`
+  (`realtime_epoch` + uptime) en creación, `write`, `truncate`, `set_times` y
+  mutaciones de directorio/enlaces.
 - **Mutaciones**: `create`, `mkdir`, `mknod`, `unlink`, `rmdir`, `write`,
   `truncate`, `symlink`, `hard_link`, `take_child`, `put_child`, `set_parent`,
   `materialize_upper`, `add_link`, `drop_link`, `set_mode`, `set_owner` y
@@ -184,16 +188,22 @@ kernel puede cachear la página y materializar una copia privada o rechazar la
 escritura compartida según la política.
 
 El adaptador ext4 mantiene además cachés propias por montaje, independientes de
-la identidad de page cache: la de bloques (`ext4_fs/block_cache.rs`) y la de
-directorios (`ext4_fs/dir_cache.rs`, `BTreeMap<String, Arc<InodeSlot>>` por
-inodo de directorio con presupuesto global de 16384 entradas y expulsión LRU).
+la identidad de page cache: la de bloques (`ext4_fs/block_cache/mod.rs`) y la de
+directorios (`ext4_fs/dir_cache.rs`, `BTreeMap<String, DirSlot>` por inodo de
+directorio con presupuesto global de 16384 entradas, expulsión LRU y snapshot
+`Arc<Vec<DirEntry>>` del listado completo con su tabla `Pending`).
 La tabla de inodos (`ext4_fs/inode_cache.rs`) guarda `Weak<InodeSlot>`: los
 slots los poseen los handles vivos y las entradas de la caché de directorios;
 `release` retira la entrada débil cuando se suelta el último handle. `lookup`
-consulta la caché de directorios (hit o ausente), la rellena con
-`ext4_ro::Ext4::readdir_inode` si no está cacheada y las mutaciones
-(create/mkdir/unlink/rmdir/symlink/hard_link/rename) invalidan el directorio
-afectado. El VFS sigue sin dentry cache global.
+consulta la caché de directorios (hit, pendiente o ausente) y resuelve solo el
+componente pedido; `readdir_cached` devuelve el snapshot compartido o lo
+construye una vez con `Ext4::for_each_entry_in` (streaming por bloques con
+nombre prestado) e instala snapshot y tabla de nombres bajo el lock del
+filesystem; las mutaciones (create/mkdir/unlink/rmdir/symlink/hard_link/rename)
+invalidan el directorio afectado y descartan el snapshot. `readdir` conserva la
+API `Vec<DirEntry>` clonando el snapshot. El VFS sigue sin dentry cache global;
+los paths absolutos sin symlinks ni `.`/`..` usan un walker lineal con un solo
+buffer canónico y `mount_snapshot_absolute` evita renormar el path ya canónico.
 
 `set_modify_hook(hook)` instala un callback global que se invoca tras
 `write`/`truncate` de tmpfs y antes de eliminar un hijo con `unlink`/`rmdir`.

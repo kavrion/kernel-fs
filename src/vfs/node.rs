@@ -260,6 +260,15 @@ pub trait Inode: Send + Sync {
         Err(KernelError::NotSupported)
     }
 
+    /// Return a shared, immutable snapshot of this directory's entries.
+    ///
+    /// Filesystems with writable directory state cache the listing and return
+    /// the same `Arc` until a mutation invalidates it. The default wraps
+    /// [`Self::readdir`] so drivers without cache support keep working.
+    fn readdir_cached(&self) -> KernelResult<Arc<Vec<DirEntry>>> {
+        Ok(Arc::new(self.readdir()?))
+    }
+
     fn create(&self, _name: &str, _mode: Mode) -> KernelResult<InodeRef> {
         Err(KernelError::NotSupported)
     }

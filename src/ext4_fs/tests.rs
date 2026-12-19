@@ -42,8 +42,12 @@ fn device_adapter_forwards_writes_when_writable() {
     let mut device = Ext4Device::new(inner.clone());
     let payload = [0x5au8; 1024];
     ext4_ro::WritableBlockDevice::write_blocks(&mut device, 2, &payload).unwrap();
-    assert_eq!(inner.snapshot(1024, 1024), payload);
+    // Small writes are buffered in the block cache until the barrier.
+    let mut readback = [0u8; 1024];
+    ext4_ro::BlockDevice::read_blocks(&mut device, 2, &mut readback).unwrap();
+    assert_eq!(readback, payload);
     ext4_ro::WritableBlockDevice::barrier(&mut device).unwrap();
+    assert_eq!(inner.snapshot(1024, 1024), payload);
 }
 
 #[test]
@@ -496,7 +500,7 @@ impl BlockDevice for CountingDevice {
 }
 
 #[test]
-fn device_cache_serves_repeated_reads_and_invalidates_written_blocks() {
+fn device_cache_serves_repeated_reads_and_buffers_writes_until_barrier() {
     let inner = Arc::new(CountingDevice::new(512, vec![0xA5u8; 64 * 512]));
     let mut device = Ext4Device::with_cache(inner.clone(), 16, 1);
 
@@ -510,16 +514,30 @@ fn device_cache_serves_repeated_reads_and_invalidates_written_blocks() {
     assert_eq!(second, [0xA5u8; 4096]);
     assert_eq!(inner.reads(), 1);
 
+    // A small write stays in the cache until the barrier; reads see it
+    // through the cache without touching the device again.
     let payload = [0x3Cu8; 512];
     ext4_ro::WritableBlockDevice::write_blocks(&mut device, 20, &payload).unwrap();
-    assert_eq!(inner.inner.snapshot(20 * 512, 512), payload);
-    assert_eq!(inner.writes.load(Ordering::Relaxed), 1);
-
+    assert_eq!(inner.writes.load(Ordering::Relaxed), 0);
     let mut refreshed = [0u8; 4096];
+    ext4_ro::BlockDevice::read_blocks(&mut device, 16, &mut refreshed).unwrap();
+    assert_eq!(inner.reads(), 1);
+    assert_eq!(&refreshed[4 * 512..5 * 512], &payload[..]);
+    assert_eq!(&refreshed[..4 * 512], &[0xA5u8; 4 * 512][..]);
+
+    // Adjacent dirty cache blocks (payload, then blocks 0 and 1) flush in a
+    // single contiguous device write.
+    ext4_ro::WritableBlockDevice::write_blocks(&mut device, 0, &[0x11u8; 512]).unwrap();
+    ext4_ro::WritableBlockDevice::write_blocks(&mut device, 8, &[0x22u8; 4096]).unwrap();
+    ext4_ro::WritableBlockDevice::barrier(&mut device).unwrap();
+    assert_eq!(inner.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(inner.inner.snapshot(20 * 512, 512), payload);
+    assert_eq!(inner.inner.snapshot(0, 512), [0x11u8; 512]);
+    assert_eq!(inner.inner.snapshot(8 * 512, 4096), [0x22u8; 4096]);
+    // The clean cache still serves the flushed blocks locally.
     ext4_ro::BlockDevice::read_blocks(&mut device, 16, &mut refreshed).unwrap();
     assert_eq!(inner.reads(), 2);
     assert_eq!(&refreshed[4 * 512..5 * 512], &payload[..]);
-    assert_eq!(&refreshed[..4 * 512], &[0xA5u8; 4 * 512][..]);
 }
 
 #[test]
@@ -538,7 +556,7 @@ fn file_reads_use_the_block_and_inode_caches() {
     let mut first = [0u8; 32];
     let count = child.read(0, &mut first).unwrap();
     assert_eq!(&first[..count], payload);
-    assert!(counting.reads() >= 1);
+    assert_eq!(counting.reads(), 0);
 
     counting.reset_reads();
     let mut again = [0u8; 32];
@@ -554,7 +572,7 @@ fn file_reads_use_the_block_and_inode_caches() {
     let count = child.read(0, &mut updated).unwrap();
     assert_eq!(count, replacement.len());
     assert_eq!(&updated[..count], replacement);
-    assert!(counting.reads() >= 1);
+    assert_eq!(counting.reads(), 0);
 }
 
 #[test]
@@ -596,4 +614,147 @@ fn cached_inode_updates_visible_across_handles_and_metadata() {
     let mut fresh = [0u8; 16];
     assert_eq!(third.read(0, &mut fresh).unwrap(), 3);
     assert_eq!(&fresh[..3], b"abc");
+}
+
+#[test]
+fn ext4_wall_clock_adds_uptime_to_boot_epoch() {
+    assert_eq!(
+        super::inode::wall_clock_seconds(1_700_000_000, 0),
+        1_700_000_000
+    );
+    assert_eq!(
+        super::inode::wall_clock_seconds(1_700_000_000, 5_999_999_999),
+        1_700_000_005
+    );
+    assert_eq!(
+        super::inode::wall_clock_seconds(1_700_000_000, u64::MAX),
+        u32::MAX
+    );
+    assert_eq!(super::inode::wall_clock_seconds(-10, 0), 0);
+}
+
+#[test]
+fn large_device_reads_bypass_the_metadata_block_cache() {
+    let inner = Arc::new(CountingDevice::new(512, vec![0x5Au8; 256 * 1024]));
+    let mut device = Ext4Device::with_cache(inner.clone(), 8, 1);
+    let mut large = vec![0u8; 128 * 1024];
+    ext4_ro::BlockDevice::read_blocks(&mut device, 0, &mut large).unwrap();
+    assert_eq!(inner.reads(), 1);
+    assert!(large.iter().all(|byte| *byte == 0x5A));
+    // A second large read goes straight to the device instead of a tiny
+    // metadata cache that would evict useful blocks.
+    ext4_ro::BlockDevice::read_blocks(&mut device, 0, &mut large).unwrap();
+    assert_eq!(inner.reads(), 2);
+
+    let mut small = [0u8; 4096];
+    ext4_ro::BlockDevice::read_blocks(&mut device, 0, &mut small).unwrap();
+    assert_eq!(inner.reads(), 3);
+    ext4_ro::BlockDevice::read_blocks(&mut device, 0, &mut small).unwrap();
+    assert_eq!(inner.reads(), 3);
+}
+
+#[test]
+fn cached_directory_listing_is_reused_and_invalidated_on_mutations() {
+    let (device, _) = writable_image();
+    let fs = Ext4Fs::new(device).unwrap();
+    let root = fs.root();
+
+    let first = root.readdir_cached().unwrap();
+    let second = root.readdir_cached().unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(first.iter().any(|entry| entry.name == "hello.txt"));
+    // A pending entry from the cached listing resolves lazily through lookup.
+    let child = root.lookup("hello.txt").unwrap();
+    assert_eq!(child.file_type(), FileType::File);
+
+    let created = root.create("new.txt", Mode::new(0o644)).unwrap();
+    assert_eq!(created.file_type(), FileType::File);
+    let after_create = root.readdir_cached().unwrap();
+    assert!(!Arc::ptr_eq(&first, &after_create));
+    assert!(after_create.iter().any(|entry| entry.name == "new.txt"));
+    assert!(after_create.iter().any(|entry| entry.name == "hello.txt"));
+    // The earlier snapshot is immutable.
+    assert!(!first.iter().any(|entry| entry.name == "new.txt"));
+
+    root.rename("new.txt", &root, "moved.txt").unwrap();
+    let after_rename = root.readdir_cached().unwrap();
+    assert!(!after_rename.iter().any(|entry| entry.name == "new.txt"));
+    assert!(after_rename.iter().any(|entry| entry.name == "moved.txt"));
+    assert!(after_rename.iter().any(|entry| entry.name == "hello.txt"));
+}
+
+#[test]
+fn adapter_mutations_pass_e2fsck_on_a_real_image() {
+    use std::process::Command;
+    if Command::new("mkfs.ext4").arg("-V").output().is_err()
+        || Command::new("e2fsck").arg("-V").output().is_err()
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("kfs-fsck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("image.ext4");
+    let output = Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-b", "4096", "-I", "256"])
+        .arg(&path)
+        .arg("16M")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len();
+    let inner = Arc::new(VecBlockDevice::from_bytes(512, bytes));
+    let device: Arc<dyn BlockDevice> = inner.clone();
+    let fs = Ext4Fs::new(device).unwrap();
+    let root = fs.root();
+
+    let big = root.create("big", Mode::new(0o644)).unwrap();
+    let payload = alloc::vec![0x5Au8; 96 * 1024];
+    assert_eq!(big.write(0, &payload).unwrap(), payload.len());
+    big.write(4096, b"patched").unwrap();
+    let sub = root.mkdir("dir", Mode::new(0o755)).unwrap();
+    let child = sub.create("child", Mode::new(0o600)).unwrap();
+    child.write(0, b"hello").unwrap();
+    let link = sub.symlink("link", "child").unwrap();
+    assert_eq!(link.read(0, &mut [0u8; 16]).unwrap(), 5);
+    sub.hard_link("hard", &big).unwrap();
+    root.rename("big", &sub, "renamed").unwrap();
+    let listed = sub.readdir_cached().unwrap();
+    assert!(listed.iter().any(|entry| entry.name == "child"));
+    sub.unlink("hard").unwrap();
+    sub.unlink("renamed").unwrap();
+    sub.unlink("link").unwrap();
+    let after_links = sub.readdir_cached().unwrap();
+    assert!(!after_links.iter().any(|entry| entry.name == "link"));
+    assert!(after_links.iter().any(|entry| entry.name == "child"));
+    sub.unlink("child").unwrap();
+    assert!(
+        !sub.readdir_cached()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == "child")
+    );
+    root.rmdir("dir").unwrap();
+    drop(child);
+    drop(link);
+    drop(big);
+    drop(sub);
+    drop(root);
+    drop(fs);
+
+    let image = inner.snapshot(0, len);
+    std::fs::write(&path, &image).unwrap();
+    let check = Command::new("e2fsck")
+        .args(["-fn"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "e2fsck failed: {}{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

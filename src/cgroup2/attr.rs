@@ -230,8 +230,11 @@ impl Attr {
         self as u64
     }
 
-    /// Attribute payload for `dir`; `pid` is the current process ID.
-    pub(crate) fn content(self, state: &State, dir: usize, pid: u64) -> Vec<u8> {
+    /// Attribute payload for `dir`.
+    ///
+    /// `cgroup.procs` and `cgroup.threads` are rendered by the inode layer so
+    /// recorded PIDs can be filtered without holding the tree lock.
+    pub(crate) fn content(self, state: &State, dir: usize) -> Vec<u8> {
         match self {
             Self::Controllers => b"cpuset cpu io memory pids\n".to_vec(),
             Self::SubtreeControl => {
@@ -248,13 +251,7 @@ impl Attr {
                 text.push('\n');
                 text.into_bytes()
             }
-            Self::Procs | Self::Threads => {
-                if pid == 0 {
-                    Vec::new()
-                } else {
-                    format!("{pid}\n").into_bytes()
-                }
-            }
+            Self::Procs | Self::Threads => Vec::new(),
             Self::Events => {
                 let frozen = state.node(dir).is_ok_and(|node| node.frozen);
                 let populated = state.populated(dir);
@@ -377,7 +374,7 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                 }
                 state.node(dir)?;
                 let before = state.populated_snapshot(dir);
-                state.node_mut(dir)?.record_pids(&pids);
+                state.migrate_pids(dir, &pids);
                 Ok(state.populated_events(&before))
             }
             Self::Threads => {
@@ -388,7 +385,7 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                 }
                 state.node(dir)?;
                 let before = state.populated_snapshot(dir);
-                state.node_mut(dir)?.record_threads(&threads);
+                state.migrate_threads(dir, &threads);
                 Ok(state.populated_events(&before))
             }
             Self::Freeze => {

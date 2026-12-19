@@ -362,7 +362,9 @@ fn metadata_getters_follow_upper_then_lower() {
     assert_eq!(hello.nlink(), 2);
     assert_eq!(hello.atime(), ATIME);
     assert_eq!(hello.mtime(), MTIME);
-    assert_eq!(hello.ctime(), MTIME);
+    // ctime follows the wall clock of the last metadata change.
+    assert_ne!(hello.ctime(), MTIME);
+    assert!(hello.ctime().tv_sec > 2);
 
     hello.truncate(5).unwrap();
     let upper_hello = fixture.upper.lookup("hello.txt").unwrap();
@@ -375,7 +377,9 @@ fn metadata_getters_follow_upper_then_lower() {
     assert_eq!(hello.nlink(), 1);
     assert_eq!(hello.atime(), Timespec::new(1, 0));
     assert_eq!(hello.mtime(), Timespec::new(2, 0));
-    assert_eq!(hello.ctime(), Timespec::new(2, 0));
+    // utimensat refreshes ctime from the wall clock, not from mtime.
+    assert_ne!(hello.ctime(), Timespec::new(2, 0));
+    assert!(hello.ctime().tv_sec > 2);
 }
 
 #[test]
@@ -398,7 +402,8 @@ fn copy_up_preserves_file_and_symlink_metadata() {
     assert_eq!(upper_hello.uid(), 1234);
     assert_eq!(upper_hello.gid(), 5678);
     assert_eq!(upper_hello.atime(), ATIME);
-    assert_eq!(upper_hello.mtime(), MTIME);
+    // The data write after copy-up advances the upper mtime.
+    assert!(upper_hello.mtime().tv_sec > MTIME.tv_sec);
 
     let link = fixture.root.lookup("lower-link").unwrap();
     assert_eq!(link.file_type(), FileType::Symlink);
@@ -441,7 +446,8 @@ fn ensure_upper_preserves_directory_metadata() {
     assert_eq!(upper_dir.uid(), 50);
     assert_eq!(upper_dir.gid(), 60);
     assert_eq!(upper_dir.atime(), Timespec::new(5, 0));
-    assert_eq!(upper_dir.mtime(), Timespec::new(6, 0));
+    // Creating a child in the upper directory advances its mtime.
+    assert!(upper_dir.mtime().tv_sec > 6);
 
     upper_dir.set_mode(Mode::new(0o700)).unwrap();
     let dir2 = fixture.root.lookup("dir").unwrap();

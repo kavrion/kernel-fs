@@ -106,17 +106,6 @@ pub(crate) fn acquire(cache: &InodeCache, inode: &Inode) -> Arc<InodeSlot> {
     slot
 }
 
-/// Refresh an already-cached inode slot, ignoring inodes with no live handle.
-///
-/// Used by mutations that update another inode (for example the link count
-/// returned by a hard link) without holding a handle to that inode.
-pub(crate) fn store(cache: &InodeCache, inode: &Inode) {
-    let map = cache.lock();
-    if let Some(slot) = map.get(&inode.ino).and_then(Weak::upgrade) {
-        slot.update(inode);
-    }
-}
-
 /// Drop the table entry when the last handle of one inode goes away.
 pub(crate) fn release(cache: &InodeCache, ino: u32, slot: &Arc<InodeSlot>) {
     let mut map = cache.lock();

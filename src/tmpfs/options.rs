@@ -13,7 +13,11 @@ use kernel_abi::types::Mode;
 use kernel_core::{KernelError, KernelResult};
 
 /// Default permission bits of a freshly created tmpfs root directory.
-pub const TMPFS_DEFAULT_ROOT_MODE: u32 = 0o755;
+///
+/// Matches Linux `tmpfs` (`ctx->mode = 0777 | S_ISVTX`): mounts that do not
+/// pass `mode=` start as sticky world-writable directories, which is required
+/// by `/dev/shm` and `/tmp` mount points used by unprivileged services.
+pub const TMPFS_DEFAULT_ROOT_MODE: u32 = 0o1777;
 /// Maximum permission bits accepted by `mode=`.
 const MAX_MODE: u32 = 0o7777;
 /// Fallback physical-memory total used by `size=NN%` before the kernel
@@ -217,7 +221,7 @@ mod tests {
         let defaults = TmpfsMountOptions::parse("").unwrap();
         assert_eq!(defaults.mode, None);
         assert_eq!(defaults.size, None);
-        assert_eq!(defaults.root_permissions(), 0o755);
+        assert_eq!(defaults.root_permissions(), 0o1777);
 
         assert_eq!(parse_size("1M").unwrap(), 1024 * 1024);
         assert_eq!(parse_size("2G").unwrap(), 2 * 1024 * 1024 * 1024);

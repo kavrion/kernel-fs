@@ -19,12 +19,17 @@
 //! back through `/sys/dev/char/4:0`. The set matches the TTY replay in
 //! `kernel/src/net/uevent.rs`. Block devices (`nvme0n1`, `vda`, `vda1`) publish the same
 //! attributes plus `size`; their `major:minor` pair and size follow the live
-//! devfs registry when the name is registered. `eth0` and `lo` publish `uevent`,
-//! `subsystem`, `ifindex`, `type` and `address` (network interfaces have no
-//! `dev`). `event0` and `event1` publish `dev`, `uevent`, `subsystem`, `name`,
-//! `phys`, `uniq`, `properties`, nested `capabilities/{ev,key,rel,abs}` and
-//! `id/{bustype,vendor,product,version}` with the Linux input major 13 (minors
-//! 64 and 65), so udev's `input_id` builtin can classify the nodes.
+//! devfs registry when the name is registered. `eth0` and `lo` come from the
+//! network hook (or the lab fallback) and publish `uevent`, `subsystem`,
+//! `ifindex`, `iflink`, `type`, `addr_len`, `addr_assign_type`, `dev_id`,
+//! `flags`, `mtu`, `address`, `operstate`, `carrier` and `speed` when present
+//! (network interfaces have no `dev`). `event0..eventN` come from the input
+//! hook (or the lab fallback) up to eight nodes and publish `dev`, `uevent`,
+//! `subsystem`, `name`, `phys`, `uniq`, `properties`, nested
+//! `capabilities/{ev,key,rel,abs,msc,sw,led,snd}` and
+//! `id/{bustype,vendor,product,version}` with the Linux input major 13
+//! (minor `64 + N`), so udev's `input_id` builtin and libinput classify the
+//! real evdev nodes.
 //! `tpm0` publishes `dev` (`10:224`), `uevent`, `subsystem`
 //! and read-only `tpm_version_major` (`2`). DRM devices (`card0` at `226:0` and
 //! `renderD128` at `226:128`) publish `dev`, `uevent`, `subsystem` plus a
@@ -60,9 +65,15 @@ use crate::vfs::{FileSystem, InodeRef};
 
 mod attr;
 mod catalog;
+mod input;
+mod net;
 mod node;
 mod uevent;
 
+#[cfg(test)]
+mod input_tests;
+#[cfg(test)]
+mod net_tests;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
@@ -70,6 +81,11 @@ mod tests;
 #[cfg(test)]
 mod tpm_tests;
 
+pub use self::input::{
+    InputAbsInfo, InputDeviceInfo, InputDevicesHook, clear_input_devices_hook,
+    set_input_devices_hook,
+};
+pub use self::net::{NetDeviceInfo, NetDevicesHook, clear_net_devices_hook, set_net_devices_hook};
 pub use self::uevent::{Uevent, UeventAction, UeventHook, clear_uevent_hook, set_uevent_hook};
 
 use node::SysNode;

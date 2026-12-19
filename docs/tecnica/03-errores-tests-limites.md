@@ -15,28 +15,28 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `path::tests::*` | 5 | normalización, join, límites, split |
 | `vfs::tests::*` + `vfs/tests/{walk,permissions,mount_api}.rs` + `vfs/permissions.rs` | 45 | resolución, symlinks y chroot, montajes anidados, `ro`, sobremontaje, bind de directorio/fichero y recursivo, `MS_REMOUNT`/`MS_MOVE`, umount normal y detach, identidad de caché y snapshots; walk con permisos (search), DAC owner/group/other, grupos suplementarios, root/capabilities, execute bits, open/create/write/truncate, sticky/rename, `open_as`/`resolve_as`; namespaces clonados aislados, atributos recursivos, árboles detached y `mount_fs_with_data` con opciones tmpfs |
 | `mount::tests::*` + `mount/attrs.rs` | 19 | flags y máscara mutable, cobertura de prefijos y de componentes, IDs únicos, bind/move sobre `MountPoint` y montajes anidados; `MOUNT_ATTR_*`, `MountAttrUpdate`, atime, máscaras disjuntas y rechazos (`IDMAP`/bits desconocidos) |
-| `tmpfs::tests::*` + `tmpfs/tests/{options,size}.rs` + `tmpfs/options.rs` | 30 | crear/leer/escribir, sparse, truncate, readdir, errores, identidad de caché, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs (`user.*`, flags, límites, hard links y `ENODATA`); parseo `mode=`/`size=` (octal, K/M/G binario, duplicados, inválidos), aplicación a la raíz, contabilidad de bytes vivos, `ENOSPC`, `EFBIG` antes del cargo, shrink/unlink/hard links y `with_mount_data` |
+| `tmpfs::tests::*` + `tmpfs/tests/{options,size}.rs` + `tmpfs/options.rs` | 32 | crear/leer/escribir, sparse, truncate, readdir, errores, identidad de caché, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs (`user.*`, flags, límites, hard links y `ENODATA`); parseo `mode=`/`size=` (octal, K/M/G binario, duplicados, inválidos), aplicación a la raíz, contabilidad de bytes vivos, `ENOSPC`, `EFBIG` antes del cargo, shrink/unlink/hard links, `with_mount_data` y timestamps con avance de reloj (`wall_clock_timespec`, create/write/truncate/set_times y mutaciones de directorio) |
 | `cpio_fs::tests::*` | 8 | índice por prefijo, inos deterministas, `cache_id`, symlinks, `EROFS` |
-| `procfs::tests::*` | 14 | backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `proc_sys` incluido hostname/domainname |
+| `procfs::tests::*` | 15 | backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `proc_sys` incluido hostname/domainname y seguimiento VFS de `/proc/self/exe` |
 | `procfs::fdinfo_tests::*` | 4 | formato `pos:`/`flags:`/`mnt_id:`/`ino:`/`Pid:`, listado dinámico, `lookup` de fd cerrado y contenido del backend |
 | `procfs::login_node_tests::*` | 4 | `uid_map` del namespace inicial, filas de `limits`, ciclo leer/truncate/escribir de `loginuid` y `EROFS` del resto |
 | `devfs::tests::*` + `devfs::tests::symlink::*` + `devfs::nodes::tests::*` | 27 | árbol y modos de nodos (once nodos, con `tty0` de consola `4:0`), null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, `readdir` dinámico, validación de nombres y metadata mutable (`set_mode`/`set_owner`); 7 tests de symlinks (creación, payload, metadatos, follow/nofollow y cadenas en VFS, duplicados y colisiones en ambos sentidos, nombres/targets inválidos, poda en directorios dinámicos, `unlink`/`rmdir` y reset) y el test de `tpm0` (`10:224`) |
 | `devpts::tests::*` | 4 | montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS` |
 | `char::tests::*` | 2 | tokens de mapping (retain/release por página) y validación de nombres |
 | `ext4::tests::*` | 7 | magic, geometría, offsets, extents, `mount_ro` |
-| `ext4_fs::tests::*` | 15 | adaptador de dispositivo, caché de bloques del dispositivo (aciertos, read-ahead, fallback y invalidación por escritura), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, overrides persistentes, aislamiento entre montajes, `EROFS`, dispositivo sin cambios, lecturas cacheadas y coherencia de inodo/tamaño/metadatos entre handles tras `write`/`truncate` |
-| `ext4_fs::block_cache::tests::*` | 6 | aciertos y read-ahead de bloques contiguos, lecturas sub-bloque, fallback al final del dispositivo, invalidación exacta por rangos y troceo de rangos mayores |
+| `ext4_fs::tests::*` | 16 | adaptador de dispositivo, caché de bloques del dispositivo (aciertos, read-ahead, fallback, escritura diferida hasta barrera y actualización de entradas cacheadas), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, overrides persistentes, aislamiento entre montajes, `EROFS`, dispositivo sin cambios, lecturas cacheadas, coherencia de inodo/tamaño/metadatos entre handles tras `write`/`truncate` y mutaciones del adaptador verificadas con `e2fsck -fn` sobre una imagen real |
+| `ext4_fs::block_cache::tests::*` | 7 | aciertos y read-ahead de bloques contiguos, lecturas sub-bloque, fallback al final del dispositivo, invalidación exacta por rangos, troceo de rangos mayores, escritura diferida con `flush_dirty` y volcado de entradas sucias al expulsar |
 | `ext4_fs::inode_cache::tests::*` | 3 | slots compartidos/refrescados por inodo, visibilidad de actualizaciones con tamaño atómico y retirada de la entrada `Weak` al soltar el último handle |
-| `ext4_fs::dir_cache::tests::*` | 4 | `DirLookup::Hit`/`Absent`/no cacheado, invalidación de directorio con devolución del presupuesto, expulsión LRU al superar el presupuesto y rechazo de directorios mayores que el presupuesto |
+| `ext4_fs::dir_cache::tests::*` | 5 | `DirLookup::Hit`/`Pending`/`Absent`/no cacheado, invalidación de directorio con devolución del presupuesto, expulsión LRU al superar el presupuesto, rechazo de directorios mayores que el presupuesto y resolución perezosa/parcial sin ausencias falsas |
 | `ext4_fs::meta::tests::*` | 3 | merge de modo conservando `S_IFMT`, actualizaciones parciales de metadata y aislamiento de tablas por montaje |
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
 | `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
 | `overlay::tests::*` | 39 | lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY` |
-| `sysfs::tests::*` + `sysfs::uevent::tests::*` + `sysfs::replay_tests::*` + `sysfs::tpm_tests::*` | 30 | clases tty/block/net/input/tpm/drm, symlinks de clase y `/sys/dev/{char,block}`, atributos y los cinco tty del replay, `lo`/`eth0` en `net` (`ifindex`/`type`/`address` y `uevent` con `INTERFACE`/`IFINDEX`), `tpm0` (`10:224`, versión 2), `card0`/`renderD128` con padre virtio `device/` (`subsystem` a `/sys/bus/virtio`, `uevent` `PCI_SLOT_NAME` y `vendor`/`device`/`revision`/`subsystem_*`), escritura/validación de `uevent` y hook, evento canónico, `EROFS`, inodos únicos y VFS |
-| `cgroup2::tests::*` + `tests/{attributes,memory,pids,tree,events,cpu}.rs` | 23 | inventario de atributos, `memory.*`/`pids.*`/`cpu.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, `cgroup.events`/`populated`/`frozen`/`Removed` con hook fuera de lock, orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` saturante y `CpuStatHook`, hooks de proceso y VFS |
+| `sysfs::tests::*` + `sysfs::uevent::tests::*` + `sysfs::replay_tests::*` + `sysfs::tpm_tests::*` + `sysfs::input_tests::*` + `sysfs::net_tests::*` + modelos input/net | 39 | clases tty/block/net/input/tpm/drm, symlinks de clase y `/sys/dev/{char,block}`, catálogo dinámico de input (`event0..event7`, capacidades reales, tope, vaciado, fallback) y net (atributos estándar, `speed`, vaciado, fallback), los cinco tty del replay, `tpm0` (`10:224`, versión 2), `card0`/`renderD128` con padre virtio `device/`, escritura/validación de `uevent` y hook, evento canónico, `EROFS`, inodos únicos y VFS |
+| `cgroup2::tests::*` + `tests/{attributes,memory,pids,tree,events,cpu}.rs` | 26 | inventario de atributos, `memory.*`/`pids.*`/`cpu.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, `cgroup.events`/`populated`/`frozen`/`Removed` con hook fuera de lock, orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` saturante y `CpuStatHook`, hooks de proceso y VFS |
 | `block::tests::*` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura reenviada y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
-| **Total** | **343** | |
+| **Total** | **367** | |
 
 ## 3. Limitaciones y próximos pasos
 
@@ -94,18 +94,20 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   pendiente. `set_mode` conserva `S_IFMT`, `set_times` trata `None` como
   `UTIME_OMIT` y los tres setters devuelven `EROFS` si el dispositivo es de
   solo lectura; el kernel corta antes las rutas `RDONLY` con `EROFS`. El
-  adaptador tiene caché de bloques directa de 2 MiB (512 entradas de 4 KiB,
-  read-ahead de 8 bloques/32 KiB, invalidación en `write_blocks`), caché de
-  inodos con `Weak<InodeSlot>` (los slots los poseen handles y caché de
-  directorios; `release` retira la entrada débil al soltar el último handle) y
-  caché de directorios por montaje (`dir_cache.rs`, `BTreeMap<String,
-  Arc<InodeSlot>>` por inodo de directorio, 16384 entradas con LRU,
-  `DirLookup::Hit`/`Absent`, invalidación en create/mkdir/unlink/rmdir/symlink/
-  hard_link/rename); `lookup` la consulta y la rellena con `readdir_inode`. El
-  VFS sigue sin dentry cache global; `write`/`truncate` actualizan el slot y
-  notifican el page cache. Sin journal, xattrs, ACLs ni `mknod`; `nlink` sigue
-  en el default 1 y `ctime` no cambia con las mutaciones de metadata (sí con
-  `write`/`truncate`).
+  adaptador tiene caché de bloques LRU de 2 MiB (512 entradas de 4 KiB,
+  read-ahead de 8 bloques/32 KiB, escritura diferida en caché con volcado
+  coalescido en `barrier` y bypass >= 64 KiB), caché de inodos con
+  `Weak<InodeSlot>` (los slots los poseen handles y caché de directorios;
+  `release` retira la entrada débil al soltar el último handle) y caché de
+  directorios por montaje (`dir_cache.rs`, entradas `Ready`/`Pending`, 16384
+  entradas con LRU, `DirLookup::Hit`/`Pending`/`Absent`, entradas parciales y
+  resolución perezosa en `lookup`, invalidación en `rename`); `lookup` la
+  consulta y `readdir` la siembra con el listado. El VFS sigue sin dentry
+  cache global; `write`/`truncate` actualizan el slot y notifican el page
+  cache. `ext4-ro` reutiliza el bloque de tabla de inodos y las mutaciones usan
+  sus APIs por inodo. Sin journal, xattrs, ACLs ni `mknod`; `nlink` sigue en el
+  default 1 y `ctime` no cambia con las mutaciones de metadata en memoria (sí
+  con `write`/`truncate`).
 - overlay funciona sobre dos `InodeRef` y soporta whiteouts, copy-up de datos/
   metadatos/xattrs, symlink, hard links, rename de ficheros y
   `chmod`/`chown`/`utimensat`; le faltan workdir transaccional, ACLs, opaque
@@ -175,11 +177,10 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   contadores de laboratorio; `memory.max`/`high`/`low`/`min`,
   `memory.swap.max`, `pids.max`, `cpu.max` y `cpu.weight` se guardan pero no se
   aplican. `cpu.stat` solo refleja los contadores de `CgroupHandle` o del hook
-  `CpuStatHook`. Los PIDs de `cgroup.procs` y los TIDs de `cgroup.threads` se
-  deduplican por nodo y no hay notificación de salida: sobreviven hasta el
-  `rmdir`, que no comprueba su presencia; `rmdir` emite `Removed` antes de
-  soltar el nodo y después los eventos `Populated` del padre. `cgroup.events`
-  avisa `Populated`/`Frozen` por hook sin locks; la raíz informa `populated 2`
-  por compatibilidad histórica y no emite eventos de población; el resto usa
-  `0`/`1`. `cgroup.procs` de lectura sigue devolviendo el PID actual del hook y
-  no la lista registrada.
+  `CpuStatHook`. `cgroup.procs`/`cgroup.threads` migran PIDs/TIDs entre nodos y
+  filtran los que `pid_exists` da por muertos; `cgroup.events:populated` y
+  `pids.current` cuentan solo vivos. Owner/modo por nodo y atributo permiten la
+  delegación de systemd y `/proc/<pid>/cgroup` se sirve con `PidCgroupHook` y
+  herencia por `ppid`. `rmdir` emite `Removed` antes de soltar el nodo y después
+  los eventos `Populated` del padre; la raíz informa `populated 2` por
+  compatibilidad histórica y no emite eventos de población.

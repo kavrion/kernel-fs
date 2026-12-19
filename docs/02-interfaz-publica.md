@@ -5,7 +5,8 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
 
 - `vfs`: traits `Inode`, `File`, `FileSystem` y `Mount`; `InodeFile`; `Vfs`
   sobre `MountNamespace` (montajes, `resolve*`, `open_as`, `create_as`,
-  `mkdir_as`, `unlink_as`, `rmdir_as`, `parent_as`, `mount_snapshot`,
+  `mkdir_as`, `unlink_as`, `rmdir_as`, `parent_as`, `mount_snapshot` y
+  `mount_snapshot_absolute` para paths canónicos,
   `mount_fs`, `umount`, `set_propagation`, `set_mount_attrs`, `open_tree`,
   `clone_mount_tree`, `attach_mount_tree`), variantes `walk_mount_as`/
   `walk_mount_nofollow_as`, permisos POSIX DAC (`Credentials`, `AccessMode`,
@@ -16,10 +17,11 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `put_child`, `set_parent`, `rename` (default take/put; 9p usa `Trenameat`),
   `materialize_upper`, `add_link`, `drop_link`, `set_mode`, `set_owner` y
   `set_times`, identidad `cache_id`/`cache_sharable`/`shared_writable`/
-  `filesystem_id`/`relative_path`, y xattrs
+  `filesystem_id`/`relative_path`, `readdir_cached` (snapshot compartido
+  `Arc<Vec<DirEntry>>`, por defecto envuelve `readdir`) y xattrs
   `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr`, todos con defaults
   seguros para drivers read-only (`NotSupported` o `EOPNOTSUPP`).
-- `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name` y límites
+- `path`: `normalize`, `resolve_at`, `split_parent`, `validate_name`, `is_normalized_absolute` y límites
   (`MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`).
 - `mount`: `MountFlags` (`RDONLY`, `NOEXEC`, `NOSUID`, ...), `MountPoint`
   (`id` monotónico nunca 0, `bind_at`, `moved_to`, `set_flags`, `covers`),
@@ -36,7 +38,8 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
 - `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, symlinks y FIFOs;
   lectura, escritura, truncado, `lookup`, `readdir`, `unlink`, `rmdir`,
   `mknod` (`S_IFREG` vacío y `S_IFIFO`; char/block/socket `EOPNOTSUPP`),
-  `symlink`/`readlink`, hard links con `nlink`, `take_child`/`put_child` para
+  `readdir_cached` con snapshot compartido invalidado por mutaciones de
+  namespace, `symlink`/`readlink`, hard links con `nlink`, `take_child`/`put_child` para
   rename, metadatos mutables (`chmod`, `chown`, `set_times`) y xattrs
   `user.*` (nombre <= 255 bytes, valor/lista <= 64 KiB, presupuesto de 64 KiB
   por inodo y flags `CREATE`/`REPLACE`). Opciones de montaje con
@@ -80,14 +83,20 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   sobre una tabla de overrides en memoria compartida por montaje
   (`ext4_fs/meta.rs`); no hay persistencia en disco y en RO esos setters
   devuelven `EROFS`. `Ext4Device` incorpora una caché de bloques de 4 KiB por
-  montaje (2 MiB, read-ahead de 32 KiB e invalidación en `write_blocks`); cada
-  `Ext4Inode` comparte un `InodeSlot` cacheado con su tamaño atómico,
+  montaje (2 MiB, LRU, read-ahead de 32 KiB, lecturas/escrituras >= 64 KiB
+  directas, escritura diferida en caché y volcado coalescido en `barrier`);
+  cada `Ext4Inode` comparte un `InodeSlot` cacheado con su tamaño atómico,
   actualizado tras `write`/`truncate`, y la tabla de inodos guarda
   `Weak<InodeSlot>`; el montaje mantiene además una caché de directorios
-  (`ext4_fs/dir_cache.rs`, LRU acotada a 16384 entradas, invalidada en las
-  mutaciones) que `lookup` consulta y rellena con `readdir_inode`. El montaje
-  de arranque sigue siendo RO; el RW es explícito. Sin journal ni htree
-  (ADR-0019); el VFS no tiene dentry cache global.
+  perezosa (`ext4_fs/dir_cache.rs`, LRU acotada a 16384 entradas, entradas
+  `Ready`/`Pending` y parciales, snapshot de listado y invalidación completa en
+  create/mkdir/unlink/rmdir/symlink/hard_link/rename) que `lookup` consulta y
+  `readdir_cached` rellena con `readdir` en streaming sobre
+  `Ext4::for_each_entry_in`; `getdents` del kernel empaqueta ese snapshot sin
+  reconstruir el directorio. Las mutaciones usan las APIs por inodo de
+  `ext4-ro` (`*_at`, `readlink_ino`, `for_each_entry_in`). El montaje de arranque
+  sigue siendo RO; el RW es explícito. Sin journal ni htree (ADR-0019); el VFS
+  no tiene dentry cache global.
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
 - `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L read-write
@@ -103,14 +112,23 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `NotSupported` y `cache_id` sigue siendo `None`.
 - `procfs`: `ProcFs` con backend dinámico inyectable (`ProcBackend`):
   `uptime`, `meminfo`, `version`, `cmdline`, `filesystems`, `mounts`,
-  `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fdinfo,loginuid,uid_map,limits}`,
-  `/proc/<pid>/ns/{mnt,uts}` y alias `/proc/self`; mantiene un árbol estático de
-  fallback si no hay backend. Los enlaces mágicos `mnt:[id]`/`uts:[id]` de
+  `/proc/<pid>/{stat,status,cmdline,maps,exe,fd,fdinfo,cgroup,loginuid,uid_map,limits}`,
+  `/proc/sys/kernel/{hostname,domainname,ostype,osrelease,version,cap_last_cap,random/boot_id}`,
+  `/proc/sys/fs/{file-max,nr_open}`,
+  `/proc/sys/net/ipv4/ping_group_range`,
+  `/proc/<pid>/ns/{mnt,uts}` y alias `/proc/self`; `cgroup_for(pid)` permite al
+  backend real publicar `0::<ruta>` y `ping_group_range`/
+  `set_ping_group_range` exponer el rango efectivo de sockets ping;
+  `/proc/<pid>/status` incluye `CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb`
+  desde `ProcProcess`; mantiene un árbol estático de fallback si no hay
+  backend. Los enlaces mágicos `mnt:[id]`/`uts:[id]` de
   `ns/` los resuelve `kernel` en la resolución de paths y en `access`.
   `fdinfo/<fd>` usa `ProcBackend::fdinfo` y el snapshot `ProcFdInfo` (`pos`,
   `flags`, `mnt_id`, `ino` y `pid` opcional para pidfds); `loginuid` admite
   escritura/truncate validados, `uid_map` sirve el namespace inicial y `limits`
-  la tabla de rlimits.
+  la tabla de rlimits. El backend recorta el prefijo del root lógico al
+  responder `readlink` de `exe`, de modo que seguir `/proc/self/exe` dentro de
+  un `chroot` resuelve el ejecutable real.
 - `char`: contrato mínimo y object-safe `CharDevice`
   (`read`/`write`/`ioctl`/`poll`/`mmap`/`open`/`is_tty`) y `DeviceMapping`
   (`len`, `page_physical`, `retain`, `release`) para memoria de dispositivo
@@ -157,7 +175,10 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   textual lower/upper/work para el futuro parser de datos de montaje.
 - `cgroup2`: `Cgroup2Fs` monta la jerarquía unificada en memoria y
   `Cgroup2Mount`/`CgroupHandle` permiten conservar el árbol y sumar CPU
-  (`add_cpu_usage`/`add_cpu_time`). Expone los atributos core
+  (`add_cpu_usage`/`add_cpu_time`). Guarda owner/modo por directorio y atributo
+  (delegación de systemd), migra PIDs entre nodos, filtra muertos/zombis y
+  notifica migraciones con `set_pid_cgroup_hook` para `/proc/<pid>/cgroup`.
+  Expone los atributos core
   (`cgroup.controllers`, `cgroup.subtree_control`, `cgroup.procs`,
   `cgroup.threads`, `cgroup.events`, `cgroup.type`, `cgroup.max.*`,
   `cgroup.stat`, `cgroup.kill`, `cgroup.freeze`, `cgroup.pressure`) y los de
@@ -181,18 +202,26 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `renderD128` con un padre virtio `device/` (`subsystem` relativo a
   `/sys/bus/virtio`, `uevent` con `PCI_SLOT_NAME=0000:00:01.0` y
   `vendor`/`device`/`revision`/`subsystem_vendor`/`subsystem_device`) para
-  libdrm. La clase `net` publica `lo` (ifindex 1, `ARPHRD_LOOPBACK` 772,
-  dirección `00:00:00:00:00:00`) y `eth0` (ifindex 2, `ARPHRD_ETHER` 1) con
-  `uevent`, `subsystem`, `ifindex`, `type` y `address`; su `uevent` emite
-  `INTERFACE=<nombre>\nIFINDEX=<n>\n`, y el snapshot
-  `NETLINK_KOBJECT_UEVENT` incluye ambos con `INTERFACE` e `IFINDEX`. La clase
+  libdrm. La clase `net` obtiene las interfaces del hook
+  `NetDevicesHook`/`set_net_devices_hook` (fallback de laboratorio `lo`/`eth0`)
+  y publica `uevent`, `subsystem`, `ifindex`, `iflink`, `type`, `addr_len`,
+  `addr_assign_type`, `dev_id`, `flags`, `mtu`, `address`, `operstate`,
+  `carrier` y `speed` cuando existe; su `uevent` emite
+  `INTERFACE=<nombre>\nIFINDEX=<n>\n`. La clase `input` obtiene hasta ocho
+  nodos `event0..eventN` del hook `InputDevicesHook`/`set_input_devices_hook`
+  (fallback de laboratorio `event0` teclado y `event1` puntero) con `dev`,
+  `uevent`, `subsystem`, `name`, `phys`, `uniq`, `properties`,
+  `capabilities/{ev,key,rel,abs,msc,sw,led,snd}` e
+  `id/{bustype,vendor,product,version}`; major 13 y minor `64 + N`. La clase
   `tty` publica los cinco nodos del replay (`console`, `ptmx`, `tty`, `tty1`,
   `ttyS0`); la clase `tpm` publica `tpm0` (`dev=10:224`, `uevent`, `subsystem`,
   `tpm_version_major=2`). `uevent` es `0644` y acepta `add`, `remove`,
   `change`, `move`, `online`, `offline`, `bind` y `unbind`, con UUID y
   argumentos `KEY=VALUE` opcionales; `truncate` se acepta como en kernfs y el
   resto de atributos y el árbol devuelven `EROFS`.
-  `set_uevent_hook`/`clear_uevent_hook`, `Uevent`, `UeventHook` y
-  `UeventAction` exponen la re-emisión hacia el productor de uevents del
-  kernel; los enlaces (`subsystem`, `/sys/dev/*`, `/sys/class/*`) se sirven con
-  `readlink`.
+  `set_uevent_hook`/`clear_uevent_hook`, `Uevent`, `UeventAction`,
+  `UeventHook`, `InputDeviceInfo`, `InputAbsInfo`, `InputDevicesHook`,
+  `set_input_devices_hook`, `clear_input_devices_hook`, `NetDeviceInfo`,
+  `NetDevicesHook`, `set_net_devices_hook` y `clear_net_devices_hook` forman
+  la API pública de hooks; los enlaces (`subsystem`, `/sys/dev/*`,
+  `/sys/class/*`) se sirven con `readlink`.
