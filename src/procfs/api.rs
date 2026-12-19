@@ -57,6 +57,14 @@ pub struct ProcProcess {
     pub sgid: u32,
     /// Filesystem group ID.
     pub fsgid: u32,
+    /// Blocked signal mask (`SigBlk`).
+    pub signal_blocked: u64,
+    /// Per-thread pending signal mask (`SigPnd`).
+    pub signal_pending: u64,
+    /// Explicitly ignored signal mask (`SigIgn`).
+    pub signal_ignored: u64,
+    /// Caught signal handlers mask (`SigCgt`).
+    pub signal_caught: u64,
 }
 /// Per-descriptor metadata for `/proc/<pid>/fdinfo/<fd>`.
 ///

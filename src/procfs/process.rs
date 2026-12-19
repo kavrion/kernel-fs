@@ -355,7 +355,14 @@ CapAmb:\t{:016x}\n",
         process.cap_bounding,
         process.cap_ambient,
     ));
-    text.push_str("SigQ:\t0/0\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n");
+    text.push_str(&format!(
+        "SigQ:\t0/0\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n",
+        process.signal_pending,
+        process.signal_pending,
+        process.signal_blocked,
+        process.signal_ignored,
+        process.signal_caught,
+    ));
     text.push_str("Cpus_allowed:\t00000001\nCpus_allowed_list:\t0\nMems_allowed:\t00000001\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n");
     text.into_bytes()
 }

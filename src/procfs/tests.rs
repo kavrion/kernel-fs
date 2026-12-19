@@ -86,6 +86,10 @@ impl ProcBackend for MockBackend {
                 egid: 0,
                 sgid: 0,
                 fsgid: 0,
+                signal_blocked: 0,
+                signal_pending: 0,
+                signal_ignored: 0,
+                signal_caught: 0,
             }),
             42 => Some(ProcProcess {
                 pid: 42,
@@ -114,6 +118,10 @@ impl ProcBackend for MockBackend {
                 egid: 2001,
                 sgid: 2002,
                 fsgid: 2003,
+                signal_blocked: 0x2,
+                signal_pending: 0x4,
+                signal_ignored: 0x8,
+                signal_caught: 0x1,
             }),
             _ => None,
         }
@@ -338,6 +346,10 @@ fn self_resolves_to_the_backend_pid_and_reads_live_files() {
     assert!(contains(&status, b"CapEff:\t0000000000000101\n"));
     assert!(contains(&status, b"CapBnd:\t000001ffffffffff\n"));
     assert!(contains(&status, b"CapAmb:\t0000000000000010\n"));
+    assert!(contains(&status, b"SigPnd:\t0000000000000004\n"));
+    assert!(contains(&status, b"SigBlk:\t0000000000000002\n"));
+    assert!(contains(&status, b"SigIgn:\t0000000000000008\n"));
+    assert!(contains(&status, b"SigCgt:\t0000000000000001\n"));
     assert!(!contains(&status, b"ffffffffffffffff"));
 
     let stat = read_all(&self_dir.lookup("stat").unwrap());

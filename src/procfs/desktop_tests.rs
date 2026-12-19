@@ -82,6 +82,10 @@ fn process(pid: u64, ppid: u64, state: u8, uid: u32) -> ProcProcess {
         egid: uid,
         sgid: uid,
         fsgid: uid,
+        signal_blocked: 0,
+        signal_pending: 0,
+        signal_ignored: 0,
+        signal_caught: 0,
     }
 }
 
