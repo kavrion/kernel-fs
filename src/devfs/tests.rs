@@ -398,15 +398,27 @@ fn block_device_names_are_validated() {
 }
 
 #[test]
-fn writable_registration_reports_eopnotsupp() {
+fn writable_block_nodes_accept_sector_writes_and_flush() {
     let _guard = TEST_LOCK.lock();
     reset_block_devices();
     let root = mounted();
-    register_block_device("vdz", pattern_device(1), SECTOR_SIZE, false).unwrap();
+    register_block_device("vdz", pattern_device(2), 2 * SECTOR_SIZE, false).unwrap();
     let node = root.lookup("vdz").unwrap();
     assert_eq!(
         node.write(0, b"x").err().unwrap(),
-        KernelError::Abi(Errno::EOPNOTSUPP)
+        KernelError::InvalidArgument
+    );
+    let mut payload = [0u8; 512];
+    payload[..4].copy_from_slice(b"test");
+    assert_eq!(node.write(SECTOR_SIZE, &payload).unwrap(), 512);
+    let mut readback = [0u8; 512];
+    assert_eq!(node.read(SECTOR_SIZE, &mut readback).unwrap(), 512);
+    assert_eq!(readback, payload);
+    assert_eq!(node.sync(), Ok(()));
+    // Out-of-bounds writes are rejected.
+    assert_eq!(
+        node.write(2 * SECTOR_SIZE, &payload).err().unwrap(),
+        KernelError::InvalidArgument
     );
     reset_block_devices();
 }

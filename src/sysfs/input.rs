@@ -22,7 +22,7 @@ pub const INPUT_MAJOR: u32 = 13;
 /// Minor of `event0`; device `slot` uses `INPUT_MINOR_BASE + slot`.
 pub const INPUT_MINOR_BASE: u32 = 64;
 /// Maximum evdev nodes published under `/sys/class/input`.
-pub const MAX_INPUT_DEVICES: usize = 8;
+pub const MAX_INPUT_DEVICES: usize = 32;
 /// Number of 64-bit words in the key-capability bitmap (`KEY_CNT = 0x300`).
 pub const INPUT_KEY_WORDS: usize = 12;
 /// Number of absolute axes tracked by the evdev ioctl surface (`ABS_MAX + 1`).
@@ -57,6 +57,7 @@ pub struct InputDeviceInfo {
     pub sw_bits: u64,
     pub led_bits: u64,
     pub snd_bits: u64,
+    pub ff_bits: u64,
     pub prop_bits: u64,
     pub abs_info: [InputAbsInfo; INPUT_ABS_COUNT],
 }
@@ -79,6 +80,7 @@ impl Default for InputDeviceInfo {
             sw_bits: 0,
             led_bits: 0,
             snd_bits: 0,
+            ff_bits: 0,
             prop_bits: 0,
             abs_info: [InputAbsInfo::default(); INPUT_ABS_COUNT],
         }
@@ -201,6 +203,7 @@ fn lab_devices() -> Vec<InputDeviceInfo> {
             sw_bits: 0,
             led_bits: 0,
             snd_bits: 0,
+            ff_bits: 0,
             prop_bits: 0,
             abs_info: zero_abs,
         },
@@ -220,6 +223,7 @@ fn lab_devices() -> Vec<InputDeviceInfo> {
             sw_bits: 0,
             led_bits: 0,
             snd_bits: 0,
+            ff_bits: 0,
             prop_bits: 0x0000_0001,
             abs_info: zero_abs,
         },

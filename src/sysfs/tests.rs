@@ -85,7 +85,12 @@ fn root_lists_class_devices_and_fs() {
     let root = mounted();
     assert_eq!(root.file_type(), FileType::Dir);
     assert_eq!(root.ino(), Ino::new(ROOT_INO));
-    expect_names(&root, &[".", "..", "bus", "class", "dev", "devices", "fs"]);
+    expect_names(
+        &root,
+        &[
+            ".", "..", "bus", "class", "dev", "devices", "firmware", "fs", "module",
+        ],
+    );
     assert_eq!(root.lookup("missing").err(), Some(KernelError::NotFound));
 }
 
@@ -200,13 +205,29 @@ fn dev_links_keep_a_distinct_inode_from_the_target() {
 }
 
 #[test]
-fn class_lists_the_six_subsystems() {
+fn class_lists_the_device_subsystems() {
     let root = mounted();
     let class = root.lookup("class").unwrap();
     assert_eq!(class.ino(), Ino::new(CLASS_INO));
     expect_names(
         &class,
-        &[".", "..", "tty", "block", "net", "input", "tpm", "drm"],
+        &[
+            ".",
+            "..",
+            "tty",
+            "block",
+            "net",
+            "input",
+            "tpm",
+            "drm",
+            "sound",
+            "backlight",
+            "power_supply",
+            "thermal",
+            "hwmon",
+            "leds",
+            "rfkill",
+        ],
     );
     assert_eq!(class.lookup("missing").err(), Some(KernelError::NotFound));
 
@@ -214,7 +235,23 @@ fn class_lists_the_six_subsystems() {
     assert_eq!(virtual_root.ino(), Ino::new(DEVICES_VIRTUAL_INO));
     expect_names(
         &virtual_root,
-        &[".", "..", "tty", "block", "net", "input", "tpm", "drm"],
+        &[
+            ".",
+            "..",
+            "tty",
+            "block",
+            "net",
+            "input",
+            "tpm",
+            "drm",
+            "sound",
+            "backlight",
+            "power_supply",
+            "thermal",
+            "hwmon",
+            "leds",
+            "rfkill",
+        ],
     );
     assert_eq!(
         lookup(&root, "devices").ino(),

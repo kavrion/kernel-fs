@@ -58,6 +58,11 @@ pub(super) enum Attribute {
     Uniq,
     Properties,
     Active,
+    Status,
+    Modes,
+    Edid,
+    Enabled,
+    Dpms,
 }
 
 static TTY_ATTRS: [Attribute; 4] = [
@@ -103,7 +108,17 @@ static TPM_ATTRS: [Attribute; 4] = [
     Attribute::Subsystem,
     Attribute::TpmVersionMajor,
 ];
-static DRM_ATTRS: [Attribute; 3] = [Attribute::Dev, Attribute::Uevent, Attribute::Subsystem];
+static NO_ATTRS: [Attribute; 0] = [];
+static DRM_ATTRS: [Attribute; 8] = [
+    Attribute::Dev,
+    Attribute::Uevent,
+    Attribute::Subsystem,
+    Attribute::Status,
+    Attribute::Modes,
+    Attribute::Edid,
+    Attribute::Enabled,
+    Attribute::Dpms,
+];
 
 impl Attribute {
     /// Attributes listed by the canonical device directory.
@@ -118,6 +133,13 @@ impl Attribute {
             Class::Input => &INPUT_ATTRS,
             Class::Tpm => &TPM_ATTRS,
             Class::Drm => &DRM_ATTRS,
+            Class::Sound
+            | Class::Backlight
+            | Class::PowerSupply
+            | Class::Thermal
+            | Class::Hwmon
+            | Class::Leds
+            | Class::Rfkill => &NO_ATTRS,
         }
     }
 
@@ -145,6 +167,11 @@ impl Attribute {
             "uniq" => Some(Self::Uniq),
             "properties" => Some(Self::Properties),
             "active" => Some(Self::Active),
+            "status" => Some(Self::Status),
+            "modes" => Some(Self::Modes),
+            "edid" => Some(Self::Edid),
+            "enabled" => Some(Self::Enabled),
+            "dpms" => Some(Self::Dpms),
             _ => None,
         }
     }
@@ -154,9 +181,12 @@ impl Attribute {
     /// `active` is a virtual-terminal attribute: Linux exposes it on `tty0`,
     /// the active VT device used by systemd-logind, not on every tty.
     pub(super) fn applies(self, _class: Class, device: &Device) -> bool {
+        let connector = matches!(&device.kind, DeviceKind::DrmConnector { .. });
         match self {
             Self::Active => matches!(&device.kind, DeviceKind::Tty { .. }) && device.name == "tty0",
             Self::Speed => matches!(&device.kind, DeviceKind::Net { info } if info.speed.is_some()),
+            Self::Dev => !connector,
+            Self::Status | Self::Modes | Self::Edid | Self::Enabled | Self::Dpms => connector,
             _ => true,
         }
     }
@@ -185,6 +215,11 @@ impl Attribute {
             Self::Uniq => "uniq",
             Self::Properties => "properties",
             Self::Active => "active",
+            Self::Status => "status",
+            Self::Modes => "modes",
+            Self::Edid => "edid",
+            Self::Enabled => "enabled",
+            Self::Dpms => "dpms",
         }
     }
 
@@ -213,6 +248,11 @@ impl Attribute {
             Self::Uniq => 5,
             Self::Properties => 6,
             Self::Active => 3,
+            Self::Status => 3,
+            Self::Modes => 4,
+            Self::Edid => 5,
+            Self::Enabled => 6,
+            Self::Dpms => 7,
         }
     }
 
@@ -325,7 +365,46 @@ impl Attribute {
                 .kind
                 .numbers()
                 .filter(|_| device.name == "tty0")
-                .map(|_| b"tty1\n".to_vec()),
+                .map(|_| {
+                    let mut text = super::vt::active_tty().into_bytes();
+                    if !text.ends_with(b"\n") {
+                        text.push(b'\n');
+                    }
+                    text
+                }),
+            Self::Status => match &device.kind {
+                DeviceKind::DrmConnector { info } => {
+                    Some(format!("{}\n", info.status).into_bytes())
+                }
+                _ => None,
+            },
+            Self::Modes => match &device.kind {
+                DeviceKind::DrmConnector { info } => {
+                    let mut out = Vec::new();
+                    for mode in &info.modes {
+                        out.extend_from_slice(mode.as_bytes());
+                        out.push(b'\n');
+                    }
+                    Some(out)
+                }
+                _ => None,
+            },
+            Self::Edid => match &device.kind {
+                DeviceKind::DrmConnector { info } => Some(info.edid.clone()),
+                _ => None,
+            },
+            Self::Enabled => match &device.kind {
+                DeviceKind::DrmConnector { info } => Some(if info.enabled {
+                    b"enabled\n".to_vec()
+                } else {
+                    b"disabled\n".to_vec()
+                }),
+                _ => None,
+            },
+            Self::Dpms => match &device.kind {
+                DeviceKind::DrmConnector { info } => Some(format!("{}\n", info.dpms).into_bytes()),
+                _ => None,
+            },
         }
     }
 }
@@ -376,13 +455,14 @@ pub(super) enum SubAttr {
     Sw,
     Led,
     Snd,
+    Ff,
     Bustype,
     Vendor,
     Product,
     Version,
 }
 
-static CAPABILITY_ATTRS: [SubAttr; 8] = [
+static CAPABILITY_ATTRS: [SubAttr; 9] = [
     SubAttr::Ev,
     SubAttr::Key,
     SubAttr::Rel,
@@ -391,6 +471,7 @@ static CAPABILITY_ATTRS: [SubAttr; 8] = [
     SubAttr::Sw,
     SubAttr::Led,
     SubAttr::Snd,
+    SubAttr::Ff,
 ];
 static ID_ATTRS: [SubAttr; 4] = [
     SubAttr::Bustype,
@@ -424,6 +505,7 @@ impl SubAttr {
             Self::Sw => "sw",
             Self::Led => "led",
             Self::Snd => "snd",
+            Self::Ff => "ff",
             Self::Bustype => "bustype",
             Self::Vendor => "vendor",
             Self::Product => "product",
@@ -442,6 +524,7 @@ impl SubAttr {
             Self::Sw => 5,
             Self::Led => 6,
             Self::Snd => 7,
+            Self::Ff => 8,
             Self::Bustype => 0,
             Self::Vendor => 1,
             Self::Product => 2,
@@ -470,6 +553,7 @@ impl SubAttr {
             Self::Sw => format!("{:x}\n", info.sw_bits).into_bytes(),
             Self::Led => format!("{:x}\n", info.led_bits).into_bytes(),
             Self::Snd => format!("{:x}\n", info.snd_bits).into_bytes(),
+            Self::Ff => format!("{:x}\n", info.ff_bits).into_bytes(),
             Self::Bustype => format!("{:04x}\n", info.bustype).into_bytes(),
             Self::Vendor => format!("{:04x}\n", info.vendor).into_bytes(),
             Self::Product => format!("{:04x}\n", info.product).into_bytes(),
@@ -625,5 +709,6 @@ fn uevent(device: &Device) -> Vec<u8> {
             devname,
         } => format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={devname}\nDEVTYPE=drm_minor\n")
             .into_bytes(),
+        DeviceKind::DrmConnector { .. } => b"HOTPLUG=1\n".to_vec(),
     }
 }

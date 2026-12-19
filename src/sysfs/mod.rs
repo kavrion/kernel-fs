@@ -65,11 +65,15 @@ use crate::vfs::{FileSystem, InodeRef};
 
 mod attr;
 mod catalog;
+mod drm_connectors;
 mod input;
 mod net;
 mod node;
 mod uevent;
+mod vt;
 
+#[cfg(test)]
+mod desktop_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]
@@ -81,12 +85,16 @@ mod tests;
 #[cfg(test)]
 mod tpm_tests;
 
+pub use self::drm_connectors::{
+    DrmConnectorInfo, DrmConnectorsHook, clear_drm_connectors_hook, set_drm_connectors_hook,
+};
 pub use self::input::{
     InputAbsInfo, InputDeviceInfo, InputDevicesHook, clear_input_devices_hook,
     set_input_devices_hook,
 };
 pub use self::net::{NetDeviceInfo, NetDevicesHook, clear_net_devices_hook, set_net_devices_hook};
 pub use self::uevent::{Uevent, UeventAction, UeventHook, clear_uevent_hook, set_uevent_hook};
+pub use self::vt::{VtActiveHook, clear_vt_active_hook, set_vt_active_hook};
 
 use node::SysNode;
 

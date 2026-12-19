@@ -348,7 +348,7 @@ fn metadata_overrides_survive_new_lookups_on_the_same_mount() {
     assert_eq!(second.gid(), 43);
     assert_eq!(second.atime(), atime);
     assert_eq!(second.mtime(), mtime);
-    assert_eq!(
+    assert_ne!(
         second.ctime(),
         Timespec::new(i64::from(TEST_CHILD_CTIME), 0)
     );
@@ -408,7 +408,7 @@ fn metadata_overrides_are_isolated_between_mounts() {
 }
 
 #[test]
-fn metadata_setters_leave_the_block_device_unchanged() {
+fn metadata_setters_persist_to_the_block_device() {
     let (device, image) = writable_image();
     let before = device.snapshot(0, image.len());
     let fs = Ext4Fs::new(device.clone()).unwrap();
@@ -423,7 +423,21 @@ fn metadata_setters_leave_the_block_device_unchanged() {
     root.set_mode(Mode::new(0o700)).unwrap();
     root.set_owner(1, 2).unwrap();
 
-    assert_eq!(device.snapshot(0, image.len()), before);
+    let after = device.snapshot(0, image.len());
+    assert_ne!(after, before);
+
+    // A fresh mount of the same image observes the persisted metadata.
+    let remounted = Ext4Fs::new(device).unwrap();
+    let root = remounted.root();
+    assert_eq!(root.mode(), Mode::new(0o040700));
+    assert_eq!(root.uid(), 1);
+    assert_eq!(root.gid(), 2);
+    let child = root.lookup("hello.txt").unwrap();
+    assert_eq!(child.mode(), Mode::new(0o100600));
+    assert_eq!(child.uid(), 7);
+    assert_eq!(child.gid(), 8);
+    assert_eq!(child.atime(), Timespec::new(1, 0));
+    assert_eq!(child.mtime(), Timespec::new(2, 0));
 }
 
 #[test]
@@ -744,6 +758,212 @@ fn adapter_mutations_pass_e2fsck_on_a_real_image() {
     drop(fs);
 
     let image = inner.snapshot(0, len);
+    std::fs::write(&path, &image).unwrap();
+    let check = Command::new("e2fsck")
+        .args(["-fn"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "e2fsck failed: {}{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ext4_xattrs_persist_through_the_adapter() {
+    let (device, _) = writable_image();
+    let fs = Ext4Fs::new(device.clone()).unwrap();
+    let root = fs.root();
+    let child = root.lookup("hello.txt").unwrap();
+    child.set_xattr("user.note", b"hello", 0).unwrap();
+    child
+        .set_xattr("security.capability", &[0x01, 0x02, 0x03, 0x04], 0)
+        .unwrap();
+    assert_eq!(&*child.get_xattr("user.note").unwrap(), b"hello");
+    assert_eq!(
+        &*child.get_xattr("security.capability").unwrap(),
+        &[0x01, 0x02, 0x03, 0x04]
+    );
+    let mut names = child.list_xattrs().unwrap();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            String::from("security.capability"),
+            String::from("user.note"),
+        ]
+    );
+    assert_eq!(
+        child.get_xattr("user.missing").err(),
+        Some(KernelError::Abi(kernel_abi::Errno::ENODATA))
+    );
+    child.remove_xattr("user.note").unwrap();
+    assert_eq!(
+        child.get_xattr("user.note").err(),
+        Some(KernelError::Abi(kernel_abi::Errno::ENODATA))
+    );
+
+    // A fresh mount of the same device observes the persisted xattrs.
+    drop(child);
+    drop(root);
+    drop(fs);
+    let remounted = Ext4Fs::new(device).unwrap();
+    let child = remounted.root().lookup("hello.txt").unwrap();
+    assert_eq!(
+        &*child.get_xattr("security.capability").unwrap(),
+        &[0x01, 0x02, 0x03, 0x04]
+    );
+    assert_eq!(
+        child.get_xattr("user.note").err(),
+        Some(KernelError::Abi(kernel_abi::Errno::ENODATA))
+    );
+}
+
+#[test]
+fn ext4_mknod_creates_device_nodes_with_rdev() {
+    let (device, _) = writable_image();
+    let fs = Ext4Fs::new(device).unwrap();
+    let root = fs.root();
+    let device_t = (259u32 << 8) | 7;
+    let block = root
+        .mknod("blk", Mode::new(0o060660), u64::from(device_t))
+        .unwrap();
+    assert_eq!(block.file_type(), FileType::BlockDevice);
+    assert_eq!(block.rdev(), u64::from(device_t));
+    assert_eq!(block.mode(), Mode::new(0o060660));
+    let ch = root
+        .mknod("chr", Mode::new(0o020640), u64::from((13u32 << 8) | 1))
+        .unwrap();
+    assert_eq!(ch.file_type(), FileType::CharDevice);
+    assert_eq!(ch.rdev(), u64::from((13u32 << 8) | 1));
+    let fifo = root.mknod("fifo", Mode::new(0o010644), 0).unwrap();
+    assert_eq!(fifo.file_type(), FileType::Fifo);
+    // Device nodes are reachable through fresh lookups and removable.
+    let looked = root.lookup("blk").unwrap();
+    assert_eq!(looked.rdev(), u64::from(device_t));
+    root.unlink("blk").unwrap();
+    assert!(matches!(root.lookup("blk"), Err(KernelError::NotFound)));
+}
+
+#[test]
+fn ext4_link_counts_statfs_sync_and_shared_writable() {
+    let (device, _) = writable_image();
+    let fs = Ext4Fs::new(device).unwrap();
+    let root = fs.root();
+    let child = root.lookup("hello.txt").unwrap();
+    assert_eq!(child.nlink(), 1);
+    assert!(child.shared_writable());
+    assert_eq!(child.sync(), Ok(()));
+    root.hard_link("hello2.txt", &child).unwrap();
+    assert_eq!(child.nlink(), 2);
+    let alias = root.lookup("hello2.txt").unwrap();
+    assert_eq!(alias.nlink(), 2);
+    assert_eq!(alias.ino(), child.ino());
+    root.unlink("hello2.txt").unwrap();
+    assert_eq!(child.nlink(), 1);
+
+    let live = root.statfs().unwrap();
+    let mount_live = FileSystem::statfs(&fs).unwrap();
+    assert_eq!(live.block_size, mount_live.block_size);
+    assert_eq!(live.blocks, mount_live.blocks);
+    assert_eq!(live.blocks_free, mount_live.blocks_free);
+    assert_eq!(live.files, mount_live.files);
+    assert!(live.block_size == 4096);
+    // Writing a new block lowers the live free-block count.
+    let before = root.statfs().unwrap();
+    let file = root.create("big-new", Mode::new(0o644)).unwrap();
+    let payload = vec![0u8; 8192];
+    file.write(0, &payload).unwrap();
+    let after = root.statfs().unwrap();
+    assert!(after.blocks_free < before.blocks_free);
+    assert_eq!(file.blocks(), 16);
+    assert_eq!(file.size(), 8192);
+}
+
+#[test]
+fn adapter_persists_metadata_xattrs_and_device_nodes_on_a_real_image() {
+    use std::process::Command;
+    if Command::new("mkfs.ext4").arg("-V").output().is_err()
+        || Command::new("e2fsck").arg("-V").output().is_err()
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("kfs-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("image.ext4");
+    let output = Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-b", "4096", "-I", "256"])
+        .arg(&path)
+        .arg("16M")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len();
+    let inner = Arc::new(VecBlockDevice::from_bytes(512, bytes));
+    let device: Arc<dyn BlockDevice> = inner.clone();
+    let fs = Ext4Fs::new(device).unwrap();
+    let root = fs.root();
+    let file = root.create("persist", Mode::new(0o644)).unwrap();
+    file.write(0, b"persisted payload").unwrap();
+    root.hard_link("hard", &file).unwrap();
+    assert_eq!(file.nlink(), 2);
+    file.set_owner(1000, 1000).unwrap();
+    file.set_mode(Mode::new(0o600)).unwrap();
+    let atime = Timespec::new(1_700_000_000, 0);
+    let mtime = Timespec::new(1_700_000_010, 0);
+    file.set_times(Some(atime), Some(mtime)).unwrap();
+    file.set_xattr("user.note", b"remember", 0).unwrap();
+    file.set_xattr(
+        "security.capability",
+        &[
+            0x01, 0x00, 0x00, 0x02, 0x00, 0x20, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0, 0, 0, 0,
+        ],
+        0,
+    )
+    .unwrap();
+    let block = root
+        .mknod(
+            "blocknode",
+            Mode::new(0o060660),
+            u64::from((259u32 << 8) | 7),
+        )
+        .unwrap();
+    assert_eq!(block.rdev(), u64::from((259u32 << 8) | 7));
+    drop(file);
+    drop(block);
+    drop(root);
+    drop(fs);
+
+    let image = inner.snapshot(0, len);
+    let remounted = Ext4Fs::new(Arc::new(VecBlockDevice::from_bytes(512, image.clone()))).unwrap();
+    let root = remounted.root();
+    let file = root.lookup("persist").unwrap();
+    assert_eq!(file.uid(), 1000);
+    assert_eq!(file.gid(), 1000);
+    assert_eq!(file.mode(), Mode::new(0o100600));
+    assert_eq!(file.atime(), atime);
+    assert_eq!(file.mtime(), mtime);
+    assert_eq!(file.nlink(), 2);
+    assert_eq!(file.size(), 17);
+    assert_eq!(&*file.get_xattr("user.note").unwrap(), b"remember");
+    assert_eq!(file.get_xattr("security.capability").unwrap().len(), 20);
+    let block = root.lookup("blocknode").unwrap();
+    assert_eq!(block.file_type(), FileType::BlockDevice);
+    assert_eq!(block.rdev(), u64::from((259u32 << 8) | 7));
+    root.unlink("hard").unwrap();
+    assert_eq!(file.nlink(), 1);
+    drop(file);
+    drop(block);
+    drop(root);
+    drop(remounted);
+
     std::fs::write(&path, &image).unwrap();
     let check = Command::new("e2fsck")
         .args(["-fn"])

@@ -45,6 +45,7 @@ pub mod path;
 pub mod procfs;
 pub mod sysfs;
 pub mod tmpfs;
+pub mod vfat;
 pub mod vfs;
 
 pub use block::{BlockDevice, PartitionDevice, SECTOR_SIZE};
@@ -67,6 +68,7 @@ pub use partition::{Partition, PartitionKind, read_partitions, read_partitions_w
 pub use procfs::ProcFs;
 pub use sysfs::SysFs;
 pub use tmpfs::{Tmpfs, TmpfsMountOptions, parse_mount_options};
+pub use vfat::VFatFs;
 pub use vfs::{
     ALL_CAPABILITIES, AccessMode, CacheId, Credentials, DirEntry, File, FileSystem, FileType,
     Inode, InodeFile, InodeMeta, InodeRef, MAX_GROUPS, ModifyHook, Mount, StatFs, Vfs, next_fs_id,

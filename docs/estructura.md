@@ -170,9 +170,14 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 | `ext4_fs/inode.rs` | 496 | `MountContext` compartido (estado, overrides, inodos, directorios, `fs_id` y `writable`) y `Ext4Inode`: implementa `Inode` sobre el parser usando las APIs por inodo de `ext4-ro` (`*_at`, `readlink_ino`, `for_each_entry_in`), `lookup` consulta la `DirCache` perezosa y resuelve solo el componente pedido, `readdir_cached` cachea el listado con streaming y lo instala bajo el lock del filesystem, `read` usa la instantánea del `InodeSlot`, `write`/`truncate` actualizan el slot y notifican el page cache, y los getters aplican los overrides de metadata. | `Ext4Inode`, `MountContext` (privados); `Inode` implementado. |
 | `ext4_fs/inode_cache.rs` | 207 | Tabla por montaje de slots de inodo compartidos por handles vivos y entradas de `DirCache`: la tabla guarda `Weak<InodeSlot>`, los slots los poseen los handles y la caché de directorios, y `release` retira la entrada débil cuando se suelta el último handle; `InodeSlot::ino()` expone el número on-disk; tests (3). | `InodeCache`, `InodeSlot`, `new_cache`, `acquire`, `store`, `release`, `InodeSlot::ino` (privados del módulo). |
 | `ext4_fs/dir_cache.rs` | 482 | Caché de entradas de directorio por montaje, acotada a 16384 entradas con expulsión LRU por directorio: entradas `Ready`/`Pending`, snapshot `Arc<Vec<DirEntry>>` del listado (`listing`/`store_listing`), listados completos o parciales, distingue `DirLookup::Hit`/`Pending`/`Absent`, resolución perezosa al consultar, invalidación total del snapshot en mutaciones y no cachea directorios mayores que el presupuesto; tests (5). | `DirCache`, `DirLookup`, `DirSlot`, `DEFAULT_DIR_CACHE_ENTRIES` (privados del módulo). |
-| `ext4_fs/meta.rs` | 189 | Tabla compartida de overrides de metadatos por inodo (`MetaOverrides = Arc<SpinLock<BTreeMap<u32, MetaOverride>>>`) y helpers puros de merge; sin persistencia en disco. Tests unitarios (3). | `new_table`, `merge_mode`, `effective_*`, `set_mode`/`set_owner`/`set_times` (privados del módulo). |
+| `ext4_fs/meta.rs` | 99 | Helpers puros para persistir metadatos: merge de modo conservando el tipo, conversion de `Timespec` a segundos ext4, conversion `dev_t` Linux <-> campo ext4 y mapeo de errores xattr (`ENODATA`/`EOPNOTSUPP`). Tests unitarios (3). | `merge_mode`, `timespec_seconds`, `ext4_device_field`, `map_xattr_error`, `map_xattr_write_error` (privados del módulo). |
 | `ext4_fs/error.rs` | 56 | Traducción de `ext4_ro::Error`, `WriteError` y errores de bloque a `KernelError`. | `map_error`, `map_write_error`, `map_device_error` (privados del módulo). |
-| `ext4_fs/tests.rs` | 761 | Tests host del adaptador: dispositivo y caché (aciertos, read-ahead, escritura diferida hasta barrera), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, overrides persistentes, aislamiento entre montajes, `EROFS`, dispositivo intacto, lecturas cacheadas, coherencia entre handles tras `write`/`truncate` y mutaciones con `e2fsck -fn` sobre una imagen real. | 16 tests. |
+| `ext4_fs/tests.rs` | 960 | Tests host del adaptador: dispositivo y caché, modos de montaje, mapeo de errores, metadatos persistentes, xattrs (incluido `security.capability`), `mknod`, `nlink`, `blocks`, `statfs`/`sync`, `shared_writable`, lecturas cacheadas y persistencia con `e2fsck -fn` sobre una imagen real. | 22 tests. |
+| `vfat/mod.rs` | 650 | `VFatFs`/`VFatState`: parseo de BPB FAT12/16/32, lectura/escritura de sectores, FAT espejo, cadenas de clusters, reserva/liberacion, FSInfo y `FileSystem` (`statfs`, `sync`). | `VFatFs`. |
+| `vfat/dir.rs` | 660 | Directorios FAT: parser de entradas + LFN, huecos libres, crecimiento por clusters, creacion/borrado/rename, `..` y metadatos de entrada. | Internos del modulo. |
+| `vfat/name.rs` | 320 | Nombres 8.3, LFN UTF-16LE, checksum, atributos y conversion de timestamps DOS/Unix. | Internos del modulo. |
+| `vfat/inode.rs` | 980 | Implementacion de `Inode` sobre FAT: lookup/readdir/read/write/truncate/create/mkdir/unlink/rmdir/rename, metadatos y `statfs`/`sync`. | `VFatInode`. |
+| `vfat/tests.rs` | 380 | Tests host con `mkfs.vfat`: FAT12/16/32, LFN, subdirectorios, rename, huecos, lectura de arboles mtools y `fsck.vfat -n`. | 6 tests. |
 | `btrfs.rs` | 336 | Superbloque btrfs, validación de geometría y sonda de montaje. | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs`. |
 | `ninep.rs` | 126 | Fachada del cliente 9P2000.L read-write: `NinePFs`, el canal inyectable y el `FileSystem` (`mount`, `statfs` y `sync`). Re-exporta `NinePInode`, `Qid` y `MAX_MSIZE`. | `NinePFs::new`, `root`, `fs_id`, `msize`, `tag`; `NinePChannel`; `FileSystem` implementado. |
 | `ninep/proto.rs` | 847 | Protocolo 9P2000.L: negociación, reader/writer, `TempFid`, `Tgetattr`/`Tsetattr`, `Twalk`/`Tlopen`/`Tread`/`Treaddir`, `Tlcreate`/`Tmkdir`/`Tmknod`/`Tsymlink`/`Treadlink`, `Tlink`/`Trenameat`/`Tunlinkat`, `Twrite` (troceado a `msize - 23`), `Tfsync`, clunk y mapeo de `Rlerror`. | `MAX_MSIZE`, `Qid`; `NinePState`; `Attr`; usado por `inode.rs`. |
@@ -232,8 +237,9 @@ el mapa solo detalla las dependencias estructurales.
    `libs/<nombre>-ro/` según el estándar 19 §2.3 y deja en este crate solo el
    adaptador VFS y la sonda. `ext4-ro` es el ejemplo: `ext4_fs.rs` conecta el
    trait `block::BlockDevice` con el parser y construye `Ext4Inode`;
-   `ext4_fs/meta.rs` guarda los overrides de metadata en memoria y
-   `ext4_fs/error.rs` concentra el mapeo de errores.
+   `ext4_fs/meta.rs` concentra helpers de metadatos/dev/xattr y
+   `ext4_fs/error.rs` el mapeo de errores; `vfat/` es el ejemplo de filesystem
+   on-disk nuevo con subdirectorios y `Inode` propio.
 
 ### Cambios en VFS, permisos y montajes
 
@@ -483,3 +489,24 @@ kernel-fs -> kernel-abi, kernel-core
   `hooks.rs` 35, `inode.rs` 354, `state.rs` 186 y tests en `tests.rs` más
   `tests/`); todos los archivos quedan por debajo del límite blando. Mantén
   `mod.rs` limitado a declaraciones y re-exportaciones.
+
+## Archivos añadidos (extensiones de escritorio, 2026-12-19)
+
+- `src/procfs/api.rs`: trait `ProcBackend`, `ProcProcess`, `ProcFdInfo`, tabla
+  de backend instalada y funciones `set_backend`/`clear_backend`/`backend`.
+- `src/procfs/paths.rs`: resolución y listados de `/proc` (`root_*`,
+  `process_lookup/entries`, `task_*`, `net_*`, `ns_*`, `fd*`) y contenido por
+  defecto de `/proc/net`.
+- `src/procfs/process.rs`: acceso por PID, tablas `COMM_NAMES`, formateo de
+  `stat`/`status`/`smaps`, `loginuid`/`limits`, `comm` y utilidades.
+- `src/procfs/node_impl.rs` y `src/procfs/unit_tests.rs`: `impl Node` y tests
+  inline de fdinfo/login separados para respetar el límite de tamaño.
+- `src/procfs/desktop_tests.rs`: tests de task/comm, statm/smaps/environ/auxv/
+  io/sched, `/proc/net`, `/proc/stat`, `/proc/cpuinfo`, control de acceso y
+  sysctl ampliado.
+- `src/sysfs/drm_connectors.rs` y `src/sysfs/vt.rs`: hooks de conectores DRM y
+  VT activo (thread-local en tests).
+- `src/sysfs/node/inode.rs` y `src/sysfs/node/inventory.rs`: `Inode` de sysfs y
+  cálculo de inodos/listados extraídos de `node.rs`.
+- `src/sysfs/desktop_tests.rs`: tests de conectores/EDID, VT activo, árbol de
+  CPU/firmware/módulos/buses y clases nuevas.

@@ -19,7 +19,7 @@ pub const MAX_NAME_LEN: usize = 255;
 /// Maximum number of symlinks followed during a resolution.
 pub const MAX_SYMLINKS: usize = 40;
 /// Maximum number of components in a normalized path.
-pub const MAX_DEPTH: usize = 64;
+pub const MAX_DEPTH: usize = 1024;
 
 pub fn is_absolute(path: &str) -> bool {
     path.starts_with('/')

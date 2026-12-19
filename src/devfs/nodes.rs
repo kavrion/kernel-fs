@@ -4,11 +4,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use kernel_abi::Errno;
 use kernel_abi::types::{Ino, Mode};
-use kernel_core::cpu;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
@@ -18,10 +15,9 @@ use crate::vfs::{DirEntry, FileType, Inode, InodeRef, S_IFCHR, S_IFDIR};
 
 use super::{
     CHAR_PERMISSIONS, CONSOLE_IO, CONSOLE_MAJOR, CONSOLE_MINOR, CONSOLE_PERMISSIONS,
-    DEVICE_PERMISSIONS, DevFs, DeviceMeta, FALLBACK_SEED, FIRST_NODE_INO, FULL_MINOR, MEM_MAJOR,
-    NULL_MINOR, PTMX_MAJOR, PTMX_MINOR, RANDOM_MINOR, ROOT_INO, SERIAL_MAJOR, SERIAL_MINOR,
-    TTY_MAJOR, TTY_MINOR, URANDOM_MINOR, VT_MAJOR, VT_MINOR, XORSHIFT_MULTIPLIER, ZERO_MINOR,
-    block, links,
+    DEVICE_PERMISSIONS, DevFs, DeviceMeta, FIRST_NODE_INO, FULL_MINOR, MEM_MAJOR, NULL_MINOR,
+    PTMX_MAJOR, PTMX_MINOR, RANDOM_MINOR, ROOT_INO, SERIAL_MAJOR, SERIAL_MINOR, TTY_MAJOR,
+    TTY_MINOR, URANDOM_MINOR, VT_MAJOR, VT_MINOR, ZERO_MINOR, block, links,
 };
 
 /// Metadata of dynamic character nodes keyed by their path relative to `/dev`.
@@ -220,37 +216,19 @@ struct DevInode {
     ino: Ino,
     meta: DeviceMeta,
     kind: DevKind,
-    state: AtomicU64,
 }
 
 impl DevInode {
     fn new(ino: Ino, kind: DevKind, permissions: u32) -> Self {
-        let seed = cpu::rdtsc() ^ ino.get();
-        let seed = if seed == 0 { FALLBACK_SEED } else { seed };
         Self {
             ino,
             meta: DeviceMeta::new(Mode::new(S_IFCHR | permissions)),
             kind,
-            state: AtomicU64::new(seed),
         }
-    }
-
-    /// Next xorshift64* output. The state is never zero for these nodes, and
-    /// xorshift maps a non-zero state to a non-zero state.
-    fn next_random(&self) -> u64 {
-        let mut value = self.state.load(Ordering::Relaxed);
-        value ^= value >> 12;
-        value ^= value << 25;
-        value ^= value >> 27;
-        self.state.store(value, Ordering::Relaxed);
-        value.wrapping_mul(XORSHIFT_MULTIPLIER)
     }
 
     fn fill_random(&self, buffer: &mut [u8]) {
-        for chunk in buffer.chunks_mut(core::mem::size_of::<u64>()) {
-            let bytes = self.next_random().to_le_bytes();
-            chunk.copy_from_slice(&bytes[..chunk.len()]);
-        }
+        kernel_core::rand::fill_bytes_insecure(buffer);
     }
 
     fn read_console(buffer: &mut [u8]) -> KernelResult<usize> {

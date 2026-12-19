@@ -205,3 +205,13 @@ obligatorio restante es la instalación completa de `xinstall`, en curso en
 superada). Límites conocidos: ping/ICMP sin sockets `SOCK_DGRAM`/`SOCK_RAW`, DNS
 externo no verificable, LUKS/btrfs fuera del MVP, Warning/taint old-kernel de
 systemd por versión numérica `0.1.0` y limitaciones de polkit/ACL de journal.
+
+## Extensiones de escritorio (2026-12-19)
+
+- procfs: ficheros de tarea/comm, statm/smaps/environ/auxv/io/sched/mem,
+  `/proc/net` con hook de backend, `/proc/stat`, `/proc/cpuinfo`, sysctl
+  ampliado y comprobación de acceso por PID; tests en
+  `procfs/desktop_tests.rs`.
+- sysfs: conectores DRM/EDID, VT activo, CPU/firmware/module/bus PCI-USB y
+  clases de hardware/energía, 32 nodos de entrada y `capabilities/ff`; tests
+  en `sysfs/desktop_tests.rs`.

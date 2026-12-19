@@ -611,6 +611,32 @@ fn timestamps_track_creation_writes_truncates_and_set_times() {
 }
 
 #[test]
+fn memfd_sized_sparse_files_beyond_64_mib_are_supported() {
+    let (fs, root) = fresh();
+    let file = root.create("memfd", Mode::new(0o600)).unwrap();
+    let size = 256 * 1024 * 1024u64;
+    file.truncate(size).unwrap();
+    assert_eq!(file.size(), size);
+    assert_eq!(fs.used_bytes(), size);
+
+    let mut tail = [0xffu8; 32];
+    assert_eq!(file.read(size - 32, &mut tail).unwrap(), 32);
+    assert!(tail.iter().all(|byte| *byte == 0));
+
+    // Sparse growth above the old 64 MiB cap does not materialize backing
+    // memory until bytes are actually written.
+    file.truncate(300 * 1024 * 1024).unwrap();
+    assert_eq!(file.size(), 300 * 1024 * 1024);
+    assert_eq!(file.write(0, b"ring-head").unwrap(), 9);
+    let mut head = [0u8; 9];
+    assert_eq!(file.read(0, &mut head).unwrap(), 9);
+    assert_eq!(&head, b"ring-head");
+    let mut middle = [0xffu8; 16];
+    assert_eq!(file.read(200 * 1024 * 1024, &mut middle).unwrap(), 16);
+    assert!(middle.iter().all(|byte| *byte == 0));
+}
+
+#[test]
 fn truncate_to_max_size_stays_sparse() {
     let (fs, root) = fresh();
     let file = root.create("ring", Mode::new(0o600)).unwrap();

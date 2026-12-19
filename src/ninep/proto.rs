@@ -63,6 +63,8 @@ pub(super) const RVERSION: u8 = 101;
 pub(super) const TATTACH: u8 = 104;
 pub(super) const RATTACH: u8 = 105;
 pub(super) const RLERROR: u8 = 7;
+pub(super) const TSTATFS: u8 = 8;
+pub(super) const RSTATFS: u8 = 9;
 pub(super) const TLCREATE: u8 = 14;
 pub(super) const RLCREATE: u8 = 15;
 pub(super) const TSYMLINK: u8 = 16;
@@ -292,6 +294,32 @@ impl NinePState {
         let response = self.call(&w.finish()?)?;
         let r = expect(&response, RFSYNC)?;
         r.done()
+    }
+
+    pub(super) fn statfs(&self) -> KernelResult<crate::vfs::StatFs> {
+        let mut w = Writer::new(TSTATFS);
+        w.u32(ROOT_FID);
+        let response = self.call(&w.finish()?)?;
+        let mut r = expect(&response, RSTATFS)?;
+        let _kind = r.u32()?;
+        let block_size = r.u32()?;
+        let blocks = r.u64()?;
+        let blocks_free = r.u64()?;
+        let blocks_available = r.u64()?;
+        let files = r.u64()?;
+        let files_free = r.u64()?;
+        let _fsid = r.u64()?;
+        let name_len = r.u32()?;
+        r.done()?;
+        Ok(crate::vfs::StatFs {
+            block_size: block_size.max(1),
+            blocks,
+            blocks_free,
+            blocks_available,
+            files,
+            files_free,
+            name_len,
+        })
     }
 
     /// `Tlcreate` on a temporary directory fid; the fid becomes the new file

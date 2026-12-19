@@ -17,6 +17,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::drm_connectors;
 use super::input;
 use super::net;
 
@@ -166,16 +167,30 @@ pub(super) enum Class {
     Input,
     Tpm,
     Drm,
+    Sound,
+    Backlight,
+    PowerSupply,
+    Thermal,
+    Hwmon,
+    Leds,
+    Rfkill,
 }
 
 impl Class {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 13] = [
         Self::Tty,
         Self::Block,
         Self::Net,
         Self::Input,
         Self::Tpm,
         Self::Drm,
+        Self::Sound,
+        Self::Backlight,
+        Self::PowerSupply,
+        Self::Thermal,
+        Self::Hwmon,
+        Self::Leds,
+        Self::Rfkill,
     ];
     /// Classes that publish a `major:minor` pair and therefore appear under
     /// `/sys/dev/char`.
@@ -189,6 +204,13 @@ impl Class {
             Self::Input => "input",
             Self::Tpm => "tpm",
             Self::Drm => "drm",
+            Self::Sound => "sound",
+            Self::Backlight => "backlight",
+            Self::PowerSupply => "power_supply",
+            Self::Thermal => "thermal",
+            Self::Hwmon => "hwmon",
+            Self::Leds => "leds",
+            Self::Rfkill => "rfkill",
         }
     }
 
@@ -203,6 +225,13 @@ impl Class {
             Self::Input => 3,
             Self::Tpm => 4,
             Self::Drm => 5,
+            Self::Sound => 6,
+            Self::Backlight => 7,
+            Self::PowerSupply => 8,
+            Self::Thermal => 9,
+            Self::Hwmon => 10,
+            Self::Leds => 11,
+            Self::Rfkill => 12,
         }
     }
 
@@ -215,6 +244,13 @@ impl Class {
             Self::Input => 11,
             Self::Tpm => 18,
             Self::Drm => 20,
+            Self::Sound => 48,
+            Self::Backlight => 50,
+            Self::PowerSupply => 52,
+            Self::Thermal => 54,
+            Self::Hwmon => 56,
+            Self::Leds => 58,
+            Self::Rfkill => 60,
         }
     }
 
@@ -227,6 +263,13 @@ impl Class {
             Self::Input => 14,
             Self::Tpm => 19,
             Self::Drm => 21,
+            Self::Sound => 49,
+            Self::Backlight => 51,
+            Self::PowerSupply => 53,
+            Self::Thermal => 55,
+            Self::Hwmon => 57,
+            Self::Leds => 59,
+            Self::Rfkill => 61,
         }
     }
 
@@ -240,6 +283,13 @@ impl Class {
             Self::Input => 768,
             Self::Tpm => 832,
             Self::Drm => 848,
+            Self::Sound => 896,
+            Self::Backlight => 928,
+            Self::PowerSupply => 960,
+            Self::Thermal => 992,
+            Self::Hwmon => 1056,
+            Self::Leds => 1088,
+            Self::Rfkill => 1120,
         }
     }
 
@@ -249,6 +299,7 @@ impl Class {
     pub(super) fn device_ino_stride(self) -> u64 {
         match self {
             Self::Net => 16,
+            Self::Drm => 16,
             _ => 8,
         }
     }
@@ -259,9 +310,16 @@ impl Class {
             Self::Tty => 6,
             Self::Block => 64,
             Self::Net => 8,
-            Self::Input => 8,
+            Self::Input => 32,
             Self::Tpm => 1,
-            Self::Drm => 2,
+            Self::Drm => 8,
+            Self::Sound
+            | Self::Backlight
+            | Self::PowerSupply
+            | Self::Thermal
+            | Self::Hwmon
+            | Self::Leds
+            | Self::Rfkill => 4,
         }
     }
 
@@ -292,17 +350,29 @@ impl Class {
                     },
                 })
                 .collect(),
-            Self::Drm => DRM_DEVICES
-                .iter()
-                .map(|drm| Device {
-                    name: String::from(drm.name),
-                    kind: DeviceKind::Drm {
-                        major: drm.major,
-                        minor: drm.minor,
-                        devname: drm.devname,
-                    },
-                })
-                .collect(),
+            Self::Drm => {
+                let mut devices: Vec<Device> = DRM_DEVICES
+                    .iter()
+                    .map(|drm| Device {
+                        name: String::from(drm.name),
+                        kind: DeviceKind::Drm {
+                            major: drm.major,
+                            minor: drm.minor,
+                            devname: drm.devname,
+                        },
+                    })
+                    .collect();
+                devices.extend(drm_connectors::devices());
+                devices.truncate(Self::Drm.capacity());
+                devices
+            }
+            Self::Sound
+            | Self::Backlight
+            | Self::PowerSupply
+            | Self::Thermal
+            | Self::Hwmon
+            | Self::Leds
+            | Self::Rfkill => Vec::new(),
         }
     }
 }
@@ -346,6 +416,9 @@ pub(super) enum DeviceKind {
         minor: u32,
         devname: &'static str,
     },
+    DrmConnector {
+        info: Arc<drm_connectors::DrmConnectorInfo>,
+    },
 }
 
 impl Device {
@@ -368,7 +441,7 @@ impl DeviceKind {
             | Self::Input { major, minor, .. }
             | Self::Tpm { major, minor, .. }
             | Self::Drm { major, minor, .. } => Some((*major, *minor)),
-            Self::Net { .. } => None,
+            Self::Net { .. } | Self::DrmConnector { .. } => None,
         }
     }
 

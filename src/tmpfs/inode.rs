@@ -46,21 +46,10 @@ fn decode_dev(dev: u64) -> (u32, u32) {
     (major as u32, minor as u32)
 }
 
-/// Deterministic xorshift fill for `/dev/random` and `/dev/urandom` nodes
-/// created in tmpfs namespaces (same non-blocking software fallback used by
-/// devtmpfs fixed nodes).
+/// Fill bytes from the kernel CSPRNG for `/dev/random` and `/dev/urandom`
+/// nodes created in tmpfs namespaces.
 fn fill_pseudo_random(buf: &mut [u8]) {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-    let mut state = STATE.load(Ordering::Relaxed);
-    for chunk in buf.chunks_mut(8) {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let bytes = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
-    STATE.store(state, Ordering::Relaxed);
+    kernel_core::rand::fill_bytes_insecure(buf);
 }
 
 fn device_read(mode: u32, dev: u64, buf: &mut [u8]) -> KernelResult<usize> {

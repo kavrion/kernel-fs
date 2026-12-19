@@ -40,7 +40,8 @@ pub use self::proto::{MAX_MSIZE, Qid};
 use alloc::string::String;
 use alloc::sync::Arc;
 
-use kernel_core::KernelResult;
+use kernel_abi::Errno;
+use kernel_core::{KernelError, KernelResult};
 
 use crate::mount::MountFlags;
 use crate::path;
@@ -109,13 +110,17 @@ impl FileSystem for NinePFs {
         Ok(self.root())
     }
 
-    /// The 9P protocol has no portable capacity information in this client.
+    /// Query live capacity through `Tstatfs`.
     fn statfs(&self) -> KernelResult<StatFs> {
-        Ok(StatFs {
-            block_size: 4096,
-            name_len: path::MAX_NAME_LEN as u32,
-            ..StatFs::default()
-        })
+        match self.state.statfs() {
+            Ok(statfs) => Ok(statfs),
+            Err(KernelError::NotSupported) | Err(KernelError::Abi(Errno::ENOSYS)) => Ok(StatFs {
+                block_size: 4096,
+                name_len: path::MAX_NAME_LEN as u32,
+                ..StatFs::default()
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     /// Flush the export root with `Tfsync`; files are flushed per write by the

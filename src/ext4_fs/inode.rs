@@ -14,21 +14,24 @@ use kernel_abi::types::{Ino, Mode};
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::vfs::{CacheId, DirEntry, FileType, Inode, InodeRef, notify_modified};
+use crate::vfs::{
+    CacheId, DirEntry, FileType, Inode, InodeRef, S_IFBLK, S_IFCHR, S_IFIFO, S_IFMT, S_IFREG,
+    S_IFSOCK, StatFs, notify_modified,
+};
 use ext4_ro::{
     CreateOptions, Error as Ext4Error, Ext4 as Ext4Reader, FileType as Ext4FileType, MAX_PATH_LEN,
 };
 
 use super::dir_cache::{DirCache, DirLookup};
 use super::inode_cache::{self, InodeCache, InodeSlot};
-use super::meta::{self, MetaOverrides};
+use super::meta;
+use super::meta::{map_xattr_error, map_xattr_write_error};
 use super::{Ext4Device, map_error, map_write_error};
 
 /// Shared per-mount handles passed to every ext4 inode.
 #[derive(Clone)]
 pub(super) struct MountContext {
     pub(super) state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
-    pub(super) meta: MetaOverrides,
     pub(super) inodes: InodeCache,
     pub(super) dirs: DirCache,
     pub(super) fs_id: u64,
@@ -91,6 +94,12 @@ impl Ext4Inode {
     fn modified(&self) {
         notify_modified((self.ctx.fs_id, u64::from(self.ino)));
     }
+
+    fn refresh_slot_from_disk(&self, filesystem: &mut Ext4Reader<Ext4Device>) {
+        if let Ok(updated) = filesystem.inode(self.ino) {
+            self.slot.update(&updated);
+        }
+    }
 }
 
 impl Drop for Ext4Inode {
@@ -105,29 +114,27 @@ impl Inode for Ext4Inode {
     }
 
     fn mode(&self) -> Mode {
-        Mode::new(meta::effective_mode(
-            &self.ctx.meta,
-            self.ino,
-            self.slot.mode(),
-        ))
+        Mode::new(self.slot.mode())
     }
 
     fn uid(&self) -> u32 {
-        meta::effective_uid(&self.ctx.meta, self.ino, self.slot.uid())
+        self.slot.uid()
     }
 
     fn gid(&self) -> u32 {
-        meta::effective_gid(&self.ctx.meta, self.ino, self.slot.gid())
+        self.slot.gid()
+    }
+
+    fn nlink(&self) -> u32 {
+        self.slot.links_count()
     }
 
     fn atime(&self) -> Timespec {
-        let base = Timespec::new(i64::from(self.slot.atime()), 0);
-        meta::effective_atime(&self.ctx.meta, self.ino, base)
+        Timespec::new(i64::from(self.slot.atime()), 0)
     }
 
     fn mtime(&self) -> Timespec {
-        let base = Timespec::new(i64::from(self.slot.mtime()), 0);
-        meta::effective_mtime(&self.ctx.meta, self.ino, base)
+        Timespec::new(i64::from(self.slot.mtime()), 0)
     }
 
     fn ctime(&self) -> Timespec {
@@ -136,6 +143,14 @@ impl Inode for Ext4Inode {
 
     fn size(&self) -> u64 {
         self.slot.size()
+    }
+
+    fn blocks(&self) -> u64 {
+        self.slot.blocks()
+    }
+
+    fn rdev(&self) -> u64 {
+        self.slot.device_number()
     }
 
     fn file_type(&self) -> FileType {
@@ -150,6 +165,34 @@ impl Inode for Ext4Inode {
         // A writable mount must keep private copies until mappings can be
         // invalidated atomically; read-only mounts stay shareable.
         !self.ctx.writable
+    }
+
+    fn shared_writable(&self) -> bool {
+        // Writable ext4 mappings write back through `Inode::write` on unmap
+        // and `msync`, backed by ordered block-cache flushes.
+        self.ctx.writable
+    }
+
+    fn sync(&self) -> KernelResult<()> {
+        let mut filesystem = self.ctx.state.lock();
+        filesystem.flush().map_err(map_error)
+    }
+
+    fn statfs(&self) -> KernelResult<StatFs> {
+        let filesystem = self.ctx.state.lock();
+        let superblock = filesystem.superblock();
+        let block_size = filesystem.block_size();
+        let blocks = superblock.blocks_count();
+        let blocks_free = superblock.free_blocks_count();
+        Ok(StatFs {
+            block_size,
+            blocks,
+            blocks_free,
+            blocks_available: blocks_free,
+            files: u64::from(superblock.inodes_count),
+            files_free: u64::from(superblock.free_inodes_count),
+            name_len: 255,
+        })
     }
 
     fn relative_path(&self) -> Option<&str> {
@@ -282,12 +325,12 @@ impl Inode for Ext4Inode {
         self.require_writable()?;
         let path = child_path(&self.path, name);
         let options = create_options(mode);
-        let inode = self
-            .ctx
-            .state
-            .lock()
+        let mut filesystem = self.ctx.state.lock();
+        let inode = filesystem
             .create_file_at(self.ino, name, &options)
             .map_err(map_write_error)?;
+        self.refresh_slot_from_disk(&mut filesystem);
+        drop(filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
         self.ctx
             .dirs
@@ -299,12 +342,12 @@ impl Inode for Ext4Inode {
         self.require_writable()?;
         let path = child_path(&self.path, name);
         let options = create_options(mode);
-        let inode = self
-            .ctx
-            .state
-            .lock()
+        let mut filesystem = self.ctx.state.lock();
+        let inode = filesystem
             .mkdir_at(self.ino, name, &options)
             .map_err(map_write_error)?;
+        self.refresh_slot_from_disk(&mut filesystem);
+        drop(filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
         self.ctx
             .dirs
@@ -315,11 +358,20 @@ impl Inode for Ext4Inode {
     fn unlink(&self, name: &str) -> KernelResult<()> {
         self.require_writable()?;
         let time = now_seconds();
-        self.ctx
-            .state
-            .lock()
+        let mut filesystem = self.ctx.state.lock();
+        let victim = filesystem.lookup(self.ino, name).map_err(map_error)?;
+        filesystem
             .unlink_at(self.ino, name, time)
             .map_err(map_write_error)?;
+        if victim.links_count > 1 {
+            if let Ok(updated) = filesystem.inode(victim.ino) {
+                let _ = inode_cache::acquire(&self.ctx.inodes, &updated);
+            }
+        } else {
+            inode_cache::remove(&self.ctx.inodes, victim.ino, None);
+        }
+        self.refresh_slot_from_disk(&mut filesystem);
+        drop(filesystem);
         self.ctx.dirs.remove_entry(self.ino, name);
         self.modified();
         Ok(())
@@ -328,11 +380,14 @@ impl Inode for Ext4Inode {
     fn rmdir(&self, name: &str) -> KernelResult<()> {
         self.require_writable()?;
         let time = now_seconds();
-        self.ctx
-            .state
-            .lock()
+        let mut filesystem = self.ctx.state.lock();
+        let victim = filesystem.lookup(self.ino, name).map_err(map_error)?;
+        filesystem
             .rmdir_at(self.ino, name, time)
             .map_err(map_write_error)?;
+        inode_cache::remove(&self.ctx.inodes, victim.ino, None);
+        self.refresh_slot_from_disk(&mut filesystem);
+        drop(filesystem);
         self.ctx.dirs.remove_entry(self.ino, name);
         self.modified();
         Ok(())
@@ -342,12 +397,12 @@ impl Inode for Ext4Inode {
         self.require_writable()?;
         let path = child_path(&self.path, name);
         let options = create_options(Mode::new(0o777));
-        let inode = self
-            .ctx
-            .state
-            .lock()
+        let mut filesystem = self.ctx.state.lock();
+        let inode = filesystem
             .symlink_at(self.ino, name, target, &options)
             .map_err(map_write_error)?;
+        self.refresh_slot_from_disk(&mut filesystem);
+        drop(filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
         self.ctx
             .dirs
@@ -367,6 +422,10 @@ impl Inode for Ext4Inode {
         let updated = filesystem
             .hardlink_at(target_ino, self.ino, name, time)
             .map_err(map_write_error)?;
+        // Refresh the shared slot of the target inode so every live handle
+        // observes the incremented link count.
+        let _ = inode_cache::acquire(&self.ctx.inodes, &updated);
+        self.refresh_slot_from_disk(&mut filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &updated);
         drop(filesystem);
         self.ctx.dirs.insert_entry(self.ino, name, slot);
@@ -382,11 +441,13 @@ impl Inode for Ext4Inode {
         let new_parent_ino =
             u32::try_from(new_parent.ino().get()).map_err(|_| KernelError::Abi(Errno::EXDEV))?;
         let time = now_seconds();
-        self.ctx
-            .state
-            .lock()
+        let mut filesystem = self.ctx.state.lock();
+        let updated = filesystem
             .rename_at(self.ino, old_name, new_parent_ino, new_name, time)
             .map_err(map_write_error)?;
+        let _ = inode_cache::acquire(&self.ctx.inodes, &updated);
+        self.refresh_slot_from_disk(&mut filesystem);
+        drop(filesystem);
         // A rename changes two names in one or two directories; drop both
         // listings so lazy lookups rebuild them consistently.
         self.ctx.dirs.invalidate(self.ino);
@@ -410,20 +471,101 @@ impl Inode for Ext4Inode {
 
     fn set_mode(&self, mode: Mode) -> KernelResult<()> {
         self.require_writable()?;
-        meta::set_mode(&self.ctx.meta, self.ino, self.slot.mode(), mode.get());
+        let current = meta::merge_mode(self.slot.mode(), mode.get());
+        let time = now_seconds();
+        let mut filesystem = self.ctx.state.lock();
+        let updated = filesystem
+            .set_inode_mode(self.ino, current as u16, time)
+            .map_err(map_error)?;
+        self.slot.update(&updated);
         Ok(())
     }
 
     fn set_owner(&self, uid: u32, gid: u32) -> KernelResult<()> {
         self.require_writable()?;
-        meta::set_owner(&self.ctx.meta, self.ino, uid, gid);
+        let time = now_seconds();
+        let mut filesystem = self.ctx.state.lock();
+        let updated = filesystem
+            .set_inode_owner(self.ino, uid, gid, time)
+            .map_err(map_error)?;
+        self.slot.update(&updated);
         Ok(())
     }
 
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()> {
         self.require_writable()?;
-        meta::set_times(&self.ctx.meta, self.ino, atime, mtime);
+        if atime.is_none() && mtime.is_none() {
+            return Ok(());
+        }
+        let atime = atime.map(meta::timespec_seconds);
+        let mtime = mtime.map(meta::timespec_seconds);
+        let time = now_seconds();
+        let mut filesystem = self.ctx.state.lock();
+        let updated = filesystem
+            .set_inode_times(self.ino, atime, mtime, time)
+            .map_err(map_error)?;
+        self.slot.update(&updated);
         Ok(())
+    }
+
+    fn mknod(&self, name: &str, mode: Mode, dev: u64) -> KernelResult<InodeRef> {
+        self.require_writable()?;
+        let kind = match mode.get() & S_IFMT {
+            S_IFREG => Ext4FileType::Regular,
+            S_IFIFO => Ext4FileType::Fifo,
+            S_IFCHR => Ext4FileType::Character,
+            S_IFBLK => Ext4FileType::Block,
+            S_IFSOCK => Ext4FileType::Socket,
+            _ => return Err(KernelError::Abi(Errno::EINVAL)),
+        };
+        let device = if matches!(kind, Ext4FileType::Character | Ext4FileType::Block) {
+            meta::ext4_device_field(dev)
+        } else {
+            0
+        };
+        let path = child_path(&self.path, name);
+        let options = create_options(mode);
+        let mut filesystem = self.ctx.state.lock();
+        let inode = filesystem
+            .mknod_at(self.ino, name, kind, device, &options)
+            .map_err(map_write_error)?;
+        self.refresh_slot_from_disk(&mut filesystem);
+        drop(filesystem);
+        let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
+        self.ctx
+            .dirs
+            .insert_entry(self.ino, name, Arc::clone(&slot));
+        Ok(self.child_slot(path, slot))
+    }
+
+    fn get_xattr(&self, name: &str) -> KernelResult<Arc<[u8]>> {
+        let mut filesystem = self.ctx.state.lock();
+        match filesystem.get_xattr(self.ino, name) {
+            Ok(Some(value)) => Ok(Arc::from(value)),
+            Ok(None) => Err(KernelError::Abi(Errno::ENODATA)),
+            Err(error) => Err(map_xattr_error(error)),
+        }
+    }
+
+    fn set_xattr(&self, name: &str, value: &[u8], flags: u32) -> KernelResult<()> {
+        self.require_writable()?;
+        let mut filesystem = self.ctx.state.lock();
+        filesystem
+            .set_xattr(self.ino, name, value, flags)
+            .map_err(map_xattr_write_error)
+    }
+
+    fn list_xattrs(&self) -> KernelResult<Vec<String>> {
+        let mut filesystem = self.ctx.state.lock();
+        filesystem.list_xattrs(self.ino).map_err(map_xattr_error)
+    }
+
+    fn remove_xattr(&self, name: &str) -> KernelResult<()> {
+        self.require_writable()?;
+        let mut filesystem = self.ctx.state.lock();
+        filesystem
+            .remove_xattr(self.ino, name)
+            .map_err(map_xattr_write_error)
     }
 }
 

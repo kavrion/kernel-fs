@@ -208,6 +208,64 @@ pub(crate) fn read_sectors(
     Ok(())
 }
 
+/// Write whole 512-byte sectors starting at LBA `first_lba` from `data`.
+///
+/// Mirrors [`read_sectors`]: supports devices whose logical block size is a
+/// multiple of 512 by translating LBAs and read-modify-writing partial blocks.
+pub(crate) fn write_sectors(
+    device: &dyn BlockDevice,
+    first_lba: u64,
+    data: &[u8],
+) -> KernelResult<()> {
+    if data.is_empty() || !data.len().is_multiple_of(SECTOR_SIZE as usize) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !device.is_writable() {
+        return Err(KernelError::Abi(Errno::EROFS));
+    }
+    let block_size = device.block_size();
+    if block_size < BLOCK_SIZE || !block_size.is_multiple_of(BLOCK_SIZE) {
+        return Err(KernelError::NotSupported);
+    }
+    let sectors_per_block = u64::from(block_size / BLOCK_SIZE);
+    let sectors = data.len() as u64 / SECTOR_SIZE;
+    let end = first_lba
+        .checked_add(sectors)
+        .ok_or(KernelError::InvalidArgument)?;
+    if sectors_per_block == 1 {
+        return device.write_blocks(first_lba, data);
+    }
+
+    let mut scratch = vec![0u8; block_size as usize];
+    let mut copied = 0usize;
+    let mut lba = first_lba;
+    while lba < end {
+        let block = lba / sectors_per_block;
+        let slot = (lba % sectors_per_block) as usize;
+        let available = sectors_per_block as usize - slot;
+        let remaining = (end - lba) as usize;
+        let count = core::cmp::min(available, remaining);
+        let bytes = count * SECTOR_SIZE as usize;
+        let offset = slot * SECTOR_SIZE as usize;
+        let source = data
+            .get(copied..copied + bytes)
+            .ok_or(KernelError::InvalidArgument)?;
+        if slot == 0 && bytes == block_size as usize {
+            device.write_blocks(block, source)?;
+        } else {
+            device.read_blocks(block, &mut scratch)?;
+            scratch
+                .get_mut(offset..offset + bytes)
+                .ok_or(KernelError::InvalidArgument)?
+                .copy_from_slice(source);
+            device.write_blocks(block, &scratch)?;
+        }
+        copied += bytes;
+        lba += count as u64;
+    }
+    Ok(())
+}
+
 /// CRC-32 IEEE 802.3 (reflected polynomial `0xEDB8_8320`).
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -249,6 +307,11 @@ pub(crate) mod test_support {
         /// Copy out one byte range for assertions.
         pub(crate) fn snapshot(&self, offset: usize, len: usize) -> Vec<u8> {
             self.data.lock()[offset..offset + len].to_vec()
+        }
+
+        /// Total device length in bytes.
+        pub(crate) fn len(&self) -> usize {
+            self.data.lock().len()
         }
 
         fn range(&self, first: u64, len: usize) -> KernelResult<(usize, usize)> {

@@ -70,6 +70,18 @@ impl InodeSlot {
         self.inode.lock().ctime
     }
 
+    pub(crate) fn links_count(&self) -> u32 {
+        u32::from(self.inode.lock().links_count)
+    }
+
+    pub(crate) fn blocks(&self) -> u64 {
+        self.inode.lock().blocks
+    }
+
+    pub(crate) fn device_number(&self) -> u64 {
+        self.inode.lock().device_number()
+    }
+
     /// Replace the cached copy after a lookup or a mutation.
     pub(crate) fn update(&self, inode: &Inode) {
         let mut guard = self.inode.lock();
@@ -118,6 +130,22 @@ pub(crate) fn release(cache: &InodeCache, ino: u32, slot: &Arc<InodeSlot>) {
     if matches && Arc::strong_count(slot) == 1 {
         map.remove(&ino);
     }
+}
+
+/// Drop the table entry of one inode after it was freed.
+pub(crate) fn remove(cache: &InodeCache, ino: u32, slot: Option<&Arc<InodeSlot>>) {
+    let mut map = cache.lock();
+    if let Some(slot) = slot {
+        let matches = map
+            .get(&ino)
+            .and_then(Weak::upgrade)
+            .is_some_and(|entry| Arc::ptr_eq(&entry, slot));
+        if matches {
+            map.remove(&ino);
+        }
+        return;
+    }
+    map.remove(&ino);
 }
 
 #[cfg(test)]

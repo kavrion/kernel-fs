@@ -358,8 +358,12 @@ vivo. La API pública es:
 - reenvía a `crate::block::read_sectors`, que tolera dispositivos con bloque
   lógico mayor.
 
-`write` devuelve `EROFS` cuando `read_only` es verdadero y `EOPNOTSUPP` cuando el
-registro es escribible; `truncate` devuelve `EROFS` en ambos casos. El nombre
+`write` valida alineacion a 512 bytes y el limite `size_bytes`, y reenvia a
+`crate::block::write_sectors` cuando el registro es escribible (`read_only ==
+false` y el dispositivo acepta escrituras); con `read_only` verdadero devuelve
+`EROFS`. `sync()` llama a `BlockDevice::flush()` y `truncate` devuelve `EROFS`.
+Asi `/dev/vdaN` permite a `e2fsck` leer y reparar la particion desde el
+invierno del kernel. El nombre
 debe ser no vacío, de un solo componente (`/` y NUL prohibidos), distinto de `.`
 y `..`, de como mucho 255 bytes (`NAME_MAX`) y no puede coincidir con `pts` ni
 con los nodos fijos (`null`, `zero`, `full`, `random`, `urandom`, `console`,
@@ -550,29 +554,29 @@ slot. Las operaciones son:
 
 | Operación | Implementación |
 |---|---|
-| `ino`/`mode`/`uid`/`gid`/`atime`/`mtime`/`ctime`/`size`/`file_type` | Valores base del `InodeSlot` (segundos convertidos a `Timespec`); `mode`/`uid`/`gid`/`atime`/`mtime` aplican el override por ino si existe; `size` sale del `AtomicU64` del slot, actualizado tras `write`/`truncate`; `nlink` sigue en el default 1. |
+| `ino`/`mode`/`uid`/`gid`/`nlink`/`blocks`/`atime`/`mtime`/`ctime`/`size`/`file_type` | Valores del `InodeSlot` (segundos convertidos a `Timespec`); `size` sale del `AtomicU64` del slot; `nlink` y `blocks` del inodo on-disk; `rdev` decodifica `i_block[0]` en nodos char/block. |
 | `lookup(name)` | Consulta `DirCache` (`Hit` devuelve el hijo, `Pending(ino)` lee solo ese inodo y guarda el slot, `Absent` da `NotFound`); si no está cacheado o la entrada es parcial, llama `ext4.lookup(ino, name)` (sin recorrer la ruta), inserta una entrada parcial y, en `NotFound`, rellena el listado completo con entradas `Pending`. |
 | `readdir()` | `ext4.readdir_inode(ino)`, mapeo de `DirEntry`/`FileType` y siembra de `DirCache` con entradas `Pending` para acelerar los `lookup` posteriores. |
 | `read(offset, buf)` | Toma una instantánea del `InodeSlot` (sin releer la tabla de inodos) y llama `ext4.read_at`; para symlinks, `ext4.readlink_ino(ino)`. |
 | `write(offset, data)` | Escribe in-place con `ext4-ro::write_file_at`: lee-modifica solo los bloques límite, escribe los bloques completos por runs con `write_fs_blocks` (peticiones bulk), asigna únicamente huecos/cola nueva y reconstruye el mapa solo si cambian bloques o tamaño; actualiza el slot con el inodo resultante y notifica el page cache. |
-| `create`/`mkdir` | `create_file_at`/`mkdir_at(self.ino, ...)` con `CreateOptions` (modo, uid/gid 0, timestamp real `epoch + uptime`); actualizan una sola entrada de la `DirCache` padre. |
+| `create`/`mkdir`/`symlink`/`mknod` | `create_file_at`/`mkdir_at`/`symlink_at`/`mknod_at(self.ino, ...)` con `CreateOptions` (modo, uid/gid 0, timestamp real `epoch + uptime`); `assign_new_owner` completa uid/gid con `set_owner` persistente; actualizan una sola entrada de la `DirCache` padre. |
 | `unlink`/`rmdir`/`rename` | `unlink_at`/`rmdir_at`/`rename_at` por inodo padre; `rename` valida `EXDEV` por `fs_id` e invalida la `DirCache` del padre origen y del destino; `unlink`/`rmdir` quitan la entrada del padre. |
 | `symlink`/`hard_link` | `symlink_at` y `hardlink_at` con el inodo destino, refrescan el slot del inodo enlazado e insertan la entrada en la `DirCache` del padre. |
 | `truncate(size)` | `set_len(ino, size, time)`, actualización del slot (tamaño/extents/tiempos) y notificación al page cache. |
-| `set_mode(mode)` | Exige `require_writable()` (`EROFS` si el dispositivo es RO); conserva `S_IFMT` del modo efectivo actual y aplica `mode & 0o7777` en la tabla de overrides. |
-| `set_owner(uid, gid)` | Exige `require_writable()`; guarda `uid`/`gid` en la tabla de overrides. |
-| `set_times(atime, mtime)` | Exige `require_writable()`; guarda los `Some` en la tabla; `None` es `UTIME_OMIT` y conserva el valor efectivo. |
-| `cache_id`/`cache_sharable` | `(fs_id, ino)`; compartible solo en montajes de solo lectura. |
-| `mknod`/`take_child`/`put_child` | heredan el default `NotSupported` (`ENOSYS`). |
-| `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr` | heredan el default `EOPNOTSUPP`. |
+| `set_mode(mode)` | Exige `require_writable()`; conserva `S_IFMT` y persiste `mode & 0o7777` y `ctime` con `set_inode_mode`. |
+| `set_owner(uid, gid)` | Exige `require_writable()`; persiste `uid`/`gid`/`ctime` con `set_inode_owner`. |
+| `set_times(atime, mtime)` | Exige `require_writable()`; persiste los `Some` con `set_inode_times`; `None` es `UTIME_OMIT`; `ctime` se actualiza con la hora actual. |
+| `cache_id`/`cache_sharable`/`shared_writable` | `(fs_id, ino)`; compartible solo en montajes de solo lectura; `MAP_SHARED` escribible habilitado en montajes RW con writeback por `Inode::write`. |
+| `sync`/`statfs` | `flush()` del dispositivo y contadores vivos del superbloque (bloques/inodos libres). |
+| `mknod`/`take_child`/`put_child` | `mknod` crea FIFO/char/block/socket/regular y persiste `dev_t` en `i_block[0]`; `take_child`/`put_child` siguen en `NotSupported`. |
+| `get_xattr`/`set_xattr`/`list_xattrs`/`remove_xattr` | xattrs persistentes en ibody o bloque externo, incluidos `trusted.*`, `security.capability` y ACLs `system.posix_acl_*`; errores xattr mapeados a `ENODATA`/`EOPNOTSUPP`/`ENOSPC`. |
 
-Los overrides de metadata son solo en memoria: `set_mode`/`set_owner`/
-`set_times` no escriben en el dispositivo de bloques porque `ext4-ro` no expone
-mutación de metadata de inodo. Sobreviven a nuevos `lookup`/`stat` del mismo
-inodo (incluidos hard links y `.`) dentro del mismo montaje por el `Arc`
-compartido, y desaparecen al desmontar o crear otro `Ext4Fs`; la coherencia con
-`ext4-ro` y la persistencia en disco quedan pendientes. `ctime` se toma del
-inodo ext4 y no cambia con estas mutaciones.
+Los metadatos se persisten en disco mediante `ext4-ro::Ext4::set_inode_*` y
+`set_xattr`; el `InodeSlot` se actualiza con el inodo devuelto por cada
+mutacion, de modo que todos los handles vivos del mismo inodo ven el cambio y
+un remontaje lo conserva. `nlink` y `blocks` salen del inodo on-disk;
+`security.capability` se guarda como xattr del inodo (el kernel mantiene la
+tabla RAM como fallback para drivers que rechazan `security.*`).
 
 Las rutas de mutación de metadata del kernel (`chmod`/`chown`/`set_times`, y
 `utimensat`) pasan por `target_for_mutation`, que devuelve `EROFS` en montajes
@@ -596,9 +600,13 @@ features no soportadas y `Corrupted`/`Io` para el resto. Los errores de
 escritura añaden `ENOSPC`, `EEXIST`, `EFBIG`, `ENOTEMPTY`, `EMLINK` y `EINVAL`
 (rename inválido).
 
-Limitaciones: sin journal replay ni consistencia ante caídas (la librería no
-escribe el journal), sin xattrs, ACLs ni `mknod`; los directorios htree se
-rechazan con `NotSupported`; un solo dispositivo por montaje. La caché de
+Limitaciones: sin journal replay (las imagenes con `INCOMPAT_RECOVER` o
+estado sucio/error se rechazan con `EIO`) y sin consistencia transaccional
+ante caidas; el orden datos->inodo/entrada y el barrier final por mutacion es
+la garantia disponible. Los xattrs `EA_INODE` y los htree de profundidad > 0
+se rechazan con `NotSupported`; los htree de profundidad 0 se convierten a
+lineales de forma segura. Los nanosegundos de ext4 no se persisten (segundos).
+Un solo dispositivo por montaje. La caché de
 bloques es LRU de 512 entradas (2 MiB) por montaje con read-ahead de 32 KiB,
 escritura diferida por barrera con coalescencia de bloques contiguos y bypass
 directo en lecturas/escrituras grandes; la caché de inodos guarda
@@ -616,17 +624,55 @@ dinámico por RAM) con read-ahead de 512 KiB y se invalida con
 `cache_id` siguen el camino directo. Las escrituras offset usan
 `ext4-ro::write_file_at` in-place (solo bloques tocados, runs contiguos en
 peticiones bulk, mapa reconstruido solo al asignar bloques o cambiar tamaño).
-Los cambios de
-`mode`/`owner`/`atime`/`mtime` son overrides en memoria por montaje que no se
-persisten en disco (el rootfs Arch del laboratorio es RW, pero el driver
-subyacente no tiene primitiva de escritura de metadata de inodo); `nlink`
-sigue en el default 1 y `ctime` no se actualiza con esas mutaciones, aunque
-`write`/`truncate` sí actualizan `mtime`/`ctime` del inodo ext4 y del slot con
-la hora real (`realtime_epoch + monotonic_nanos/1e9`). El
-`barrier` del bloque es no-op en virtio-blk legacy porque no se negocia
-`VIRTIO_BLK_F_FLUSH`. El path walk del VFS no resuelve los symlinks on-disk al
+Los cambios de `mode`/`owner`/`atime`/`mtime`/`nlink`/xattrs se persisten en
+disco y sobreviven a remontajes; `write`/`truncate` actualizan `size`,
+`i_blocks` y tiempos con la hora real (`realtime_epoch +
+monotonic_nanos/1e9`). `fsync`/`fdatasync`/`syncfs`/`sync` llaman a
+`Inode::sync()` y llegan al barrier del bloque; virtio-blk negocia
+`VIRTIO_BLK_F_FLUSH` en las rutas legacy y moderna y envia
+`VIRTIO_BLK_T_FLUSH`. El path walk del VFS no resuelve los symlinks on-disk al
 recorrer componentes. El overlay es un driver independiente y no envuelve a
 ext4.
+
+## 5.3 vfat/FAT (`vfat/`)
+
+`VFatFs` monta FAT12, FAT16 y FAT32 sobre cualquier `BlockDevice` de 512
+bytes por sector (`repos/kernel-fs/src/vfat/{mod,dir,name,inode}.rs`):
+
+- **Geometria**: lee el BPB (sectores por cluster, FATs, directorio raiz fijo
+  o cluster raiz FAT32, FSInfo) y deduce el ancho FAT por numero de clusters
+  (4096/65525). Valida tablas, firmas `0xAA55` y rangos.
+- **Directorios**: parser de entradas de 32 bytes con LFN UTF-16LE, checksum
+  de nombre corto, atributos `VOLUME_ID`/`DIRECTORY`/`READ_ONLY`, fechas DOS
+  convertidas a Unix; nombres cortos 8.3 unicos con cola `~N` y LFN siempre
+  que haga falta. Insercion en huecos/`0xE5`, crecimiento de directorios por
+  clusters (salvo raiz fija FAT12/16), borrado y rename nativo (mismo y otro
+  directorio, reemplazo de destino, actualizacion de `..` y rechazo de mover
+  un directorio dentro de si mismo).
+- **Datos**: cadenas de clusters en FAT12 (nibbles), FAT16 y FAT32 (28 bits
+  preservando los 4 altos), actualizacion de todas las copias FAT, reserva con
+  hint y liberacion, zero-fill de clusters nuevos y de huecos, `write`/`truncate`
+  con `EFBIG` a 4 GiB-1 y actualizacion de la entrada de directorio.
+- **Persistencia**: escrituras directas por sector, `flush()` actualiza el
+  sector FSInfo de FAT32 (free count/next free) y llama al barrier del
+  dispositivo; `statfs` recorre la FAT para contar clusters libres. `mount(2)`
+  acepta `vfat`/`msdos`/`fat` con fuente `/dev/...` y valida `RDONLY` contra
+  `BlockDevice::is_writable` (`EROFS`).
+- **Inodos**: `ino` se deriva del offset absoluto de la entrada; `mode`
+  refleja el atributo `READ_ONLY` (`0444`/`0644` o `0555`/`0755`); `uid`/`gid`
+  son 0 salvo `set_owner`/`set_mode` en memoria del handle; no hay symlinks,
+  hard links ni nodos char/block (FAT no los modela). `cache_id` es `None`
+  (lectura/escritura directa por cluster), `filesystem_id` es `fs_id`.
+- **Pruebas**: `vfat/tests.rs` ejecuta `mkfs.vfat -F 12/16/32`, crea/renombra/
+  trunca/borra ficheros y directorios con LFN, verifica con `mcopy`/`mdir`,
+  remonta la imagen y ejecuta `fsck.vfat -n`; tambien lee arboles creados con
+  mtools. `kernel` prueba el montaje por `mount(2)` en
+  `syscall/fs/tests.rs`.
+
+Limitaciones: FAT12/16/32 con 512 bytes por sector; sin exFAT/NTFS; sin
+timestamps de nanosegundos ni owner persistente; rename de directorios no
+actualiza handles abiertos al nombre antiguo; sin `fallocate` real (el default
+extiende via `truncate`).
 
 ## 6. btrfs
 
@@ -1189,3 +1235,22 @@ QEMU, en orden (sólo el operador del smoke):
    arriba.
 4. Buscar en el log `[UNSUPP]`/`Starting of /dev/ttyS0 unsupported` y
    `ConditionPathIsReadWrite=/sys failed`; no deben aparecer.
+
+## 10. Extensiones de escritorio en procfs/sysfs (2026-12-19)
+
+- **procfs:** `ProcBackend` añade con valores por defecto `check_process_access`,
+  `proc_stat`, `cpuinfo`, `proc_net(name)`, `environ`, `auxv`, `smaps`, `io`,
+  `sched`, `thread_ids`, `comm`/`set_comm`, `thread_count` y `read_memory`.
+  El árbol suma `/proc/net`, `/proc/<pid>/{comm,statm,environ,auxv,smaps,io,
+  sched,mem,task}`, `/proc/<pid>/task/<tid>/*` (tabla `COMM_NAMES` global para
+  `comm` cuando el backend no la aporta) y `/proc/sys` pasa a tablas
+  (`DIRS`/`FILES`) con knobs numéricos y `core_pattern`.
+- **sysfs:** hooks nuevos `set_drm_connectors_hook`/`set_vt_active_hook` con
+  tipos `DrmConnectorInfo` y `VtActiveHook` (thread-local en tests de
+  `kernel-fs`). `Class` crece con siete clases sin `dev` (sound, backlight,
+  power_supply, thermal, hwmon, leds, rfkill), `Class::Input` admite 32
+  nodos y `Class::Drm` añade conectores dinámicos con `status/modes/edid/
+  enabled/dpms/uevent`. El árbol incorpora `firmware/efi`, `module`,
+  `bus/pci/*`, `bus/usb/*` y `devices/system/cpu/*`; los rangos de inodos
+  anidados se reubicaron (subárboles input en 16384, padres DRM en 24576)
+  para dejar espacio a 32 entradas y conectores.

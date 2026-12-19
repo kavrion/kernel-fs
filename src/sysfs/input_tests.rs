@@ -106,7 +106,7 @@ fn no_devices() -> Vec<InputDeviceInfo> {
 
 fn ten_devices() -> Vec<InputDeviceInfo> {
     let mut devices = Vec::new();
-    for index in 0..10u16 {
+    for index in 0..40u16 {
         let mut info = InputDeviceInfo::new("Extra input");
         info.product = index;
         devices.push(info);
@@ -255,7 +255,7 @@ fn empty_hook_removes_input_nodes_and_clear_restores_fallback() {
 }
 
 #[test]
-fn input_capacity_is_bounded_to_eight_nodes() {
+fn input_capacity_is_bounded_to_32_nodes() {
     set_input_devices_hook(ten_devices);
     let root = mounted();
     let expected: Vec<String> = core::iter::once(String::from("."))
@@ -267,7 +267,8 @@ fn input_capacity_is_bounded_to_eight_nodes() {
     let chars = lookup(&root, "dev/char");
     let char_names = names(&chars);
     assert!(char_names.contains(&String::from("13:71")));
-    assert!(!char_names.contains(&String::from("13:72")));
+    assert!(char_names.contains(&String::from("13:95")));
+    assert!(!char_names.contains(&String::from("13:96")));
     let event7 = lookup(&root, "devices/virtual/input/event7");
     assert_eq!(read_all(&event7.lookup("dev").unwrap()), b"13:71\n");
     assert_eq!(
@@ -276,7 +277,7 @@ fn input_capacity_is_bounded_to_eight_nodes() {
     );
     assert_eq!(
         lookup(&root, "devices/virtual/input")
-            .lookup("event8")
+            .lookup("event32")
             .err(),
         Some(KernelError::NotFound)
     );

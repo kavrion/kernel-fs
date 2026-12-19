@@ -1,38 +1,12 @@
-//! In-memory metadata overrides for mounted ext4 inodes.
-//!
-//! `ext4-ro` does not expose an inode metadata mutation primitive, so
-//! `set_mode`/`set_owner`/`set_times` on a writable mount are recorded in a
-//! per-mount table keyed by inode number. Every [`super::Ext4Inode`] created
-//! by that mount shares the table, which keeps the overrides visible across
-//! new lookups and hard links of the same inode. The table is owned by
-//! [`super::Ext4Fs`] and disappears when the filesystem instance is dropped;
-//! nothing is written to the underlying block device.
+//! Helpers shared by the ext4 adapter metadata and device-node paths.
 
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
-
+use kernel_abi::Errno;
 use kernel_abi::structs::Timespec;
-use kernel_core::sync::SpinLock;
+use kernel_core::KernelError;
+
+use ext4_ro::{Error as Ext4Error, Inode as Ext4Inode, WriteError};
 
 use crate::vfs::S_IFMT;
-
-/// Shared override table for one ext4 mount, keyed by on-disk inode number.
-pub(crate) type MetaOverrides = Arc<SpinLock<BTreeMap<u32, MetaOverride>>>;
-
-/// Metadata fields changed in memory for one inode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MetaOverride {
-    pub(crate) mode: Option<u32>,
-    pub(crate) uid: Option<u32>,
-    pub(crate) gid: Option<u32>,
-    pub(crate) atime: Option<Timespec>,
-    pub(crate) mtime: Option<Timespec>,
-}
-
-/// Create the empty override table of a new mount.
-pub(crate) fn new_table() -> MetaOverrides {
-    Arc::new(SpinLock::new(BTreeMap::new()))
-}
 
 /// Combine the current type bits with the requested permission bits.
 ///
@@ -42,89 +16,46 @@ pub(crate) fn merge_mode(current: u32, requested: u32) -> u32 {
     (current & S_IFMT) | (requested & 0o7777)
 }
 
-fn entry_for(table: &MetaOverrides, ino: u32) -> Option<MetaOverride> {
-    table.lock().get(&ino).copied()
-}
-
-/// Effective mode for `ino`, falling back to the on-disk mode.
-pub(crate) fn effective_mode(table: &MetaOverrides, ino: u32, base: u32) -> u32 {
-    match entry_for(table, ino) {
-        Some(entry) => entry.mode.unwrap_or(base),
-        None => base,
+/// Clamp a VFS timestamp to ext4's 32-bit second range.
+pub(crate) fn timespec_seconds(time: Timespec) -> u32 {
+    if time.tv_sec <= 0 {
+        0
+    } else if time.tv_sec >= i64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        time.tv_sec as u32
     }
 }
 
-/// Effective user ID for `ino`, falling back to the on-disk user ID.
-pub(crate) fn effective_uid(table: &MetaOverrides, ino: u32, base: u32) -> u32 {
-    match entry_for(table, ino) {
-        Some(entry) => entry.uid.unwrap_or(base),
-        None => base,
+/// Convert a Linux `dev_t` value into the encoded ext4 device field.
+pub(crate) fn ext4_device_field(dev: u64) -> u32 {
+    let raw = (dev & 0xffff_ffff) as u32;
+    let major = (raw >> 8) & 0xfff;
+    let minor = (raw & 0xff) | ((raw >> 12) & 0xfff00);
+    Ext4Inode::encode_device(major, minor)
+}
+
+/// Decode the ext4 device field into a Linux `dev_t` value.
+#[cfg(test)]
+pub(crate) fn linux_device_number(field: u32) -> u64 {
+    let (major, minor) = Ext4Inode::decode_device(field);
+    u64::from(Ext4Inode::encode_device(major, minor))
+}
+
+/// Map an ext4 xattr error to the errno Linux reports for `*xattr(2)`.
+pub(crate) fn map_xattr_error(error: Ext4Error) -> KernelError {
+    match error {
+        Ext4Error::NotFound => KernelError::Abi(Errno::ENODATA),
+        Ext4Error::UnsupportedFeature => KernelError::Abi(Errno::EOPNOTSUPP),
+        other => super::map_error(other),
     }
 }
 
-/// Effective group ID for `ino`, falling back to the on-disk group ID.
-pub(crate) fn effective_gid(table: &MetaOverrides, ino: u32, base: u32) -> u32 {
-    match entry_for(table, ino) {
-        Some(entry) => entry.gid.unwrap_or(base),
-        None => base,
-    }
-}
-
-/// Effective access time for `ino`, falling back to the on-disk timestamp.
-pub(crate) fn effective_atime(table: &MetaOverrides, ino: u32, base: Timespec) -> Timespec {
-    match entry_for(table, ino) {
-        Some(entry) => entry.atime.unwrap_or(base),
-        None => base,
-    }
-}
-
-/// Effective modification time for `ino`, falling back to the on-disk
-/// timestamp.
-pub(crate) fn effective_mtime(table: &MetaOverrides, ino: u32, base: Timespec) -> Timespec {
-    match entry_for(table, ino) {
-        Some(entry) => entry.mtime.unwrap_or(base),
-        None => base,
-    }
-}
-
-/// Record a mode change for `ino` and return the resulting full mode.
-pub(crate) fn set_mode(table: &MetaOverrides, ino: u32, base_mode: u32, requested: u32) -> u32 {
-    let mut map = table.lock();
-    let entry = map.entry(ino).or_default();
-    let current = entry.mode.unwrap_or(base_mode);
-    let updated = merge_mode(current, requested);
-    entry.mode = Some(updated);
-    updated
-}
-
-/// Record an owner change for `ino`.
-pub(crate) fn set_owner(table: &MetaOverrides, ino: u32, uid: u32, gid: u32) {
-    let mut map = table.lock();
-    let entry = map.entry(ino).or_default();
-    entry.uid = Some(uid);
-    entry.gid = Some(gid);
-}
-
-/// Record timestamp changes for `ino`.
-///
-/// `None` means `UTIME_OMIT`: that timestamp keeps its current effective
-/// value. When both are `None` no table entry is allocated.
-pub(crate) fn set_times(
-    table: &MetaOverrides,
-    ino: u32,
-    atime: Option<Timespec>,
-    mtime: Option<Timespec>,
-) {
-    if atime.is_none() && mtime.is_none() {
-        return;
-    }
-    let mut map = table.lock();
-    let entry = map.entry(ino).or_default();
-    if let Some(atime) = atime {
-        entry.atime = Some(atime);
-    }
-    if let Some(mtime) = mtime {
-        entry.mtime = Some(mtime);
+/// Map a mutating ext4 xattr error to the closest errno.
+pub(crate) fn map_xattr_write_error(error: WriteError) -> KernelError {
+    match error {
+        WriteError::Filesystem(inner) => map_xattr_error(inner),
+        other => super::map_write_error(other),
     }
 }
 
@@ -134,56 +65,24 @@ mod tests {
 
     #[test]
     fn merge_mode_keeps_type_bits_and_masks_permissions() {
-        assert_eq!(merge_mode(0o100644, 0o4755), 0o100000 | 0o4755,);
-        assert_eq!(merge_mode(0o040755, 0o100_00700), 0o040000 | 0o0700,);
+        assert_eq!(merge_mode(0o100644, 0o4755), 0o100000 | 0o4755);
+        assert_eq!(merge_mode(0o040755, 0o100_00700), 0o040000 | 0o0700);
         assert_eq!(merge_mode(0o100644, 0o7777), 0o100000 | 0o7777);
     }
 
     #[test]
-    fn table_merges_partial_metadata_updates() {
-        let table = new_table();
-        assert_eq!(effective_mode(&table, 13, 0o100644), 0o100644);
-        assert_eq!(effective_uid(&table, 13, 1000), 1000);
-        assert_eq!(effective_gid(&table, 13, 1000), 1000);
-        let base_time = Timespec::new(10, 0);
-        assert_eq!(effective_atime(&table, 13, base_time), base_time);
-        assert_eq!(effective_mtime(&table, 13, base_time), base_time);
-
-        assert_eq!(set_mode(&table, 13, 0o100644, 0o600), 0o100600);
-        assert_eq!(effective_uid(&table, 13, 1000), 1000);
-
-        set_owner(&table, 13, 7, 8);
-        assert_eq!(effective_mode(&table, 13, 0o100644), 0o100600);
-        assert_eq!(effective_uid(&table, 13, 1000), 7);
-        assert_eq!(effective_gid(&table, 13, 1000), 8);
-
-        let atime = Timespec::new(123, 456);
-        let mtime = Timespec::new(789, 0);
-        set_times(&table, 13, Some(atime), Some(mtime));
-        assert_eq!(effective_atime(&table, 13, base_time), atime);
-        assert_eq!(effective_mtime(&table, 13, base_time), mtime);
-
-        let omitted = Timespec::new(999, 0);
-        set_times(&table, 13, None, Some(omitted));
-        assert_eq!(effective_atime(&table, 13, base_time), atime);
-        assert_eq!(effective_mtime(&table, 13, base_time), omitted);
-        assert_eq!(effective_uid(&table, 13, 1000), 7);
-
-        let fresh = new_table();
-        set_times(&fresh, 13, None, None);
-        assert_eq!(effective_mtime(&fresh, 13, base_time), base_time);
+    fn timestamps_clamp_to_ext4_range() {
+        assert_eq!(timespec_seconds(Timespec::new(-1, 0)), 0);
+        assert_eq!(timespec_seconds(Timespec::new(123, 999)), 123);
+        assert_eq!(timespec_seconds(Timespec::new(i64::MAX, 0)), u32::MAX);
     }
 
     #[test]
-    fn tables_are_isolated_per_mount() {
-        let first = new_table();
-        let second = new_table();
-        set_mode(&first, 13, 0o100644, 0o600);
-        set_owner(&first, 13, 7, 8);
-
-        assert_eq!(effective_mode(&first, 13, 0o100644), 0o100600);
-        assert_eq!(effective_mode(&second, 13, 0o100644), 0o100644);
-        assert_eq!(effective_uid(&second, 13, 1000), 1000);
-        assert_eq!(effective_gid(&second, 13, 1000), 1000);
+    fn device_fields_round_trip_common_numbers() {
+        let field = ext4_device_field((259 << 8) | 7);
+        assert_eq!(field, ext4_ro::Inode::encode_device(259, 7));
+        assert_eq!(linux_device_number(field), (259 << 8) | 7);
+        let field = ext4_device_field((13 << 8) | 1);
+        assert_eq!(linux_device_number(field), (13 << 8) | 1);
     }
 }

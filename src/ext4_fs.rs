@@ -90,7 +90,6 @@ impl Ext4Fs {
         let state = Arc::new(SpinLock::new(filesystem));
         let context = inode::MountContext {
             state: Arc::clone(&state),
-            meta: meta::new_table(),
             inodes: inode_cache::new_cache(),
             dirs: dir_cache::DirCache::new(),
             fs_id,
@@ -164,6 +163,10 @@ impl FileSystem for Ext4Fs {
             files_free: u64::from(superblock.free_inodes_count),
             name_len: MAX_NAME_LEN as u32,
         })
+    }
+
+    fn sync(&self) -> KernelResult<()> {
+        self.state.lock().flush().map_err(map_error)
     }
 }
 

@@ -141,6 +141,14 @@ pub trait Inode: Send + Sync {
     fn mode(&self) -> Mode;
     fn size(&self) -> u64;
 
+    /// Allocated size in 512-byte blocks reported by `stat`.
+    ///
+    /// Drivers that track real block allocation override this; the default
+    /// derives an approximate value from the logical size.
+    fn blocks(&self) -> u64 {
+        self.size().saturating_add(511) / 512
+    }
+
     fn file_type(&self) -> FileType {
         FileType::from_mode(self.mode())
     }
@@ -423,6 +431,19 @@ pub trait Inode: Send + Sync {
             self.truncate(end)?;
         }
         Ok(())
+    }
+
+    /// Flush this inode's filesystem data to stable storage.
+    ///
+    /// `fsync(2)`/`fdatasync(2)` and `sync(2)` call this. Filesystems with a
+    /// write cache override it; in-memory drivers keep the default no-op.
+    fn sync(&self) -> KernelResult<()> {
+        Ok(())
+    }
+
+    /// Report live filesystem usage counters for the mount owning this inode.
+    fn statfs(&self) -> KernelResult<super::file::StatFs> {
+        Err(KernelError::NotSupported)
     }
 
     /// Read the extended attribute `name`.

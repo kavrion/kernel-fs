@@ -2,7 +2,7 @@ use super::*;
 use crate::vfs::{File, FileType, Vfs};
 use kernel_abi::flags::OpenFlags;
 
-static TEST_LOCK: SpinLock<()> = SpinLock::new(());
+use super::TEST_LOCK;
 
 struct BackendReset;
 

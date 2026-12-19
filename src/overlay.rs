@@ -586,6 +586,20 @@ impl Inode for OverlayInode {
         target.set_times(atime, mtime)
     }
 
+    fn sync(&self) -> KernelResult<()> {
+        match self.backing() {
+            Some(node) => node.sync(),
+            None => Ok(()),
+        }
+    }
+
+    fn statfs(&self) -> KernelResult<crate::vfs::StatFs> {
+        match self.upper().or_else(|| self.lower.clone()) {
+            Some(node) => node.statfs(),
+            None => Err(KernelError::NotSupported),
+        }
+    }
+
     fn get_xattr(&self, name: &str) -> KernelResult<Arc<[u8]>> {
         xattr::get_xattr(self, name)
     }

@@ -101,7 +101,8 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `char` | [`char.rs`](../src/char.rs) | Contrato de dispositivo de carácter, registro de mappings y tokens de página | `CharDevice`, `DeviceMapping`, `CharDirEntry` | 2 |
 | `devpts` | [`devpts.rs`](../src/devpts.rs) | Vista de `devpts` sobre la capa PTY del kernel | `DevPtsFs` | 4 |
 | `ext4` | [`ext4.rs`](../src/ext4.rs) | Estructuras on-disk de ext4, validación de geometría y sonda | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4` | 7 |
-| `ext4_fs` | [`ext4_fs.rs`](../src/ext4_fs.rs), [`ext4_fs/device.rs`](../src/ext4_fs/device.rs), [`ext4_fs/block_cache/mod.rs`](../src/ext4_fs/block_cache/mod.rs), [`ext4_fs/dir_cache.rs`](../src/ext4_fs/dir_cache.rs), [`ext4_fs/inode.rs`](../src/ext4_fs/inode.rs), [`ext4_fs/inode_cache.rs`](../src/ext4_fs/inode_cache.rs), [`ext4_fs/meta.rs`](../src/ext4_fs/meta.rs), [`ext4_fs/error.rs`](../src/ext4_fs/error.rs) | Adaptador VFS sobre `libs/ext4-ro`: lectura, escritura RW cuando el bloque la soporta, namespace, `statfs` dinámico, caché de bloques LRU de 4 KiB por montaje (2 MiB, read-ahead, bypass de lecturas/escrituras grandes, escritura diferida con volcado coalescido en `barrier`), caché de inodos por handles vivos con `Weak<InodeSlot>` y `size` atómico, caché de directorios perezosa (LRU acotada a 16384 entradas, `Ready`/`Pending`/parciales, invalidada en `rename`), `MountContext` compartido y metadatos mutables en memoria por montaje (`set_mode`/`set_owner`/`set_times`) | `Ext4Fs`, `Ext4Device`, `Ext4Inode` (privado) | 43 |
+| `ext4_fs` | [`ext4_fs.rs`](../src/ext4_fs.rs), [`ext4_fs/device.rs`](../src/ext4_fs/device.rs), [`ext4_fs/block_cache/mod.rs`](../src/ext4_fs/block_cache/mod.rs), [`ext4_fs/dir_cache.rs`](../src/ext4_fs/dir_cache.rs), [`ext4_fs/inode.rs`](../src/ext4_fs/inode.rs), [`ext4_fs/inode_cache.rs`](../src/ext4_fs/inode_cache.rs), [`ext4_fs/meta.rs`](../src/ext4_fs/meta.rs), [`ext4_fs/error.rs`](../src/ext4_fs/error.rs) | Adaptador VFS sobre `libs/ext4-ro`: lectura, escritura RW cuando el bloque la soporta, namespace, `statfs` dinámico, caché de bloques LRU de 4 KiB por montaje (2 MiB, read-ahead, bypass de lecturas/escrituras grandes, escritura diferida con volcado coalescido en `barrier`), caché de inodos por handles vivos con `Weak<InodeSlot>` y `size` atómico, caché de directorios perezosa (LRU acotada a 16384 entradas, `Ready`/`Pending`/parciales, invalidada en `rename`), `MountContext` compartido y metadatos persistentes (`set_mode`/`set_owner`/`set_times` con `nlink`/`blocks`/`rdev`), `mknod`, xattrs persistentes (ibody/bloque externo, `security.capability`) y `sync`/`statfs` reales | `Ext4Fs`, `Ext4Device`, `Ext4Inode` (privado) | 46 |
+| `vfat` | [`vfat/mod.rs`](../src/vfat/mod.rs), [`vfat/dir.rs`](../src/vfat/dir.rs), [`vfat/name.rs`](../src/vfat/name.rs), [`vfat/inode.rs`](../src/vfat/inode.rs) | FAT12/FAT16/FAT32 read-write: BPB, LFN UTF-16LE, subdirectorios, crear/borrar/renombrar, clusters/FAT espejo, FSInfo y flush; montable con `mount -t vfat` | `VFatFs`, `VFatInode` | 6 |
 | `btrfs` | [`btrfs.rs`](../src/btrfs.rs) | Superbloque btrfs, validación y sonda | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs` | 7 |
 | `ninep` | [`ninep.rs`](../src/ninep.rs), [`ninep/proto.rs`](../src/ninep/proto.rs), [`ninep/inode.rs`](../src/ninep/inode.rs) | Cliente 9P2000.L read-write sobre `NinePChannel`: negociación, fids temporales, walk, read/readdir, getattr, clunk, create/mkdir/mknod/symlink/link/rename/unlink, write/truncate, setattr y mapeo de errores | `NinePFs`, `NinePInode`, `NinePChannel`, `Qid`, `MAX_MSIZE` | 22 |
 | `overlay` | [`overlay.rs`](../src/overlay.rs), [`overlay/copy.rs`](../src/overlay/copy.rs), [`overlay/links.rs`](../src/overlay/links.rs), [`overlay/xattr.rs`](../src/overlay/xattr.rs) | Overlay read/write sobre lower RO y upper RW con whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros | `OverlayFs`, `OverlayConfig`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG` | 39 |
@@ -283,14 +284,13 @@ local.
 
 Límites actuales:
 
-- ext4 ya escribe datos y namespace sobre dispositivos escribibles y guarda
-  `mode`/`uid`/`gid`/`atime`/`mtime` en un mapa en memoria por montaje
-  (`Ext4Fs::new` crea la tabla compartida; sobrevive a nuevos lookups y se
-  descarta al crear otro `Ext4Fs`). Esos cambios no se persisten en disco: el
-  rootfs Arch del laboratorio es RW, pero `ext4-ro` no tiene mutación de
-  metadata de inodo y la coherencia con el parser queda pendiente. Tampoco
-  reproduce el journal ni garantiza consistencia ante caídas, no soporta
-  xattrs/ACLs/`mknod` y rechaza directorios htree. El adaptador tiene caché de
+- ext4 persiste datos, namespace, `mode`/`uid`/`gid`/`atime`/`mtime`/`ctime`,
+  `nlink`, `size`/`i_blocks`, xattrs (incluido `security.capability` y ACLs) y
+  nodos especiales (`mknod`). Los directorios htree de profundidad 0 se
+  convierten a lineales; los de mayor profundidad se rechazan. No reproduce el
+  journal ni ofrece consistencia transaccional: rechaza imagenes que necesitan
+  recuperacion o estan sucias y ordena datos antes que metadatos con barrier
+  final por mutacion. El adaptador tiene caché de
   bloques LRU de 2 MiB (512 entradas de 4 KiB, read-ahead de 8 bloques,
   invalidación en `write_blocks`), caché de inodos por handles vivos
   (`InodeSlot` compartido con `size` atómico y entradas `Weak` en la tabla) y
@@ -304,13 +304,16 @@ Límites actuales:
   `NotSupported`; GPT limita a 256 entradas de hasta 4096 bytes.
 - devtmpfs mantiene once nodos de carácter (con `tty0` como alias de consola
   `4:0`), `pts/` y el registro global de bloques; no hay hotplug/`uevent`,
-  modelo de dispositivos ni major/minor reales. Los nodos de bloque son de solo
-  lectura; `random`/`urandom` no son CSPRNG.
+  modelo de dispositivos ni major/minor reales. Los nodos de bloque aceptan
+  lectura/escritura alineada a 512 bytes cuando el dispositivo lo permite (los
+  dispositivos virtio-blk se registran escribibles para `e2fsck`);
+  `random`/`urandom` no son CSPRNG.
 - 9p es read-write desde F3.3-c: cubre create/mkdir/mknod (REG/FIFO),
   unlink/rmdir, symlink/readlink, hard links, rename (`Trenameat`), write,
-  truncate, metadatos y `Tfsync`. Siguen sin soporte los xattrs, `mknod` de
-  char/block/socket y `fsync` desde el VFS; los wrappers creados antes de un
-  rename quedan obsoletos y `UTIME_NOW` fija la época. `msize` máximo 8192,
+  truncate, metadatos, `Tfsync` y `Tstatfs` para capacidad real. Siguen sin
+  soporte los xattrs y `mknod` de char/block/socket; `fsync` llega por
+  `Inode::sync()` y `UTIME_NOW` usa la hora real. Los wrappers creados antes de
+  un rename quedan obsoletos. `msize` máximo 8192,
   `Twalk` de 16 componentes, sin caché (`cache_id = None`) y sin virtio-fs. El
   montaje se hace en `/host` al arrancar; no hay opción 9p en `mount(2)`.
 - procfs depende del backend del kernel para los datos vivos; sin él mantiene
@@ -354,12 +357,12 @@ Límites actuales:
 
 Deuda y próximos pasos coherentes con F3:
 
-1. ext4: persistencia y coherencia con `ext4-ro` de los metadatos mutados en
-   memoria, journal replay, consistencia ante caídas,
-   xattrs/ACLs, htree y un primitivo de escritura por bloques que evite la
-   reescritura completa de cada write offset. La caché de directorios por
-   montaje ya está implementada (`dir_cache.rs`); el VFS sigue sin dentry cache
-   global.
+1. ext4: journal replay y consistencia transaccional ante caídas (hoy se
+   rechazan imagenes sucias y se ordena datos->metadatos con barrier final).
+   La persistencia de metadatos/xattrs/mknod, la conversion segura de htree de
+   profundidad 0 y el primitivo `write_file_at` ya estan implementados; el VFS
+   sigue sin dentry cache global. vfat cubre FAT12/16/32 con LFN, subdirectorios,
+   rename y flush; faltan exFAT/NTFS, loop devices y squashfs/iso9660.
 2. 9p RW: ya cubre escritura, creación, enlaces, rename y metadatos (F3.3-c);
    faltan xattrs, `mknod` de char/block/socket y `fsync` desde el VFS. Después,
    virtio-fs. La deuda de servidor TCP y red externa se cubre en
