@@ -4,7 +4,10 @@ Esta carpeta reúne la documentación de `kernel-fs`, la capa de ficheros del
 kernel: objetos del VFS, resolución de paths, registro de montajes y drivers de
 filesystem. El portal no sustituye a los documentos técnicos ni a
 `estructura.md`: sirve para decidir qué documento leer, qué módulo tocar y qué
-test o smoke valida el cambio.
+test o smoke valida el cambio. La ISO live aún usa el kernel de compatibilidad
+Arch enmascarado con `quiet` porque Kavrion no tiene todavía ISO9660, SquashFS
+ni dispositivos loop; el sistema instalado arranca con Kavrion sobre ext4 y la
+live Kavrion completa es el siguiente hito.
 
 ## Qué es esta carpeta y cómo usarla
 
@@ -36,7 +39,7 @@ en inglés, sin `unsafe` en el crate y sin crates externos.
 | [`../README.md`](../README.md) | Índice del repositorio | Enlaces a las páginas de `docs/` | Primera lectura | Enlaces |
 | [`tecnica.md`](tecnica.md) | Índice técnico | Tabla de dominios y regla de lectura | Para elegir el documento de detalle | Documentos, Regla de lectura |
 | [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) | Arquitectura y VFS | Arquitectura, módulos, identidad de caché/invalidación, CpioFs, paths y montajes | Para consumir el VFS o depurar paths y montajes | Arquitectura, Identidad de caché, Paths, Montajes |
-| [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | Drivers de filesystem | tmpfs, procfs (incluidos `/proc/<pid>/ns/{mnt,uts}`), devtmpfs (incluido el registro de bloque y `tty0`), overlay, ext4, btrfs, 9p RW, cgroup2 (`memory.*`/`pids.*`) y sysfs | Antes de consumir o modificar un driver | tmpfs, procfs, devtmpfs, overlay, ext4, 9p, cgroup2, sysfs |
+| [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) | Drivers de filesystem | tmpfs, procfs (incluidos `/proc/<pid>/ns/{mnt,uts}`), devtmpfs (incluido el registro de bloque y `tty0`), devpts, overlay, ext4, vfat, btrfs, 9p RW, cgroup2 (`memory.*`/`pids.*`) y sysfs | Antes de consumir o modificar un driver | tmpfs, procfs, devtmpfs, devpts, overlay, ext4, vfat, 9p, cgroup2, sysfs |
 | [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) | Calidad y límites | Errores, suite de host y limitaciones/próximos pasos | Para validar un cambio o revisar deuda | Errores, Tests, Limitaciones |
 | [`estructura.md`](estructura.md) | Organización del crate | Árbol de `src/`, responsabilidad por archivo, mapa de módulos, dónde añadir código y límites de dependencia | Antes de añadir un módulo, un nodo especial o un test | §2 Responsabilidad por archivo, §3 Mapa de módulos, §4 Dónde añadir código, §6 Qué no debe entrar, §7 Límites |
 | `README.md` | Portal de navegación | Inventario, mapa por tareas, contratos, tests y deuda | Para orientarse rápido sin leer los otros documentos completos | Este documento |
@@ -73,6 +76,8 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | Montar o escribir en un share 9P2000.L | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §9p | `../src/ninep.rs`, `../src/ninep/proto.rs` y `../src/ninep/inode.rs` (`NinePFs`, `NinePInode`, `NinePChannel`, `Qid`); transporte en `kernel/src/virtio_9p.rs` | `ninep::tests`; `9p-smoke.py` |
 | Exponer un dato nuevo en `/proc` | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §procfs | `../src/procfs.rs` (`ProcBackend`, `ProcProcess`); `kernel/src/proc_backend.rs` | `procfs::tests`; `boot-smoke.sh` |
 | Montar un disco ext4 (RO o RW) | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4 | `../src/ext4_fs.rs`, `../src/ext4_fs/{device,block_cache,dir_cache,inode,inode_cache,meta}.rs` (`Ext4Fs`, `Ext4Device`, `Ext4Inode`, `DirCache`); `../src/block.rs` (`write_blocks`); `kernel/src/virtio_blk.rs`, `kernel/src/vfs/`; `ext4-ro` (`readdir_inode`) | `ext4_fs::tests`, `ext4_fs::block_cache::tests`, `ext4_fs::dir_cache::tests`, `ext4_fs::inode_cache::tests`, `ext4-smoke.py`, `ext4-rw-smoke.py`, `partition-smoke.py` |
+| Montar o escribir FAT12/16/32 | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §vfat | `../src/vfat/{mod,dir,name,inode}.rs` (`VFatFs`, `VFatInode`) | `vfat::tests`; `fsck.vfat -n`/`mtools` en host |
+| Montar devpts sobre la capa PTY | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §devpts | `../src/devpts.rs` (`DevPtsFs`, `reset_slave_metadata`) | `devpts::tests` |
 | Parsear una tabla MBR o GPT | `estructura.md` §2; [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-y-vfs.md) §módulos | `../src/partition.rs` (`read_partitions*`) | `partition::tests`; `partition-smoke.py` |
 | Leer o escribir una partición como dispositivo | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §ext4; `estructura.md` §2 | `../src/block.rs` (`BlockDevice`, `write_blocks`, `PartitionDevice`) | `block::tests`; `partition-smoke.py`, `ext4-rw-smoke.py` |
 | Implementar copy-up, whiteouts, hard links, rename o xattrs de overlay | [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md) §overlay | `../src/overlay.rs`, `../src/overlay/copy.rs`, `../src/overlay/links.rs`, `../src/overlay/xattr.rs`, `../src/overlay/tests.rs` | `overlay::tests`; `overlay-smoke.py` |
@@ -99,10 +104,10 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs con backend dinámico y fallback estático; control files `oom_score_adj`/`loginuid`/`uid_map`/`limits`/`proc_sys` (con `/proc/version` = `VERSION_LINE`, `ostype`/`osrelease`/`version` desde `kernel_abi::identity` y `net/ipv4/ping_group_range`); status con `CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb`; `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir` (los enlaces mágicos `mnt:[id]`/`uts:[id]` los resuelve `kernel` en la resolución de paths y `access`) y `/proc/<pid>/exe` seguible por el VFS | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 24 |
 | `devfs` | [`devfs/mod.rs`](../src/devfs/mod.rs), [`devfs/nodes.rs`](../src/devfs/nodes.rs), [`devfs/block.rs`](../src/devfs/block.rs), [`devfs/links.rs`](../src/devfs/links.rs) | devtmpfs con nodos de carácter fijos (once, con `tty0` como alias de consola `4:0`) y dinámicos, metadata mutable (`set_mode`/`set_owner`), callbacks de consola, registro global de bloque y symlinks dinámicos (`/dev/log`) con colisiones coherentes, follow/nofollow en el VFS y `unlink` | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`, `register_char_device`, `unregister_char_device`, `register_tpm_device`, `unregister_tpm_device`, `reset_char_devices`, `reset_symlinks` | 27 |
 | `char` | [`char.rs`](../src/char.rs) | Contrato de dispositivo de carácter, registro de mappings y tokens de página | `CharDevice`, `DeviceMapping`, `CharDirEntry` | 2 |
-| `devpts` | [`devpts.rs`](../src/devpts.rs) | Vista de `devpts` sobre la capa PTY del kernel | `DevPtsFs` | 4 |
+| `devpts` | [`devpts.rs`](../src/devpts.rs) | Vista de `devpts` (`/dev/pts`, `ptmx` 5:2 y esclavos 136:N) sobre la capa PTY del kernel; metadata mutable de esclavos y mutaciones EROFS | `DevPtsFs`, `reset_slave_metadata` | 4 |
 | `ext4` | [`ext4.rs`](../src/ext4.rs) | Estructuras on-disk de ext4, validación de geometría y sonda | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4` | 7 |
 | `ext4_fs` | [`ext4_fs.rs`](../src/ext4_fs.rs), [`ext4_fs/device.rs`](../src/ext4_fs/device.rs), [`ext4_fs/block_cache/mod.rs`](../src/ext4_fs/block_cache/mod.rs), [`ext4_fs/dir_cache.rs`](../src/ext4_fs/dir_cache.rs), [`ext4_fs/inode.rs`](../src/ext4_fs/inode.rs), [`ext4_fs/inode_cache.rs`](../src/ext4_fs/inode_cache.rs), [`ext4_fs/meta.rs`](../src/ext4_fs/meta.rs), [`ext4_fs/error.rs`](../src/ext4_fs/error.rs) | Adaptador VFS sobre `libs/ext4-ro`: lectura, escritura RW cuando el bloque la soporta, namespace, `statfs` dinámico, caché de bloques LRU de 4 KiB por montaje (2 MiB, read-ahead, bypass de lecturas/escrituras grandes, escritura diferida con volcado coalescido en `barrier`), caché de inodos por handles vivos con `Weak<InodeSlot>` y `size` atómico, caché de directorios perezosa (LRU acotada a 16384 entradas, `Ready`/`Pending`/parciales, invalidada en `rename`), `MountContext` compartido y metadatos persistentes (`set_mode`/`set_owner`/`set_times` con `nlink`/`blocks`/`rdev`), `mknod`, xattrs persistentes (ibody/bloque externo, `security.capability`) y `sync`/`statfs` reales | `Ext4Fs`, `Ext4Device`, `Ext4Inode` (privado) | 46 |
-| `vfat` | [`vfat/mod.rs`](../src/vfat/mod.rs), [`vfat/dir.rs`](../src/vfat/dir.rs), [`vfat/name.rs`](../src/vfat/name.rs), [`vfat/inode.rs`](../src/vfat/inode.rs) | FAT12/FAT16/FAT32 read-write: BPB, LFN UTF-16LE, subdirectorios, crear/borrar/renombrar, clusters/FAT espejo, FSInfo y flush; montable con `mount -t vfat` | `VFatFs`, `VFatInode` | 6 |
+| `vfat` | [`vfat/mod.rs`](../src/vfat/mod.rs), [`vfat/dir.rs`](../src/vfat/dir.rs), [`vfat/name.rs`](../src/vfat/name.rs), [`vfat/inode.rs`](../src/vfat/inode.rs) | FAT12/FAT16/FAT32 read-write: BPB, LFN UTF-16LE, nombres 8.3, subdirectorios, create/unlink/rmdir/rename, clusters/FAT espejo, FSInfo, flush y `statfs`; sin xattrs, symlinks ni nodos especiales; `set_owner` en memoria del handle y `set_mode` refleja `READ_ONLY`; montable con `mount -t vfat`/`msdos`/`fat` | `VFatFs`, `VFatInode` | 6 |
 | `btrfs` | [`btrfs.rs`](../src/btrfs.rs) | Superbloque btrfs, validación y sonda | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs` | 7 |
 | `ninep` | [`ninep.rs`](../src/ninep.rs), [`ninep/proto.rs`](../src/ninep/proto.rs), [`ninep/inode.rs`](../src/ninep/inode.rs) | Cliente 9P2000.L read-write sobre `NinePChannel`: negociación, fids temporales, walk, read/readdir, getattr, clunk, create/mkdir/mknod/symlink/link/rename/unlink, write/truncate, setattr y mapeo de errores | `NinePFs`, `NinePInode`, `NinePChannel`, `Qid`, `MAX_MSIZE` | 22 |
 | `overlay` | [`overlay.rs`](../src/overlay.rs), [`overlay/copy.rs`](../src/overlay/copy.rs), [`overlay/links.rs`](../src/overlay/links.rs), [`overlay/xattr.rs`](../src/overlay/xattr.rs) | Overlay read/write sobre lower RO y upper RW con whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros | `OverlayFs`, `OverlayConfig`, `WHITEOUT_PREFIX`, `LOWER_INO_FLAG` | 39 |
@@ -164,11 +169,12 @@ Contratos que no deben romperse:
   `lookup`/`readdir`/`read`, las mutaciones de namespace y datos
   (`create`/`mkdir`/`mknod` REG/FIFO/`unlink`/`rmdir`/`symlink`/`hard_link`/
   `rename`/`write`/`truncate`) y `set_mode`/`set_owner`/`set_times`, pero deja
-  los xattrs en `NotSupported`. cpio, devfs, procfs y sysfs heredan los
-  defaults; ext4 sirve lectura y, en montajes RW, datos, namespace y metadatos
-  (`set_mode`/`set_owner`/`set_times` en una tabla en memoria por montaje, sin
-  persistencia; getters `uid`/`gid`/`atime`/`mtime`/`ctime` desde el inodo y
-  los overrides).
+  los xattrs en `NotSupported`. vfat implementa FAT12/16/32 RW con LFN;
+  devpts solo permite metadata mutable de esclavos; cpio, devfs, procfs y sysfs
+  heredan los defaults. ext4 sirve lectura y, en montajes RW, datos, namespace,
+  metadatos (`set_mode`/`set_owner`/`set_times`), `mknod` y xattrs persistentes
+  mediante `ext4-ro::Ext4::set_inode_*`/`set_xattr` (getters `uid`/`gid`/
+  `atime`/`mtime`/`ctime` desde el `InodeSlot`; `EROFS` en RO).
 - `FileSystem::mount(source, flags)` devuelve el inodo raíz de una instancia.
   `MountFlags` es interno del kernel; la traducción desde `MS_*` se hace en
   `kernel/src/vfs/`.
@@ -233,7 +239,8 @@ truncate, readdir, errores, identidad de caché, `mknod` de ficheros/FIFOs y
 xattrs), procfs (incluidos `ns/{mnt,uts}`), devtmpfs (nodos fijos incluido
 `tty0` y registro de bloque), contrato de
 bloque, MBR/GPT, ext4 on-disk, adaptador ext4 (incluida imagen sintética con
-metadata mutable en memoria y `EROFS`), btrfs, 9P2000.L (handshake,
+metadatos persistentes, xattrs, `mknod` y `EROFS`), vfat FAT12/16/32 con LFN,
+devpts, btrfs, 9P2000.L (handshake,
 walk, read, readdir, create/write/truncate, mkdir/mknod/symlink/readlink,
 hard link/rename, setattr, fsync, errores y mensajes malformados), overlay
 (whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de
@@ -284,6 +291,10 @@ local.
 
 Límites actuales:
 
+- La ISO live aún usa el kernel de compatibilidad Arch enmascarado con `quiet`;
+  Kavrion no tiene todavía ISO9660, SquashFS ni dispositivos loop, así que la
+  live Kavrion completa es el siguiente hito. El sistema instalado arranca con
+  Kavrion sobre ext4.
 - ext4 persiste datos, namespace, `mode`/`uid`/`gid`/`atime`/`mtime`/`ctime`,
   `nlink`, `size`/`i_blocks`, xattrs (incluido `security.capability` y ACLs) y
   nodos especiales (`mknod`). Los directorios htree de profundidad 0 se
@@ -308,6 +319,14 @@ Límites actuales:
   lectura/escritura alineada a 512 bytes cuando el dispositivo lo permite (los
   dispositivos virtio-blk se registran escribibles para `e2fsck`);
   `random`/`urandom` no son CSPRNG.
+- vfat cubre FAT12/16/32 read-write con 512 bytes por sector, LFN UTF-16LE,
+  subdirectorios, create/unlink/rmdir/rename, FAT espejo, FSInfo/flush y
+  `statfs`; sin exFAT/NTFS, symlinks, hard links, xattrs ni nodos especiales.
+  `set_owner` queda en memoria del handle y `set_mode` refleja `READ_ONLY` en
+  disco.
+- devpts (`DevPtsFs`) expone `/dev/pts`, `ptmx` (5:2) y esclavos 136:N sobre la
+  capa PTY nativa; `uid`/`gid`/modo de esclavos son mutables, `read`/`write`
+  devuelve `ENXIO` y las mutaciones de namespace/`truncate` devuelven `EROFS`.
 - 9p es read-write desde F3.3-c: cubre create/mkdir/mknod (REG/FIFO),
   unlink/rmdir, symlink/readlink, hard links, rename (`Trenameat`), write,
   truncate, metadatos, `Tfsync` y `Tstatfs` para capacidad real. Siguen sin
@@ -367,9 +386,9 @@ Deuda y próximos pasos coherentes con F3:
    faltan xattrs, `mknod` de char/block/socket y `fsync` desde el VFS. Después,
    virtio-fs. La deuda de servidor TCP y red externa se cubre en
    `kernel-tests`.
-3. Modelo de dispositivos con major/minor reales, eventos hotplug y `mknod` de
-   char/block/socket; los nodos de bloque del registro de devfs ya existen pero
-   son de solo lectura.
+3. Modelo de dispositivos con major/minor reales y eventos hotplug; los nodos
+   de bloque del registro de devfs ya existen (con escritura cuando el
+   dispositivo lo permite) pero sin major/minor reales.
 4. Overlay con rename de directorios, workdir transaccional, ACLs y opaque
    dirs; el copy-up de datos/metadatos/xattrs, los symlinks, los hard links y el
    rename de ficheros ya están.
@@ -392,15 +411,18 @@ Deuda y próximos pasos coherentes con F3:
    F3.1-b y F3.1-c y sobre la escritura real de 9p (F3.3-c), a la espera de
    la deuda de journal/caché de ext4 RW y de servidor TCP para el transporte de paquetes.
 
-Pendientes del workspace (2026-12-17): la identidad Kavrion
-(`kernel-abi::identity`, `SYSNAME=Linux`, release `0.1.0-kavrion`) y el tiempo
-de arranque (caché de directorios de ext4; QEMU/OVMF/KVM de ~41 s a ~28 s de
-pared) quedaron cerrados. El pendiente obligatorio restante es la instalación
-completa de `xinstall`, en curso en `kernel-packaging` (E2E core+autoinstalación
-con validación post-instalación superada). Límites conocidos: ping sin sockets
-ICMP, DNS externo no verificable en el entorno, LUKS/btrfs fuera del MVP,
-Warning/taint old-kernel de systemd por la versión numérica `0.1.0` y
-limitaciones de polkit/ACL de journal.
+Pendientes del workspace: la identidad Kavrion (`kernel-abi::identity`,
+`SYSNAME=Linux`, release `0.1.0-kavrion`), el tiempo de arranque (caché de
+directorios de ext4; QEMU/OVMF/KVM de ~41 s a ~28 s de pared) y `xinstall`
+(validación post-instalación y autoinstalación `cidata`, confirmado en la ISO
+online final del 2026-12-20) quedaron cerrados el 2026-12-17. Los sockets ICMP
+`SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range` funcionan; faltan los errores ICMP
+completos. Límites conocidos: DNS externo no verificable en el entorno,
+LUKS/btrfs fuera del MVP, Warning/taint old-kernel de systemd por la versión
+numérica `0.1.0` y limitaciones de polkit/ACL de journal. La ISO live aún usa
+el kernel de compatibilidad Arch enmascarado con `quiet` (Kavrion no tiene
+ISO9660, SquashFS ni loop devices); el sistema instalado arranca con Kavrion
+sobre ext4 y la live Kavrion completa es el siguiente hito.
 
 ## Documentos relacionados y mantenimiento
 

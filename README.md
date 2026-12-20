@@ -4,9 +4,11 @@ Capa de ficheros del kernel: objetos del VFS, resolución de paths, tabla de
 montajes y drivers de filesystem. Es la base sobre la que `kernel` monta `/`,
 `/dev`, `/proc`, `/mnt` y `/overlay`, e integra ext4 RO/RW de `libs/ext4-ro`.
 
-Estado: VFS, paths, montajes, tmpfs, `CpioFs`, ext4 RO/RW, 9P2000.L read-write,
-overlay read/write, cgroup2 (`memory.*`/`pids.*`) y devtmpfs con symlinks
-dinámicos y alias `tty0` de consola implementados; btrfs en sonda; `sysfs`
+Estado: VFS, paths, montajes, tmpfs, `CpioFs`, ext4 RO/RW (metadatos, xattrs y
+`mknod` persistentes vía `ext4-ro`), vfat FAT12/16/32 read-write con LFN
+UTF-16LE, devpts sobre la capa PTY, 9P2000.L read-write, overlay read/write,
+cgroup2 (`memory.*`/`pids.*`) y devtmpfs con symlinks dinámicos y alias `tty0`
+de consola implementados; btrfs en sonda; `sysfs`
 publica tty/block/net/input/tpm con symlinks de clase, `net` e `input` desde
 registros vivos con hook (`lo`/`eth0` con `ifindex`/`iflink`/`flags`/`mtu`/
 `address`/`operstate`/`carrier`/`speed` y `event0..eventN` con capacidades
@@ -16,7 +18,10 @@ re-emisión; procfs expone `/proc/<pid>/ns/{mnt,uts}` y readlink de
 `/proc/<pid>/exe` relativo al root lógico del proceso. `shared_writable` permite
 mapeos `MAP_SHARED` escribibles en tmpfs con writeback al inodo. `readdir_cached`
 comparte listados inmutables en ext4/tmpfs y `getdents` los empaqueta sin
-reconstruirlos en cada llamada. 370 tests de host.
+reconstruirlos en cada llamada. 370 tests de host. La ISO live aún usa el
+kernel de compatibilidad Arch enmascarado con `quiet` porque Kavrion no tiene
+todavía ISO9660, SquashFS ni dispositivos loop; el sistema instalado arranca con
+Kavrion sobre ext4 y la live Kavrion completa es el siguiente hito.
 
 | Página | Contenido |
 |---|---|

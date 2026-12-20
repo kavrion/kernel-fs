@@ -9,7 +9,8 @@
   arquitectura, caché, CpioFs, paths y montajes.
 - [`tecnica/02-filesystems.md`](tecnica/02-filesystems.md): tmpfs,
   procfs (incluidos `ns/{mnt,uts}`), devtmpfs (incluido el registro de bloque y
-  `tty0`), overlay, ext4, btrfs, 9p RW, cgroup2 y sysfs.
+  `tty0`), devpts sobre la capa PTY, overlay, ext4 (persistencia de metadatos,
+  xattrs y `mknod`), vfat FAT12/16/32, btrfs, 9p RW, cgroup2 y sysfs.
 - [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md):
   errores, tests, limitaciones y próximos pasos.
 - [`estructura.md`](estructura.md): árbol de `src/`, responsabilidades,

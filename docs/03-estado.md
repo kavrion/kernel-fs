@@ -14,8 +14,9 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   por hard links, 64 KiB de presupuesto y `ENODATA` si falta); overlay añade
   symlink y copy-up de modo/owner/tiempos con getters efectivos upper/lower.
   `dirfd`, `flock` y los locks POSIX viven en `kernel`.
-- F3.1-c: tmpfs crea ficheros regulares vacíos y FIFOs con `mknod` y rechaza
-  char/block/socket con `EOPNOTSUPP`; overlay añade `hard_link`,
+- F3.1-c: tmpfs crea con `mknod` ficheros regulares vacíos, FIFOs, sockets y
+  nodos char/block con `dev_t` (con emulación de `null`/`zero`/`full`/
+  `random`/`urandom`); overlay añade `hard_link`,
   `take_child`/`put_child` (rename de ficheros, `EXDEV` en directorios),
   `materialize_upper` y xattrs con copy-up. La apertura de una FIFO se resuelve
   en `kernel` (`fd/fifo.rs`), que comparte un `Pipe` por inodo.
@@ -83,7 +84,7 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   hardlinks, rename, unlink/rmdir y truncate. Montado por el kernel en `/mnt`
   (ver `kernel`); el arranque usa `RDONLY` y el RW se pide explícitamente.
   El adaptador (`ext4_fs.rs`, `ext4_fs/device.rs`, `ext4_fs/inode.rs`) tiene
-  caché de bloques por montaje (`ext4_fs/block_cache.rs`, LRU de 512
+  caché de bloques por montaje (`ext4_fs/block_cache/mod.rs`, LRU de 512
   entradas de 4 KiB, read-ahead de 32 KiB, bypass >= 64 KiB, invalidación por `write_blocks`),
   caché de inodos (`ext4_fs/inode_cache.rs`: la tabla guarda `Weak<InodeSlot>`,
   los slots los poseen los handles vivos y la caché de directorios, `release`
@@ -92,7 +93,7 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   (`ext4_fs/dir_cache.rs`, 16384 entradas con LRU, `BTreeMap<String,
   Arc<InodeSlot>>` por inodo de directorio, `DirLookup::Hit`/`Absent`,
   invalidación en create/mkdir/unlink/rmdir/symlink/hard_link/rename).
-  `MountContext` comparte estado, overrides, inodos, directorios, `fs_id` y
+  `MountContext` comparte estado, inodos, directorios, `fs_id` y
   `writable`; `lookup` consulta/llena la `DirCache` y refresca el `InodeSlot`;
   `readdir_cached` guarda además un snapshot inmutable `Arc<Vec<DirEntry>>`
   junto a la tabla `Pending` y lo construye con
@@ -104,18 +105,34 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
   regulares por descriptor pasan por el page cache read-through de `kernel`
   (invalidado con `notify_modified`).
   Los metadatos mutables (`set_mode`/`set_owner`/`set_times`, además de los
-  getters `uid`/`gid`/`atime`/`mtime`/`ctime`) se guardan en una tabla
-  compartida en memoria por montaje (`ext4_fs/meta.rs`), clave por inodo: los
-  overrides sobreviven a nuevos `lookup`/`stat` del mismo inodo y desaparecen al
-  crear otro `Ext4Fs`; `set_mode` conserva `S_IFMT` y los setters devuelven
-  `EROFS` si el dispositivo no es escribible. Los cambios no se persisten en
-  disco (el rootfs Arch del laboratorio es RW pero el driver subyacente
-  `ext4-ro` no tiene mutación de metadata de inodo) y la coherencia con
-  `ext4-ro` queda pendiente. Sin journal/replay, htree ni xattrs; tiene caché
-  de directorios por montaje pero el VFS no tiene dentry cache global; un solo
-  dispositivo por montaje. `flush` es no-op en el driver legacy. El
-  overlay es un driver aparte (`overlay.rs` y sus módulos) que compone dos
-  árboles ya resueltos, no una capa de ext4.
+  getters `uid`/`gid`/`atime`/`mtime`/`ctime`) se persisten en disco mediante
+  `ext4-ro::Ext4::set_inode_*` y `set_xattr`; el `InodeSlot` se actualiza con el
+  inodo devuelto y todos los handles vivos del mismo inodo ven el cambio, que
+  sobrevive a remontajes. `set_mode` conserva `S_IFMT` y los setters devuelven
+  `EROFS` si el dispositivo no es escribible o el montaje es RO. `mknod` crea
+  REG/FIFO/char/block/socket en RW y persiste `dev_t` en `i_block[0]`; los
+  xattrs son persistentes (ibody o bloque externo, incluidos `trusted.*`,
+  `security.capability` y ACLs `system.posix_acl_*`). Sin journal/replay: las
+  imágenes sucias o con `INCOMPAT_RECOVER` se rechazan con `EIO` y el orden
+  datos->metadatos con barrier final es la garantía disponible. Los htree de
+  profundidad 0 se convierten a lineales y los de profundidad > 0 y los xattrs
+  `EA_INODE` se rechazan con `NotSupported`; los nanosegundos no se persisten.
+  Tiene caché de directorios por montaje pero el VFS no tiene dentry cache
+  global; un solo dispositivo por montaje. El overlay es un driver aparte
+  (`overlay.rs` y sus módulos) que compone dos árboles ya resueltos, no una capa
+  de ext4.
+- vfat: `VFatFs`/`VFatInode` montan FAT12/FAT16/FAT32 read-write sobre un
+  `BlockDevice` de 512 bytes por sector: BPB, LFN UTF-16LE, nombres 8.3,
+  subdirectorios, create/unlink/rmdir/rename, clusters con FAT espejo, FSInfo y
+  flush; `statfs` recorre la FAT. Sin symlinks, hard links, nodos especiales,
+  xattrs ni nanosegundos; `set_owner` queda en memoria del handle y `set_mode`
+  refleja `READ_ONLY` en disco; `cache_id` es `None`. Montable con
+  `mount -t vfat`/`msdos`/`fat`.
+- devpts: `DevPtsFs` expone `/dev/pts` (raíz `0o755`), `ptmx` (`5:2`, `0o666`) y
+  esclavos `136:N` (`0o620`) sobre la capa PTY nativa; `SlaveMeta` guarda
+  `uid`/`gid`/modo de esclavos, `read`/`write` devuelven `ENXIO` y las
+  mutaciones de namespace/`truncate` devuelven `EROFS` (salvo
+  `set_mode`/`set_owner` de esclavos).
 - btrfs: superbloque y sonda; árboles chunk/root/extent pendientes. El btrfs
   real y LUKS quedan fuera del MVP.
 - overlay: funcional read/write sobre dos `InodeRef` (lower RO + upper RW) con
@@ -198,13 +215,17 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
 
 Los pendientes del workspace están en [`05-roadmap.md`](05-roadmap.md): la
 identidad Kavrion (`kernel-abi::identity`, `SYSNAME=Linux`, release
-`0.1.0-kavrion`) y el tiempo de arranque (caché de directorios de ext4; VM de
-~41 s a ~28 s de pared) quedaron cerrados el 2026-12-17. El pendiente
-obligatorio restante es la instalación completa de `xinstall`, en curso en
-`kernel-packaging` (core+autoinstalación con validación post-instalación
-superada). Límites conocidos: ping/ICMP sin sockets `SOCK_DGRAM`/`SOCK_RAW`, DNS
-externo no verificable, LUKS/btrfs fuera del MVP, Warning/taint old-kernel de
-systemd por versión numérica `0.1.0` y limitaciones de polkit/ACL de journal.
+`0.1.0-kavrion`), el tiempo de arranque (caché de directorios de ext4; VM de
+~41 s a ~28 s de pared) y `xinstall` (validación post-instalación y
+autoinstalación `cidata`, confirmado en la ISO online final del 2026-12-20)
+quedaron cerrados el 2026-12-17. Los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y
+`ping_group_range` funcionan; faltan los errores ICMP completos. Siguen como
+límites conocidos el DNS externo no verificable en el entorno, LUKS/btrfs fuera
+del MVP, el Warning/taint old-kernel de systemd por versión numérica `0.1.0` y
+las limitaciones de polkit/ACL de journal. La ISO live aún usa el kernel de
+compatibilidad Arch enmascarado con `quiet` porque Kavrion no tiene ISO9660,
+SquashFS ni dispositivos loop; el sistema instalado arranca con Kavrion sobre
+ext4 y la live Kavrion completa es el siguiente hito.
 
 ## Extensiones de escritorio (2026-12-19)
 

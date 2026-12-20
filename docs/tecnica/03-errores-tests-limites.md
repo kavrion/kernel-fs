@@ -21,14 +21,14 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `procfs::fdinfo_tests::*` | 4 | formato `pos:`/`flags:`/`mnt_id:`/`ino:`/`Pid:`, listado dinámico, `lookup` de fd cerrado y contenido del backend |
 | `procfs::login_node_tests::*` | 4 | `uid_map` del namespace inicial, filas de `limits`, ciclo leer/truncate/escribir de `loginuid` y `EROFS` del resto |
 | `devfs::tests::*` + `devfs::tests::symlink::*` + `devfs::nodes::tests::*` | 27 | árbol y modos de nodos (once nodos, con `tty0` de consola `4:0`), null/zero/full, random, callbacks de consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, `readdir` dinámico, validación de nombres y metadata mutable (`set_mode`/`set_owner`); 7 tests de symlinks (creación, payload, metadatos, follow/nofollow y cadenas en VFS, duplicados y colisiones en ambos sentidos, nombres/targets inválidos, poda en directorios dinámicos, `unlink`/`rmdir` y reset) y el test de `tpm0` (`10:224`) |
-| `devpts::tests::*` | 4 | montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS` |
+| `devpts::tests::*` | 4 | montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY, metadata mutable de esclavos y mutaciones `EROFS` |
 | `char::tests::*` | 2 | tokens de mapping (retain/release por página) y validación de nombres |
 | `ext4::tests::*` | 7 | magic, geometría, offsets, extents, `mount_ro` |
-| `ext4_fs::tests::*` | 16 | adaptador de dispositivo, caché de bloques del dispositivo (aciertos, read-ahead, fallback, escritura diferida hasta barrera y actualización de entradas cacheadas), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, overrides persistentes, aislamiento entre montajes, `EROFS`, dispositivo sin cambios, lecturas cacheadas, coherencia de inodo/tamaño/metadatos entre handles tras `write`/`truncate` y mutaciones del adaptador verificadas con `e2fsck -fn` sobre una imagen real |
+| `ext4_fs::tests::*` | 16 | adaptador de dispositivo, caché de bloques del dispositivo (aciertos, read-ahead, fallback, escritura diferida hasta barrera y actualización de entradas cacheadas), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, metadatos/xattrs/`mknod` persistentes, aislamiento entre montajes, `EROFS`, dispositivo sin cambios, lecturas cacheadas, coherencia de inodo/tamaño/metadatos entre handles tras `write`/`truncate` y mutaciones del adaptador verificadas con `e2fsck -fn` sobre una imagen real |
 | `ext4_fs::block_cache::tests::*` | 7 | aciertos y read-ahead de bloques contiguos, lecturas sub-bloque, fallback al final del dispositivo, invalidación exacta por rangos, troceo de rangos mayores, escritura diferida con `flush_dirty` y volcado de entradas sucias al expulsar |
 | `ext4_fs::inode_cache::tests::*` | 3 | slots compartidos/refrescados por inodo, visibilidad de actualizaciones con tamaño atómico y retirada de la entrada `Weak` al soltar el último handle |
 | `ext4_fs::dir_cache::tests::*` | 5 | `DirLookup::Hit`/`Pending`/`Absent`/no cacheado, invalidación de directorio con devolución del presupuesto, expulsión LRU al superar el presupuesto, rechazo de directorios mayores que el presupuesto y resolución perezosa/parcial sin ausencias falsas |
-| `ext4_fs::meta::tests::*` | 3 | merge de modo conservando `S_IFMT`, actualizaciones parciales de metadata y aislamiento de tablas por montaje |
+| `ext4_fs::meta::tests::*` | 3 | merge de modo conservando `S_IFMT`, conversión de tiempos/`dev_t` y mapeo de errores xattr |
 | `btrfs::tests::*` | 7 | magic, geometría, offsets, `mount_ro` |
 | `ninep::tests::*` | 22 | handshake, `msize` acotado, attach, walk anidado, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, `Tclunk` en error, `Rlerror`, respuestas malformadas y versión no soportada |
 | `overlay::tests::*` | 39 | lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY` |
@@ -36,7 +36,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `cgroup2::tests::*` + `tests/{attributes,memory,pids,tree,events,cpu}.rs` | 26 | inventario de atributos, `memory.*`/`pids.*`/`cpu.*` por nodo, `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, `cgroup.events`/`populated`/`frozen`/`Removed` con hook fuera de lock, orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` saturante y `CpuStatHook`, hooks de proceso y VFS |
 | `block::tests::*` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura reenviada y límites |
 | `partition::tests::*` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores |
-| **Total** | **367** | |
+| **Total** | **370** | |
 
 ## 3. Limitaciones y próximos pasos
 
@@ -62,16 +62,18 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 - tmpfs implementa `rename` a través de `take_child`/`put_child`/`set_parent`
   del kernel (solo mismo filesystem) y hard links con `nlink`; no hay
   validación completa de ciclos/tipos POSIX ni rename entre montajes.
-- tmpfs ya crea ficheros regulares vacíos y FIFOs con `mknod`; `mknod` sigue
-  sin crear char/block/socket (`EOPNOTSUPP`); el `O_RDWR` de FIFO se sirve en
-  `kernel` con `PipeDual`. Los nodos de bloque existen por el registro de devfs,
-  no por `mknod`. La apertura y el `Pipe` compartido por inodo los implementa
-  `kernel` (`fd/fifo.rs`); este crate solo aporta el inodo `S_IFIFO` y su
-  `cache_id`.
-- Los xattrs existen en tmpfs (`user.*`, 64 KiB por inodo) y en overlay (backing
-  efectivo y copy-up); ext4, cpio, devfs, procfs y sysfs devuelven
-  `EOPNOTSUPP` (ninep devuelve `NotSupported`), y un overlay sobre esos backings
-  hereda el error. No hay ACLs.
+- tmpfs crea con `mknod` ficheros regulares, FIFOs, sockets y nodos char/block
+  con `dev_t` (emulando `null`/`zero`/`full`/`random`/`urandom`); overlay hereda
+  `NotSupported` y 9p crea REG/FIFO. El `O_RDWR` de FIFO se sirve en `kernel`
+  con `PipeDual`; los nodos de bloque también existen por el registro de devfs.
+  La apertura y el `Pipe` compartido por inodo los implementa `kernel`
+  (`fd/fifo.rs`); este crate solo aporta el inodo `S_IFIFO` y su `cache_id`.
+- Los xattrs existen en tmpfs (`user.*`, 64 KiB por inodo), overlay (backing
+  efectivo y copy-up) y ext4 (persistentes en ibody o bloque externo, incluidos
+  `trusted.*`, `security.capability` y ACLs `system.posix_acl_*`); cpio, devfs,
+  procfs y sysfs devuelven `EOPNOTSUPP` (ninep devuelve `NotSupported`), y un
+  overlay sobre esos backings hereda el error. Las ACLs se almacenan como xattr
+  pero el VFS no aplica enforcement de ACL POSIX.
   `dirfd`, `flock` y los locks POSIX son responsabilidad de `kernel`; aquí se
   exponen `cache_id`, el contrato de `Inode` y los helpers DAC
   (`Credentials`/`AccessMode`/`InodeMeta`, variantes `*_as`). Los permisos POSIX
@@ -87,27 +89,37 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   concurrentes sobre páginas pinneadas.
 - btrfs solo sonda y LUKS/btrfs real quedan fuera del MVP; falta el recorrido
   real de btrfs.
-- ext4 escribe datos y namespace sobre dispositivos escribibles y guarda
-  `mode`/`uid`/`gid`/`atime`/`mtime` en un mapa en memoria por montaje
-  (`Ext4Fs::new` crea la tabla compartida que heredan los `Ext4Inode`); los
-  cambios no se persisten en disco y la coherencia con `ext4-ro` queda
-  pendiente. `set_mode` conserva `S_IFMT`, `set_times` trata `None` como
-  `UTIME_OMIT` y los tres setters devuelven `EROFS` si el dispositivo es de
-  solo lectura; el kernel corta antes las rutas `RDONLY` con `EROFS`. El
-  adaptador tiene caché de bloques LRU de 2 MiB (512 entradas de 4 KiB,
-  read-ahead de 8 bloques/32 KiB, escritura diferida en caché con volcado
-  coalescido en `barrier` y bypass >= 64 KiB), caché de inodos con
-  `Weak<InodeSlot>` (los slots los poseen handles y caché de directorios;
-  `release` retira la entrada débil al soltar el último handle) y caché de
-  directorios por montaje (`dir_cache.rs`, entradas `Ready`/`Pending`, 16384
-  entradas con LRU, `DirLookup::Hit`/`Pending`/`Absent`, entradas parciales y
-  resolución perezosa en `lookup`, invalidación en `rename`); `lookup` la
-  consulta y `readdir` la siembra con el listado. El VFS sigue sin dentry
-  cache global; `write`/`truncate` actualizan el slot y notifican el page
-  cache. `ext4-ro` reutiliza el bloque de tabla de inodos y las mutaciones usan
-  sus APIs por inodo. Sin journal, xattrs, ACLs ni `mknod`; `nlink` sigue en el
-  default 1 y `ctime` no cambia con las mutaciones de metadata en memoria (sí
-  con `write`/`truncate`).
+- ext4 escribe datos y namespace sobre dispositivos escribibles y persiste en
+  disco metadatos (`set_mode`/`set_owner`/`set_times`), xattrs (incluidos
+  `trusted.*`, `security.capability` y ACLs `system.posix_acl_*`) y `mknod`
+  (REG/FIFO/char/block/socket con `dev_t` en `i_block[0]`) mediante
+  `ext4-ro::Ext4::set_inode_*`/`set_xattr`; el `InodeSlot` se actualiza con el
+  inodo devuelto. `set_mode` conserva `S_IFMT`, `set_times` trata `None` como
+  `UTIME_OMIT` y los setters devuelven `EROFS` si el dispositivo es de solo
+  lectura; el kernel corta antes las rutas `RDONLY` con `EROFS`. El adaptador
+  tiene caché de bloques LRU de 2 MiB (512 entradas de 4 KiB, read-ahead de 8
+  bloques/32 KiB, escritura diferida en caché con volcado coalescido en
+  `barrier` y bypass >= 64 KiB), caché de inodos con `Weak<InodeSlot>` (los
+  slots los poseen handles y caché de directorios; `release` retira la entrada
+  débil al soltar el último handle) y caché de directorios por montaje
+  (`dir_cache.rs`, entradas `Ready`/`Pending`, 16384 entradas con LRU,
+  `DirLookup::Hit`/`Pending`/`Absent`, entradas parciales y resolución perezosa
+  en `lookup`, invalidación en mutaciones); `lookup` la consulta y `readdir` la
+  siembra con el listado. El VFS sigue sin dentry cache global; `write`/
+  `truncate` actualizan el slot y notifican el page cache. `ext4-ro` reutiliza
+  el bloque de tabla de inodos y las mutaciones usan sus APIs por inodo. Sin
+  journal/replay (las imágenes con `INCOMPAT_RECOVER` o sucias/error se rechazan
+  con `EIO`); los htree de profundidad 0 se convierten a lineales y los de
+  profundidad mayor y los xattrs `EA_INODE` se rechazan con `NotSupported`; los
+  nanosegundos no se persisten; un solo dispositivo por montaje.
+- vfat cubre FAT12/16/32 read-write con 512 bytes por sector, LFN UTF-16LE,
+  subdirectorios, create/unlink/rmdir/rename, FAT espejo, FSInfo y flush;
+  `statfs` recorre la FAT. Sin exFAT/NTFS, symlinks, hard links, xattrs ni nodos
+  especiales; `set_owner` queda en memoria del handle y `set_mode` refleja
+  `READ_ONLY` en disco; `cache_id` es `None`.
+- devpts expone `/dev/pts`, `ptmx` (5:2) y esclavos 136:N sobre la capa PTY
+  nativa; `uid`/`gid`/modo de esclavos son mutables, `read`/`write` devuelve
+  `ENXIO` y las mutaciones de namespace/`truncate` devuelven `EROFS`.
 - overlay funciona sobre dos `InodeRef` y soporta whiteouts, copy-up de datos/
   metadatos/xattrs, symlink, hard links, rename de ficheros y
   `chmod`/`chown`/`utimensat`; le faltan workdir transaccional, ACLs, opaque
@@ -143,12 +155,13 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   `Twalk` de 16 componentes, `cache_id = None` y sin page cache. El transporte
   virtio-9p legacy vive en `kernel`; no hay virtio-fs. El montaje se hace en
   `/host` al arrancar, no desde `mount(2)`.
-- Próximos pasos: ext4 RW con persistencia de metadata y coherencia con
-  `ext4-ro`, journal replay, integración `xpm`/`xpm-aur` y
-  virtio-fs. La caché de directorios de ext4 ya está implementada
-  (`dir_cache.rs`); el VFS sigue sin dentry cache global.
-  F3.3-a/b/c ya cerraron los nodos de bloque, el 9p RO y el 9p RW; queda la
-  deuda de servidor TCP y red externa en `kernel-tests`.
+- Próximos pasos: journal/replay y consistencia transaccional ante power-cut
+  en ext4 RW, htree de mayor profundidad/`EA_INODE`, virtio-fs, y completar
+  controles/hotplug de devtmpfs y sysfs. La persistencia de metadatos/xattrs/
+  `mknod` de ext4 vía `ext4-ro` y la conversión segura de htree de profundidad
+  0 ya están implementadas; la caché de directorios (`dir_cache.rs`) también, y
+  el VFS sigue sin dentry cache global. F3.3-a/b/c ya cerraron los nodos de
+  bloque, el 9p RO y el 9p RW; `xpm`/`xpm-aur` están integrados.
 - `sysfs` publica un inventario sintético con `/sys/class/<class>/<device>` y
   `/sys/dev/{char,block}/MAJ:MIN` como symlinks relativos, incluidos los cinco
   tty del replay y `lo`/`eth0` en `net` (`ifindex`/`type`/`address` y `uevent`
@@ -165,13 +178,17 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   unicast y API de montaje) están resueltos en `kernel`/`kernel-net`.
 - Límites del workspace que afectan a la capa de ficheros: btrfs real y LUKS
   quedan fuera del MVP; la identidad Kavrion (`kernel-abi::identity`,
-  `SYSNAME=Linux`, release `0.1.0-kavrion`) y el tiempo de arranque (caché de
-  directorios de ext4, ~28 s de pared en VM) quedaron cerrados el 2026-12-17;
-  el pendiente obligatorio restante es la instalación completa de `xinstall`,
-  en curso en `kernel-packaging` (core+autoinstalación con validación
-  post-instalación superada). Otros límites: ping sin sockets ICMP, DNS externo
-  no verificable, Warning/taint old-kernel de systemd por versión numérica
-  `0.1.0` y limitaciones de polkit/ACL de journal.
+  `SYSNAME=Linux`, release `0.1.0-kavrion`), el tiempo de arranque (caché de
+  directorios de ext4, ~28 s de pared en VM) y `xinstall` (validación
+  post-instalación y autoinstalación `cidata`, confirmado en la ISO online final
+  del 2026-12-20) quedaron cerrados el 2026-12-17. Los sockets ICMP
+  `SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range` funcionan; faltan los errores
+  ICMP completos, el DNS externo no es verificable en el entorno, systemd
+  mantiene el Warning/taint old-kernel por versión numérica `0.1.0` y polkit/
+  ACL de journal tienen limitaciones. La ISO live aún usa el kernel de
+  compatibilidad Arch enmascarado con `quiet` (Kavrion no tiene ISO9660,
+  SquashFS ni loop devices); el sistema instalado arranca con Kavrion sobre
+  ext4.
 - cgroup2 es un árbol en memoria sin controladores reales: `memory.current`,
   `memory.peak`, `memory.stat`, `memory.events` y `pids.peak` son constantes o
   contadores de laboratorio; `memory.max`/`high`/`low`/`min`,

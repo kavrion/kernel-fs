@@ -105,21 +105,24 @@ directorio bajo el mismo lock que `create`/`mkdir`:
 
 | Tipo (`mode & S_IFMT`) | Resultado |
 |---|---|
-| `S_IFREG` | `FileType::File` con `NodeData::File(Vec::new())`; fichero vacío y escribible |
+| `S_IFREG` | `FileType::File` con `NodeData::File(TmpFile::new())`; fichero vacío y escribible |
 | `S_IFIFO` | `FileType::Fifo` con `NodeData::Fifo`; sin buffer propio |
-| `S_IFCHR`, `S_IFBLK`, `S_IFSOCK` | `EOPNOTSUPP`; no se crean nodos a medias |
-| otro | `EINVAL` |
+| `S_IFCHR` | `FileType::CharDevice` con `NodeData::Device(dev)`; emula `null`/`zero`/`full`/`random`/`urandom` |
+| `S_IFBLK` | `FileType::BlockDevice` con `NodeData::Device(dev)` |
+| `S_IFSOCK` | `FileType::Socket` con `NodeData::Socket` |
+| otro (0, directorio, symlink) | `EINVAL`; no se crean nodos a medias |
 
-Los permisos de `mode` se conservan (incluidos los bits de tipo) y `dev` se
-ignora: no hay números de dispositivo en el VFS. Un nombre existente devuelve
-`EEXIST`, un nodo no directorio `ENOTDIR` y un nombre inválido el error de
-`path::validate_name`. La FIFO aparece en `readdir` como `FileType::Fifo`;
+Los permisos de `mode` se conservan (incluidos los bits de tipo); `dev` se
+guarda como `dev_t` para char/block y `rdev()` lo expone. Un nombre existente
+devuelve `EEXIST`, un nodo no directorio `ENOTDIR` y un nombre inválido el error
+de `path::validate_name`. La FIFO aparece en `readdir` como `FileType::Fifo`;
 `stat`/`statx` reportan `S_IFIFO` y su modo real. La E/S directa sobre el inodo
 FIFO devuelve `ENXIO` (lectura/escritura) o `EINVAL` (truncado): el kernel
 intercepta la apertura en `fd/fifo.rs` y comparte un `Pipe` por inodo, como se
 describe en la documentación de `kernel`. Overlay hereda `NotSupported` para
-`mknod`; ext4 lo hereda también, pero create/mkdir/unlink/rmdir/rename/truncate
-funcionan sobre un montaje read-write. Solo tmpfs implementa `mknod`.
+`mknod`; ext4 implementa `mknod` en montajes RW para REG/FIFO/char/block/socket
+y persiste `dev_t` en `i_block[0]` (`EROFS` en RO); tmpfs implementa todos esos
+tipos en memoria.
 
 ### Xattrs
 
@@ -158,7 +161,7 @@ dinámicos consultan el backend en `read`/`readdir`/`lookup`, mientras que
 `/proc/sys/kernel/{hostname,domainname}` y
 `/proc/sys/net/ipv4/ping_group_range` conservan el fallback estático
 (`kavrion`/`(none)` y `0 2147483647`). `/proc/version` usa
-`kernel_abi::identity::VERSION_LINE` (`Linux version 0.1.0-kavrion (Kavrion) #1
+`kernel_abi::identity::VERSION_LINE` (`Kavrion version 0.1.0-kavrion (Kavrion) #1
 Kavrion 0.1.0`) y `/proc/sys/kernel/{ostype,osrelease,version}` usan las
 constantes de identidad (`SYSNAME="Linux"`, `OS_RELEASE="0.1.0-kavrion"`,
 `VERSION_SYSCTL="#1 Kavrion 0.1.0"`).
@@ -506,13 +509,14 @@ los extent headers validan magic, contadores y profundidad.
   (`ino` 2), guarda el parser y el dispositivo dentro de
   `Arc<SpinLock<Ext4<Ext4Device>>>`, recuerda si el dispositivo es escribible
   y crea un `MountContext` compartido (`ext4_fs/inode.rs`) con el estado, la
-  tabla de overrides de metadata (`MetaOverrides = Arc<SpinLock<BTreeMap<u32,
-  MetaOverride>>>` en `ext4_fs/meta.rs`), la tabla de inodos
-  (`ext4_fs/inode_cache.rs`), la caché de directorios (`dir_cache::DirCache::new`),
-  `fs_id` y `writable`. La raíz recibe el `MountContext` y cada hijo lo clona
-  en `Ext4Inode::from_inode`/`from_slot`; como las tablas están indexadas por
-  `ino`, todos los `lookup`/`stat` del mismo inodo dentro del montaje ven los
-  mismos overrides, el mismo `InodeSlot` y la misma caché de directorios.
+  tabla de inodos (`ext4_fs/inode_cache.rs`), la caché de directorios
+  (`dir_cache::DirCache::new`), `fs_id` y `writable`. `ext4_fs/meta.rs` contiene
+  solo helpers puros para persistir metadatos (merge de modo conservando el
+  tipo, conversión de tiempos a segundos, mapeo `dev_t` <-> campo ext4 y
+  errores de xattr). La raíz recibe el `MountContext` y cada hijo lo clona en
+  `Ext4Inode::from_inode`/`from_slot`; como las tablas están indexadas por `ino`,
+  todos los `lookup`/`stat` del mismo inodo dentro del montaje ven el mismo
+  `InodeSlot` y la misma caché de directorios.
 - `ext4_fs/inode_cache.rs`: cada `Ext4Inode` guarda un `Arc<InodeSlot>` con el
   último `ext4_ro::Inode` parseado y su `size` en un `AtomicU64`. La tabla
   guarda `Weak<InodeSlot>`: los slots los poseen los handles vivos y las
@@ -522,8 +526,7 @@ los extent headers validan magic, contadores y profundidad.
   `truncate` reemplazan el slot con el inodo devuelto por `ext4-ro` (extents,
   tamaño y timestamps), de modo que todos los handles vivos del mismo inodo lo
   ven. Así `read` evita `filesystem.inode(ino)` y los metadatos
-  (`mode`/`uid`/`gid`/`mtime`/`ctime`/`size`) salen del slot, con los
-  overrides de `meta.rs` aplicados encima.
+  (`mode`/`uid`/`gid`/`mtime`/`ctime`/`size`) salen del slot persistido.
 - `ext4_fs/dir_cache.rs`: caché de entradas de directorio por montaje con
   presupuesto global de 16384 entradas y expulsión LRU por directorio. Cada
   entrada es `DirSlot::Ready(Arc<InodeSlot>)` o `DirSlot::Pending { ino }`;
@@ -549,8 +552,8 @@ los extent headers validan magic, contadores y profundidad.
 `Ext4Inode` guarda el `MountContext`, la ruta absoluta dentro del sistema de
 ficheros (`/` es la raíz del montaje), `ino`, `FileType` y el `Arc<InodeSlot>`
 con el inodo parseado y el tamaño atómico. `mode`, `uid`, `gid`, `atime` y
-`mtime` aplican el override del inodo si existe y si no el valor on-disk del
-slot. Las operaciones son:
+`mtime` salen del inodo on-disk del slot y se refrescan tras cada mutación
+persistente. Las operaciones son:
 
 | Operación | Implementación |
 |---|---|
@@ -634,7 +637,7 @@ monotonic_nanos/1e9`). `fsync`/`fdatasync`/`syncfs`/`sync` llaman a
 recorrer componentes. El overlay es un driver independiente y no envuelve a
 ext4.
 
-## 5.3 vfat/FAT (`vfat/`)
+### 5.3 vfat/FAT (`vfat/`)
 
 `VFatFs` monta FAT12, FAT16 y FAT32 sobre cualquier `BlockDevice` de 512
 bytes por sector (`repos/kernel-fs/src/vfat/{mod,dir,name,inode}.rs`):
@@ -775,7 +778,20 @@ léxico.
   legacy, con una petición en vuelo y polling. No hay virtio-fs.
 - `statfs` es nominal; no hay capacidad real del share.
 
-## 7.1 procfs: credenciales, login y OOM
+## 7.1 devpts (`devpts.rs`)
+
+`DevPtsFs` es la vista mínima de `devpts` sobre la capa PTY nativa del kernel
+(`kernel/src/pty.rs` intercepta `/dev/ptmx` y `/dev/pts/N` antes del VFS). El
+árbol público es `/dev/pts` (directorio `0o755`), `ptmx` estático
+(`S_IFCHR`, `5:2`, `0o666`) y los esclavos `N` (`S_IFCHR`, `136:N`, `0o620`)
+creados al vuelo por la capa PTY. `SlaveMeta` guarda `mode`, `uid` y `gid`
+mutables por número de esclavo; `read`/`write` sobre los nodos sintéticos
+devuelven `ENXIO` y `create`/`mkdir`/`unlink`/`rmdir`/`truncate` devuelven
+`EROFS`, mientras que `set_mode`/`set_owner` de esclavos se aceptan y
+`reset_slave_metadata` restaura la metadata al liberar el par PTY. No hay
+`statfs`/`sync` reales ni nodos de bloque.
+
+## 7.2 procfs: credenciales, login y OOM
 
 `/proc/<pid>/oom_score` y `/proc/<pid>/oom_score_adj` existen para el backend
 real y el fallback: se leen como `0\n` y `oom_score_adj` acepta escrituras
@@ -1158,7 +1174,7 @@ publica `ST_RDONLY`, `.device` deja de ser `unsupported` y
 `path_is_mount_point("/sys")` no depende de ningún nodo extra de sysfs: usa
 `statx(..., STATX_ATTR_MOUNT_ROOT)` y el kernel ya anuncia y marca
 `STATX_ATTR_MOUNT_ROOT` para el objetivo de cada montaje
-(`apply_statx_mount` en `kernel/src/syscall/fs.rs`). Esa parte está fuera de
+(`apply_statx_mount` en `kernel/src/syscall/fs/mod.rs`). Esa parte está fuera de
 `kernel-fs`; los tests host de sysfs verifican el árbol, la resolución de
 symlinks y la escritura de `uevent` a través de un montaje VFS RW.
 
@@ -1191,9 +1207,9 @@ coincide también después de remontar `/mnt`. Los tests host de
 de montaje que usa `statx` (`covering_mount`/`mount_id_for_path`) para el mismo
 path en `/`, `/dev`, `/sys` y `/sys/fs/cgroup`, incluido el caso de `chroot`.
 
-`kernel-tests/docs/matriz-y-variables.md` §Variables de los smokes
-F6/systemd mantiene la lista de verificación en QEMU (no ejecutada en este
-cambio: el operador del smoke es otro agente).
+`kernel-tests/docs/matriz-y-variables.md` §Variables de los smokes mantiene la
+lista de verificación en QEMU; la ejecución y sus resultados se documentan en
+`kernel-tests`.
 
 ### Verificación
 

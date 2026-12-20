@@ -37,7 +37,9 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   `STATX_MNT_ID`/`STATX_MNT_ID_UNIQUE` y `fdinfo`.
 - `tmpfs`: `Tmpfs` funcional en RAM con directorios, ficheros, symlinks y FIFOs;
   lectura, escritura, truncado, `lookup`, `readdir`, `unlink`, `rmdir`,
-  `mknod` (`S_IFREG` vacío y `S_IFIFO`; char/block/socket `EOPNOTSUPP`),
+  `mknod` (`S_IFREG`, `S_IFIFO`, `S_IFCHR`, `S_IFBLK` y `S_IFSOCK`; guarda
+  `dev` para char/block y emula `null`/`zero`/`full`/`random`/`urandom`; tipo
+  0, directorio o symlink `EINVAL`),
   `readdir_cached` con snapshot compartido invalidado por mutaciones de
   namespace, `symlink`/`readlink`, hard links con `nlink`, `take_child`/`put_child` para
   rename, metadatos mutables (`chmod`, `chown`, `set_times`) y xattrs
@@ -78,25 +80,44 @@ Detalle canónico: [`tecnica/01-arquitectura-y-vfs.md`](tecnica/01-arquitectura-
   y `Ext4Device` (adaptador al trait de `ext4-ro`, incluido
   `WritableBlockDevice`). Expone la raíz como `InodeRef`, `lookup`/`readdir`/
   `read` y, si el bloque es escribible, `write/create/mkdir/unlink/rmdir/
-  rename/symlink/link/truncate`. También implementa los getters
-  `uid`/`gid`/`atime`/`mtime`/`ctime` y `set_mode`/`set_owner`/`set_times`
-  sobre una tabla de overrides en memoria compartida por montaje
-  (`ext4_fs/meta.rs`); no hay persistencia en disco y en RO esos setters
-  devuelven `EROFS`. `Ext4Device` incorpora una caché de bloques de 4 KiB por
-  montaje (2 MiB, LRU, read-ahead de 32 KiB, lecturas/escrituras >= 64 KiB
-  directas, escritura diferida en caché y volcado coalescido en `barrier`);
-  cada `Ext4Inode` comparte un `InodeSlot` cacheado con su tamaño atómico,
-  actualizado tras `write`/`truncate`, y la tabla de inodos guarda
-  `Weak<InodeSlot>`; el montaje mantiene además una caché de directorios
-  perezosa (`ext4_fs/dir_cache.rs`, LRU acotada a 16384 entradas, entradas
-  `Ready`/`Pending` y parciales, snapshot de listado y invalidación completa en
-  create/mkdir/unlink/rmdir/symlink/hard_link/rename) que `lookup` consulta y
-  `readdir_cached` rellena con `readdir` en streaming sobre
-  `Ext4::for_each_entry_in`; `getdents` del kernel empaqueta ese snapshot sin
-  reconstruir el directorio. Las mutaciones usan las APIs por inodo de
-  `ext4-ro` (`*_at`, `readlink_ino`, `for_each_entry_in`). El montaje de arranque
-  sigue siendo RO; el RW es explícito. Sin journal ni htree (ADR-0019); el VFS
-  no tiene dentry cache global.
+  rename/symlink/link/truncate/mknod` y xattrs persistentes. Los metadatos
+  (`set_mode`/`set_owner`/`set_times`) se persisten en disco mediante
+  `ext4-ro::Ext4::set_inode_*` y `set_xattr`; el `InodeSlot` compartido se
+  actualiza con el inodo devuelto, de modo que sobreviven a remontajes y en RO
+  los setters devuelven `EROFS`. `mknod` soporta REG/FIFO/char/block/socket y
+  persiste `dev_t` en `i_block[0]`; los xattrs incluyen `trusted.*`,
+  `security.capability` y ACLs `system.posix_acl_*` (ibody o bloque externo).
+  Los nanosegundos no se persisten (segundos). `Ext4Device` incorpora una caché
+  de bloques de 4 KiB por montaje (2 MiB, LRU, read-ahead de 32 KiB,
+  lecturas/escrituras >= 64 KiB directas, escritura diferida en caché y volcado
+  coalescido en `barrier`); cada `Ext4Inode` comparte un `InodeSlot` cacheado
+  con su tamaño atómico, actualizado tras `write`/`truncate`, y la tabla de
+  inodos guarda `Weak<InodeSlot>`; el montaje mantiene además una caché de
+  directorios perezosa (`ext4_fs/dir_cache.rs`, LRU acotada a 16384 entradas,
+  entradas `Ready`/`Pending` y parciales, snapshot de listado e invalidación en
+  mutaciones) que `lookup` consulta y `readdir_cached` rellena con `readdir` en
+  streaming sobre `Ext4::for_each_entry_in`; `getdents` del kernel empaqueta ese
+  snapshot sin reconstruir el directorio. Las mutaciones usan las APIs por inodo
+  de `ext4-ro` (`*_at`, `readlink_ino`, `for_each_entry_in`). El montaje de
+  arranque sigue siendo RO; el RW es explícito y `ext4-ro` en RO corta las
+  mutaciones con `EROFS`. Sin journal/replay (las imágenes sucias o con
+  `INCOMPAT_RECOVER` se rechazan); los htree de profundidad 0 se convierten a
+  lineales y los de profundidad mayor, igual que los xattrs `EA_INODE`, se
+  rechazan con `NotSupported`; un solo dispositivo por montaje y el VFS no tiene
+  dentry cache global.
+- `vfat`: `VFatFs`/`VFatInode` sobre un `BlockDevice` de 512 bytes por sector:
+  FAT12/FAT16/FAT32 read-write con parseo de BPB, LFN UTF-16LE, nombres cortos
+  8.3, subdirectorios, create/unlink/rmdir/rename, cadenas de clusters, FAT
+  espejo, FSInfo y flush; `statfs` recorre la FAT. Sin symlinks, hard links,
+  nodos especiales, xattrs ni timestamps de nanosegundos; `set_owner` queda en
+  memoria del handle y `set_mode` refleja `READ_ONLY` en disco; `cache_id` es
+  `None` y `filesystem_id` es `fs_id`. Montable con `mount -t vfat`/`msdos`/`fat`.
+- `devpts`: `DevPtsFs` expone la vista `/dev/pts` sobre la capa PTY nativa del
+  kernel: raíz `0o755`, `ptmx` estático (`5:2`, `0o666`) y esclavos `N`
+  (`136:N`, `0o620`) con `uid`/`gid`/modo mutables por número; `read`/`write`
+  de los nodos sintéticos devuelven `ENXIO` y las mutaciones de namespace o
+  `truncate` devuelven `EROFS` (salvo `set_mode`/`set_owner` de esclavos).
+  `reset_slave_metadata` limpia la metadata al liberar el par PTY.
 - `btrfs`: `BtrfsSuperblock`, `probe` y `mount_ro` (magic `_BHRfS_M` y
   `NotSupported`).
 - `ninep`: `NinePFs`/`NinePInode` y `Qid`, un cliente 9P2000.L read-write

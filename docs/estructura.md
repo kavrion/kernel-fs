@@ -14,6 +14,12 @@ kernel-fs/
 ├── rust-toolchain.toml
 ├── docs/
 │   ├── README.md
+│   ├── 01-proposito.md
+│   ├── 02-interfaz-publica.md
+│   ├── 03-estado.md
+│   ├── 04-build-y-testing.md
+│   ├── 05-roadmap.md
+│   ├── 06-licencia-y-referencias.md
 │   ├── tecnica.md
 │   ├── tecnica/
 │   │   ├── 01-arquitectura-y-vfs.md
@@ -53,6 +59,7 @@ kernel-fs/
     │       ├── options.rs
     │       └── size.rs
     ├── cpio_fs.rs
+    ├── devpts.rs
     ├── procfs.rs
     ├── procfs/sysctl.rs
     ├── procfs/tests.rs
@@ -90,6 +97,12 @@ kernel-fs/
     │   ├── inode.rs
     │   ├── inode_cache.rs
     │   ├── meta.rs
+    │   └── tests.rs
+    ├── vfat/
+    │   ├── mod.rs
+    │   ├── dir.rs
+    │   ├── name.rs
+    │   ├── inode.rs
     │   └── tests.rs
     ├── btrfs.rs
     ├── ninep.rs
@@ -145,7 +158,7 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 | `partition.rs` | 500+ | Parser MBR/GPT con CRC32, protective MBR y límites. | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind`. |
 | `tmpfs/mod.rs` | 175 | Fachada de tmpfs: construcción con opciones, `root`, `fs_id`, `inode_count`, `size_limit`, `used_bytes`, `FileSystem` (`mount`, `mount_with_data`, `statfs`). | `Tmpfs`, `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET`. |
 | `tmpfs/node.rs` | 458 | Nodo `TmpInode`, `NodeData`, `TmpFile` (longitud lógica `len` y `Vec<u8>` materializado bajo demanda con `materialize`/`truncate_backing`), `FileMeta` (timestamps de reloj de pared vía `wall_clock_timespec`), `TmpAccounting` (usado/límite atómicos), `readdir_snapshot` con generación y snapshot `Arc<Vec<DirEntry>>`, marcas `touch_modified` (invalidan el snapshot) y constantes de inodo/`TMPFS_UNLIMITED`. | Internos; `TMPFS_UNLIMITED`, `TmpAccounting`. |
-| `tmpfs/inode.rs` | 597 | Implementación de `Inode` sobre tmpfs: crear/leer/escribir con `TmpFile` disperso (lectura con ceros sintetizados, `write`/`truncate` con reserva lógica y materialización diferida), `set_times`, `set_mode`/`set_owner`, enlaces y mutaciones de directorio; truncate/fallocate, symlink/hard_link/rename vía take/put, `mknod` REG/FIFO, xattrs `user.*` con presupuesto, contabilidad y `EFBIG`/`ENOSPC`. | `Inode` implementado. |
+| `tmpfs/inode.rs` | 597 | Implementación de `Inode` sobre tmpfs: crear/leer/escribir con `TmpFile` disperso (lectura con ceros sintetizados, `write`/`truncate` con reserva lógica y materialización diferida), `set_times`, `set_mode`/`set_owner`, enlaces y mutaciones de directorio; truncate/fallocate, symlink/hard_link/rename vía take/put, `mknod` de REG/FIFO/char/block/socket con `dev_t`, xattrs `user.*` con presupuesto, contabilidad y `EFBIG`/`ENOSPC`. | `Inode` implementado. |
 | `tmpfs/options.rs` | 176 | Parseo de `mode=` (octal ≤ `0o7777`) y `size=` (dígitos + sufijo K/M/G binario, case-insensitive), ignorando opciones desconocidas, con `EINVAL` en valores inválidos; tests inline. | `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`. |
 | `tmpfs/tests.rs` + `tmpfs/tests/{options,size}.rs` | 21 + 6 + 5 (+4 inline en options.rs y node.rs) | Tests base de tmpfs, opciones de montaje, contabilidad de tamaño (`with_mount_data`, `used_bytes`, `ENOSPC`, `EFBIG`, liberación al truncar/borrar/hard links), truncado disperso de 64 MiB sin materializar, `TmpFile` bajo demanda y timestamps con reloj avanzado (`wall_clock_timespec`, create/write/truncate/set_times y directorios). | 36 tests. |
 | `cpio_fs.rs` | 575 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas, `cache_id` y `cache_sharable = true`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
@@ -163,11 +176,11 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 | `cgroup2/state.rs` | ~480 | Árbol en memoria y estado por nodo: `subtree_control`, freezer, `NodeMeta` (uid/gid/modo), límites `memory.*`/`pids.*`/`cpu.*`, PIDs e hilos deduplicados con migración y filtro de vivos, `populated`, `CpuTimes` saturantes, `parse_cpu_max`/`parse_cpu_weight` y `format_cpu_stat`. | `State`, `Inner`, `DirNode`, `NodeMeta`, `Limits`, `Cpu`, `CpuTimes`, `UNLIMITED`. |
 | `cgroup2/tests.rs` + `cgroup2/tests/` | ~2.2k | Tests de host: helpers y módulos `attributes`, `memory`, `pids`, `tree`, `events` (transiciones/hook/rmdir), `cpu` (`cpu.*`, handles y hook), delegación de owner/modo, migración y filtrado de vivos. | 26 tests. |
 | `ext4.rs` | 509 | Estructuras on-disk de ext4, validación de geometría y sonda de montaje. | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4`. |
-| `ext4_fs.rs` | 171 | Fachada del adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone `Ext4Fs` (`FileSystem`, `statfs`), `root`/`fs_id`/`is_writable` y crea el `MountContext` (estado, overrides, inodos, directorios, `fs_id` y `writable`). | `Ext4Device` (re-export), `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` implementado. |
+| `ext4_fs.rs` | 171 | Fachada del adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone `Ext4Fs` (`FileSystem`, `statfs`), `root`/`fs_id`/`is_writable` y crea el `MountContext` (estado, inodos, directorios, `fs_id` y `writable`). | `Ext4Device` (re-export), `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` implementado. |
 | `ext4_fs/device.rs` | 132 | `Ext4Device`: adaptador a `ext4_ro::BlockDevice`/`WritableBlockDevice` con una caché de bloques por montaje; las escrituras pequeñas se bufferizan en la caché y `barrier` vuelca las entradas sucias coalescidas y llama `flush`; las grandes van directas y actualizan las entradas cacheadas. | `Ext4Device::new`, `Ext4Device::with_cache` (solo tests). |
 | `ext4_fs/block_cache/mod.rs` | 580 | Caché LRU de 512 bloques de 4 KiB (2 MiB), read-ahead de 8 bloques (32 KiB) con fallback a un bloque, entradas sucias con volcado por rangos contiguos (`flush_dirty`), actualización en sitio (`update_range`), contadores y expulsión que vuelca sucias. `Ext4Device` salta la caché para lecturas/escrituras >= 64 KiB. | `BlockCache`, `BlockCacheStats`, `CACHE_BLOCK_SIZE`, `DEFAULT_CACHE_ENTRIES`, `DEFAULT_PREFETCH_BLOCKS` (privados del módulo). |
 | `ext4_fs/block_cache/tests.rs` | 238 | 7 tests: aciertos/read-ahead, sub-bloques, fallback al final, LRU, invalidación exacta, troceo de rangos y escritura diferida/expulsión sucia. | — |
-| `ext4_fs/inode.rs` | 496 | `MountContext` compartido (estado, overrides, inodos, directorios, `fs_id` y `writable`) y `Ext4Inode`: implementa `Inode` sobre el parser usando las APIs por inodo de `ext4-ro` (`*_at`, `readlink_ino`, `for_each_entry_in`), `lookup` consulta la `DirCache` perezosa y resuelve solo el componente pedido, `readdir_cached` cachea el listado con streaming y lo instala bajo el lock del filesystem, `read` usa la instantánea del `InodeSlot`, `write`/`truncate` actualizan el slot y notifican el page cache, y los getters aplican los overrides de metadata. | `Ext4Inode`, `MountContext` (privados); `Inode` implementado. |
+| `ext4_fs/inode.rs` | 496 | `MountContext` compartido (estado, inodos, directorios, `fs_id` y `writable`) y `Ext4Inode`: implementa `Inode` sobre el parser usando las APIs por inodo de `ext4-ro` (`*_at`, `readlink_ino`, `for_each_entry_in`), `lookup` consulta la `DirCache` perezosa y resuelve solo el componente pedido, `readdir_cached` cachea el listado con streaming y lo instala bajo el lock del filesystem, `read` usa la instantánea del `InodeSlot`, `write`/`truncate` actualizan el slot y notifican el page cache, y `set_mode`/`set_owner`/`set_times`/`mknod`/xattrs persisten con `ext4-ro` actualizando el slot. | `Ext4Inode`, `MountContext` (privados); `Inode` implementado. |
 | `ext4_fs/inode_cache.rs` | 207 | Tabla por montaje de slots de inodo compartidos por handles vivos y entradas de `DirCache`: la tabla guarda `Weak<InodeSlot>`, los slots los poseen los handles y la caché de directorios, y `release` retira la entrada débil cuando se suelta el último handle; `InodeSlot::ino()` expone el número on-disk; tests (3). | `InodeCache`, `InodeSlot`, `new_cache`, `acquire`, `store`, `release`, `InodeSlot::ino` (privados del módulo). |
 | `ext4_fs/dir_cache.rs` | 482 | Caché de entradas de directorio por montaje, acotada a 16384 entradas con expulsión LRU por directorio: entradas `Ready`/`Pending`, snapshot `Arc<Vec<DirEntry>>` del listado (`listing`/`store_listing`), listados completos o parciales, distingue `DirLookup::Hit`/`Pending`/`Absent`, resolución perezosa al consultar, invalidación total del snapshot en mutaciones y no cachea directorios mayores que el presupuesto; tests (5). | `DirCache`, `DirLookup`, `DirSlot`, `DEFAULT_DIR_CACHE_ENTRIES` (privados del módulo). |
 | `ext4_fs/meta.rs` | 99 | Helpers puros para persistir metadatos: merge de modo conservando el tipo, conversion de `Timespec` a segundos ext4, conversion `dev_t` Linux <-> campo ext4 y mapeo de errores xattr (`ENODATA`/`EOPNOTSUPP`). Tests unitarios (3). | `merge_mode`, `timespec_seconds`, `ext4_device_field`, `map_xattr_error`, `map_xattr_write_error` (privados del módulo). |
@@ -420,16 +433,16 @@ se consumen en `kernel/src/vfs/`.
 | `cpio_fs` | 8 | Índice por prefijo, inos deterministas, `cache_id` y `EROFS`. |
 | `procfs` | 24 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `fdinfo`, `/proc/<pid>/ns/{mnt,uts}`, status con capabilities, nodos de login (`loginuid`, `uid_map`, `limits`), `proc_sys` (hostname/domainname y `net/ipv4/ping_group_range`) y seguimiento VFS de `/proc/self/exe`. |
 | `devfs` | 27 | Árbol de once nodos (incluido `tty0`), modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, validación de nombres y metadata mutable (`set_mode`/`set_owner`) en nodos fijos, dinámicos, bloque y directorios; 7 tests de symlinks (creación, payload, follow/nofollow y cadenas en el VFS, duplicados y colisiones, nombres/targets inválidos, poda en directorios dinámicos, `unlink`/`rmdir` y reset) y el test de `tpm0`. |
-| `devpts` | 4 | Montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS`. |
+| `devpts` | 4 | Montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY, metadata mutable de esclavos y mutaciones `EROFS`. |
 | `char` | 2 | Tokens de mapping (retain/release por página) y validación de nombres. |
 | `ext4` | 7 | Magic, geometría, offsets, extents y `mount_ro`. |
-| `ext4_fs` | 43 | Adaptador de dispositivo y caché de bloques (7 tests en `block_cache`), inodo cacheado (3 tests en `inode_cache`), caché de directorios (5 tests en `dir_cache`), overrides de metadata (3 tests en `meta`), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, aislamiento entre montajes, `EROFS`, dispositivo sin cambios, coherencia tras `write`/`truncate` y `e2fsck` sobre imagen real. |
+| `ext4_fs` | 43 | Adaptador de dispositivo y caché de bloques (7 tests en `block_cache`), inodo cacheado (3 tests en `inode_cache`), caché de directorios (5 tests en `dir_cache`), helpers de metadatos persistentes/`dev_t`/errores xattr (3 tests en `meta`), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, metadatos/xattrs/`mknod` persistentes, aislamiento entre montajes, `EROFS`, dispositivo sin cambios, coherencia tras `write`/`truncate` y `e2fsck` sobre imagen real. |
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
 | `ninep` | 22 | Handshake, `msize`, attach, walk, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
 | `sysfs` | 39 | Clases tty/block/net/input/tpm/drm, catálogo dinámico de input (`event0..event7`, capacidades y `id/*`) y net (`ifindex`/`iflink`/`flags`/`mtu`/`operstate`/`carrier`/`speed`, etc.), hooks de registro y fallback, symlinks de clase y `/sys/dev/{char,block}`, escritura de `uevent` con validación, `EROFS`, inodos únicos, VFS y replay canónico de todos los tty. |
 | `cgroup2` | 26 | Inventario de atributos, límites `memory.*`/`pids.*`/`cpu.*` por nodo, validación `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, eventos `Populated`/`Frozen`/`Removed` con hook fuera de lock y orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` y `CpuStatHook`, hooks de proceso y montaje por VFS. |
-| **Total** | **367** | |
+| **Total** | **370** | |
 
 Comandos:
 
