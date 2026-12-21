@@ -273,9 +273,11 @@ impl Node {
                 disk_slot,
                 part_slot,
                 ..
-            } => BLOCK_PART_LINK_INO_BASE
-                + *disk_slot as u64 * BLOCK_PART_LINK_DISK_STRIDE
-                + *part_slot as u64,
+            } => {
+                BLOCK_PART_LINK_INO_BASE
+                    + *disk_slot as u64 * BLOCK_PART_LINK_DISK_STRIDE
+                    + *part_slot as u64
+            }
             Self::DevLink { class, slot, .. } => dev_link_ino(*class, *slot),
             Self::ClassLink { class, slot, .. } => class_link_ino(*class, *slot),
             Self::Device { class, slot, .. } => device_ino(*class, *slot),
@@ -837,11 +839,9 @@ impl Node {
                 offset,
                 buffer,
             )),
-            Self::BlockPartLink { part, .. } => Ok(copy_out(
-                block_part_target(part).as_bytes(),
-                offset,
-                buffer,
-            )),
+            Self::BlockPartLink { part, .. } => {
+                Ok(copy_out(block_part_target(part).as_bytes(), offset, buffer))
+            }
             Self::Attr {
                 class,
                 device,

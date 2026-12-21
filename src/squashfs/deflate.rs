@@ -13,8 +13,8 @@ const LITLEN_SYMBOLS: usize = 288;
 const DIST_SYMBOLS: usize = 32;
 
 const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LEN_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -24,8 +24,8 @@ const DIST_BASE: [u16; 30] = [
     2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-    13, 13,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
 ];
 const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
@@ -98,9 +98,9 @@ impl Huffman {
         }
         // Reject over-subscribed trees.
         let mut left: i32 = 1;
-        for len in 1..=MAX_BITS {
+        for count in counts.iter().skip(1) {
             left <<= 1;
-            left -= i32::from(counts[len]);
+            left -= i32::from(*count);
             if left < 0 {
                 return Err(KernelError::Corrupted);
             }
@@ -112,7 +112,9 @@ impl Huffman {
             total += usize::from(counts[len]);
         }
         let mut symbols = Vec::new();
-        symbols.try_reserve_exact(total).map_err(|_| KernelError::NoMemory)?;
+        symbols
+            .try_reserve_exact(total)
+            .map_err(|_| KernelError::NoMemory)?;
         symbols.resize(total, 0);
         let mut cursor = offsets;
         for (symbol, &length) in lengths.iter().enumerate() {
@@ -181,7 +183,9 @@ fn dynamic_trees(reader: &mut BitReader) -> KernelResult<(Huffman, Huffman)> {
     let code_tree = Huffman::from_lengths(&code_lengths)?;
     let total = hlit + hdist;
     let mut lengths = Vec::new();
-    lengths.try_reserve_exact(total).map_err(|_| KernelError::NoMemory)?;
+    lengths
+        .try_reserve_exact(total)
+        .map_err(|_| KernelError::NoMemory)?;
     while lengths.len() < total {
         let symbol = code_tree.decode(reader)?;
         match symbol {
@@ -201,18 +205,14 @@ fn dynamic_trees(reader: &mut BitReader) -> KernelResult<(Huffman, Huffman)> {
                 if lengths.len() + repeat > total {
                     return Err(KernelError::Corrupted);
                 }
-                for _ in 0..repeat {
-                    lengths.push(0);
-                }
+                lengths.resize(lengths.len() + repeat, 0);
             }
             18 => {
                 let repeat = reader.read_bits(7)? as usize + 11;
                 if lengths.len() + repeat > total {
                     return Err(KernelError::Corrupted);
                 }
-                for _ in 0..repeat {
-                    lengths.push(0);
-                }
+                lengths.resize(lengths.len() + repeat, 0);
             }
             _ => return Err(KernelError::Corrupted),
         }
@@ -226,7 +226,9 @@ fn inflate_into(data: &[u8], start: usize, max_out: usize) -> KernelResult<Vec<u
     let mut reader = BitReader::new(data, start);
     let mut output = Vec::new();
     let mut reserve = max_out.min(64 * 1024);
-    output.try_reserve_exact(reserve).map_err(|_| KernelError::NoMemory)?;
+    output
+        .try_reserve_exact(reserve)
+        .map_err(|_| KernelError::NoMemory)?;
     let mut push = |output: &mut Vec<u8>, byte: u8| -> KernelResult<()> {
         if output.len() >= max_out {
             return Err(KernelError::Corrupted);
@@ -234,7 +236,9 @@ fn inflate_into(data: &[u8], start: usize, max_out: usize) -> KernelResult<Vec<u
         if output.len() == output.capacity() {
             reserve = reserve.saturating_mul(2).max(64).min(max_out);
             let extra = reserve.saturating_sub(output.len());
-            output.try_reserve(extra).map_err(|_| KernelError::NoMemory)?;
+            output
+                .try_reserve(extra)
+                .map_err(|_| KernelError::NoMemory)?;
         }
         output.push(byte);
         Ok(())

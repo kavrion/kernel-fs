@@ -51,7 +51,11 @@ fn build_iso(dir: &TempDir, args: &[&str]) -> Vec<u8> {
         b"hello from rock ridge\n",
     )
     .unwrap();
-    fs::write(tree.join("payload.bin"), (0..9000u32).map(|v| (v % 251) as u8).collect::<Vec<u8>>()).unwrap();
+    fs::write(
+        tree.join("payload.bin"),
+        (0..9000u32).map(|v| (v % 251) as u8).collect::<Vec<u8>>(),
+    )
+    .unwrap();
     symlink(
         "long directory name/sub/file-long-name.txt",
         tree.join("link"),
@@ -144,10 +148,7 @@ fn rock_ridge_names_modes_symlinks_and_reads() {
     for (index, &byte) in buffer.iter().enumerate() {
         assert_eq!(byte, ((4000 + index) % 251) as u8);
     }
-    assert_eq!(
-        payload.write(0, b"x"),
-        Err(KernelError::NotSupported)
-    );
+    assert_eq!(payload.write(0, b"x"), Err(KernelError::NotSupported));
 
     let link = root.lookup("link").unwrap();
     assert_eq!(link.file_type(), FileType::Symlink);
@@ -170,10 +171,7 @@ fn joliet_names_are_decoded_without_rock_ridge() {
         return;
     }
     let dir = TempDir::new("joliet");
-    let bytes = build_iso(
-        &dir,
-        &["-iso-level", "3", "-joliet", "-joliet-long"],
-    );
+    let bytes = build_iso(&dir, &["-iso-level", "3", "-joliet", "-joliet-long"]);
     let fs = mount_bytes(bytes, 512);
     let root = fs.root();
     assert!(names(&root).contains(&String::from("payload.bin")));
@@ -185,7 +183,10 @@ fn joliet_names_are_decoded_without_rock_ridge() {
 
 #[test]
 fn rejects_non_iso_devices() {
-    let device = Arc::new(VecBlockDevice::from_bytes(2048, alloc::vec![0u8; 64 * 1024]));
+    let device = Arc::new(VecBlockDevice::from_bytes(
+        2048,
+        alloc::vec![0u8; 64 * 1024],
+    ));
     let block: Arc<dyn BlockDevice> = device;
     assert_eq!(Iso9660Fs::new(block).err(), Some(KernelError::Corrupted));
 }

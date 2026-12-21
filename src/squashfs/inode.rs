@@ -192,17 +192,14 @@ impl SquashFsInode {
             let take_total = usize::try_from(core::cmp::min(remaining_file, remaining_buf as u64))
                 .map_err(|_| KernelError::InvalidArgument)?;
             if position < data_region {
-                let block_index = usize::try_from(position / block_size)
-                    .map_err(|_| KernelError::Corrupted)?;
+                let block_index =
+                    usize::try_from(position / block_size).map_err(|_| KernelError::Corrupted)?;
                 let within = (position % block_size) as usize;
                 let block_take = usize::try_from(block_size)
                     .map_err(|_| KernelError::Corrupted)?
                     .saturating_sub(within)
                     .min(take_total);
-                let size_field = *file
-                    .blocks
-                    .get(block_index)
-                    .ok_or(KernelError::Corrupted)?;
+                let size_field = *file.blocks.get(block_index).ok_or(KernelError::Corrupted)?;
                 let block_offset = file
                     .block_offsets
                     .get(block_index)
@@ -222,13 +219,9 @@ impl SquashFsInode {
                 } else {
                     self.ctx.read_data_block(absolute, size_field)?
                 };
-                let slice = data.get(within..within + block_take).ok_or_else(|| {
-                    if within >= data.len() {
-                        KernelError::Corrupted
-                    } else {
-                        KernelError::Corrupted
-                    }
-                })?;
+                let slice = data
+                    .get(within..within + block_take)
+                    .ok_or(KernelError::Corrupted)?;
                 buf[done..done + block_take].copy_from_slice(slice);
                 done += block_take;
                 position += block_take as u64;
@@ -244,8 +237,7 @@ impl SquashFsInode {
                 if take == 0 {
                     return Err(KernelError::Corrupted);
                 }
-                buf[done..done + take]
-                    .copy_from_slice(&fragment_data[start..start + take]);
+                buf[done..done + take].copy_from_slice(&fragment_data[start..start + take]);
                 done += take;
                 position += take as u64;
             }

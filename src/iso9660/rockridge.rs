@@ -59,11 +59,7 @@ const MAX_CONTINUATION_DEPTH: u8 = 4;
 const MAX_SUSP_ENTRIES: usize = 128;
 
 /// Parse one SUSP/continuation area into Rock Ridge attributes.
-pub(crate) fn parse_susp(
-    ctx: &IsoContext,
-    bytes: &[u8],
-    depth: u8,
-) -> KernelResult<ParsedSusp> {
+pub(crate) fn parse_susp(ctx: &IsoContext, bytes: &[u8], depth: u8) -> KernelResult<ParsedSusp> {
     if depth > MAX_CONTINUATION_DEPTH {
         return Err(KernelError::Corrupted);
     }
@@ -98,9 +94,8 @@ pub(crate) fn parse_susp(
                 if len < 36 {
                     return Err(KernelError::Corrupted);
                 }
-                parsed.posix_mode = Some(u32::from_le_bytes([
-                    entry[4], entry[5], entry[6], entry[7],
-                ]));
+                parsed.posix_mode =
+                    Some(u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]));
                 parsed.nlink = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
                 parsed.uid = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]);
                 parsed.gid = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]);
@@ -141,9 +136,12 @@ pub(crate) fn parse_susp(
                         } else if flags & 0x02 != 0 {
                             push_component(&mut symlink, ".");
                         } else if flags & 0x01 != 0 {
-                            symlink.push_str(core::str::from_utf8(comp).map_err(|_| KernelError::Corrupted)?);
+                            symlink.push_str(
+                                core::str::from_utf8(comp).map_err(|_| KernelError::Corrupted)?,
+                            );
                         } else {
-                            let text = core::str::from_utf8(comp).map_err(|_| KernelError::Corrupted)?;
+                            let text =
+                                core::str::from_utf8(comp).map_err(|_| KernelError::Corrupted)?;
                             push_component(&mut symlink, text);
                         }
                     }
@@ -222,9 +220,7 @@ pub(crate) fn parse_susp(
 }
 
 fn push_component(target: &mut String, component: &str) {
-    if target.is_empty() {
-        target.push_str(component);
-    } else if target == "/" {
+    if target.is_empty() || target == "/" {
         target.push_str(component);
     } else {
         target.push('/');

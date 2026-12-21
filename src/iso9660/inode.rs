@@ -77,7 +77,11 @@ impl Inode for IsoInode {
 
     fn size(&self) -> u64 {
         match self.meta.file_type() {
-            FileType::Symlink => self.meta.symlink.as_ref().map_or(0, |target| target.len() as u64),
+            FileType::Symlink => self
+                .meta
+                .symlink
+                .as_ref()
+                .map_or(0, |target| target.len() as u64),
             _ => self.meta.size,
         }
     }
@@ -129,10 +133,9 @@ impl Inode for IsoInode {
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
         self.require_dir()?;
         if name == "." {
-            return Ok(Arc::new(IsoInode::new(
-                Arc::clone(&self.ctx),
-                self.meta.clone(),
-            )) as InodeRef);
+            return Ok(
+                Arc::new(IsoInode::new(Arc::clone(&self.ctx), self.meta.clone())) as InodeRef,
+            );
         }
         let entries = self.parse_directory()?;
         for entry in entries {
@@ -202,4 +205,3 @@ impl Inode for IsoInode {
         }
     }
 }
-

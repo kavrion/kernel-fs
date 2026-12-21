@@ -88,7 +88,7 @@ fn root_lists_class_devices_and_fs() {
     expect_names(
         &root,
         &[
-            ".", "..", "bus", "class", "dev", "devices", "firmware", "fs", "module",
+            ".", "..", "block", "bus", "class", "dev", "devices", "firmware", "fs", "module",
         ],
     );
     assert_eq!(root.lookup("missing").err(), Some(KernelError::NotFound));

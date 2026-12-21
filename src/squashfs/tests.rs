@@ -132,7 +132,12 @@ fn verify_tree(fs: &SquashFs, large_dir: bool) {
     let mut tail = [0u8; 64];
     let read = big.read(299_990, &mut tail).unwrap();
     assert_eq!(read, 10);
-    assert_eq!(&tail[..10], &(0..10).map(|i| (((299_990 + i) as u32 * 7) % 251) as u8).collect::<Vec<_>>()[..]);
+    assert_eq!(
+        &tail[..10],
+        &(0..10)
+            .map(|i| (((299_990 + i) as u32 * 7) % 251) as u8)
+            .collect::<Vec<_>>()[..]
+    );
     assert_eq!(big.read(300_000, &mut tail).unwrap(), 0);
 
     let small = root.lookup("small.txt").unwrap();
@@ -141,11 +146,7 @@ fn verify_tree(fs: &SquashFs, large_dir: bool) {
     let read = small.read(0, &mut text).unwrap();
     assert_eq!(&text[..read], b"small fragment file\n");
 
-    let sub = root
-        .lookup("dir")
-        .unwrap()
-        .lookup("sub")
-        .unwrap();
+    let sub = root.lookup("dir").unwrap().lookup("sub").unwrap();
     let file = sub.lookup("file.txt").unwrap();
     let mut text = [0u8; 32];
     let read = file.read(0, &mut text).unwrap();
@@ -195,7 +196,6 @@ fn lz4_image_reads_files_fragments_and_symlinks() {
     verify_tree(&fs, false);
 }
 
-
 #[test]
 fn reads_real_shared_objects_byte_for_byte() {
     if !tools_available() {
@@ -203,11 +203,17 @@ fn reads_real_shared_objects_byte_for_byte() {
     }
     let env_source = std::env::var("KFS_SFS_SOURCE").ok();
     let source = env_source.as_deref().or_else(|| {
-        ["/usr/bin/gawk", "/usr/bin/bash", "/usr/lib/ld-linux-x86-64.so.2"]
-            .into_iter()
-            .find(|path| fs::metadata(path).is_ok())
+        [
+            "/usr/bin/gawk",
+            "/usr/bin/bash",
+            "/usr/lib/ld-linux-x86-64.so.2",
+        ]
+        .into_iter()
+        .find(|path| fs::metadata(path).is_ok())
     });
-    let Some(source) = source else { return; };
+    let Some(source) = source else {
+        return;
+    };
     let dir = TempDir::new("real");
     let tree = dir.path.join("tree");
     fs::create_dir_all(&tree).unwrap();
@@ -219,12 +225,27 @@ fn reads_real_shared_objects_byte_for_byte() {
     let output = Command::new("mksquashfs")
         .arg(&tree)
         .arg(&image)
-        .args(["-noappend", "-comp", "gzip", "-b", "131072", "-no-progress", "-quiet", "-all-root"])
+        .args([
+            "-noappend",
+            "-comp",
+            "gzip",
+            "-b",
+            "131072",
+            "-no-progress",
+            "-quiet",
+            "-all-root",
+        ])
         .output()
         .unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let mut bytes = fs::read(&image).unwrap();
-    while !bytes.len().is_multiple_of(512) { bytes.push(0); }
+    while !bytes.len().is_multiple_of(512) {
+        bytes.push(0);
+    }
     let fs = mount_image(bytes, 512);
     let file = fs.root().lookup("binary.bin").unwrap();
     assert_eq!(file.size(), expected.len() as u64, "source {source}");
@@ -232,13 +253,22 @@ fn reads_real_shared_objects_byte_for_byte() {
     let mut offset = 0usize;
     while offset < got.len() {
         let chunk = core::cmp::min(65536, got.len() - offset);
-        let read = file.read(offset as u64, &mut got[offset..offset + chunk]).unwrap();
+        let read = file
+            .read(offset as u64, &mut got[offset..offset + chunk])
+            .unwrap();
         assert!(read > 0, "short read at {offset}");
         offset += read;
     }
     if got != expected {
-        let mismatch = got.iter().zip(expected.iter()).position(|(a, b)| a != b).unwrap();
-        panic!("byte mismatch at {mismatch} (source {source}, len {})", expected.len());
+        let mismatch = got
+            .iter()
+            .zip(expected.iter())
+            .position(|(a, b)| a != b)
+            .unwrap();
+        panic!(
+            "byte mismatch at {mismatch} (source {source}, len {})",
+            expected.len()
+        );
     }
     let linked = fs.root().lookup("binary-link.bin").unwrap();
     let mut sample = [0u8; 4096];
@@ -266,13 +296,7 @@ fn rejects_unsupported_compressor() {
     let output = Command::new("mksquashfs")
         .arg(&tree)
         .arg(&image)
-        .args([
-            "-noappend",
-            "-comp",
-            "zstd",
-            "-no-progress",
-            "-quiet",
-        ])
+        .args(["-noappend", "-comp", "zstd", "-no-progress", "-quiet"])
         .output()
         .unwrap();
     if !output.status.success() {
@@ -294,7 +318,9 @@ struct FileBlockDevice {
 }
 
 impl BlockDevice for FileBlockDevice {
-    fn block_size(&self) -> u32 { self.block_size }
+    fn block_size(&self) -> u32 {
+        self.block_size
+    }
     fn read_blocks(&self, first: u64, buf: &mut [u8]) -> KernelResult<()> {
         use std::io::{Read, Seek, SeekFrom};
         if !buf.len().is_multiple_of(self.block_size as usize) {
@@ -305,20 +331,33 @@ impl BlockDevice for FileBlockDevice {
             return Err(KernelError::Io);
         }
         let mut file = &self.file;
-        file.seek(SeekFrom::Start(offset)).map_err(|_| KernelError::Io)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| KernelError::Io)?;
         file.read_exact(buf).map_err(|_| KernelError::Io)
     }
 }
 
 #[test]
 fn reads_images_from_disk_when_requested() {
-    let Ok(path) = std::env::var("KFS_SFS_IMAGE") else { return; };
+    let Ok(path) = std::env::var("KFS_SFS_IMAGE") else {
+        return;
+    };
     let file = std::fs::File::open(&path).unwrap();
     let len = file.metadata().unwrap().len();
-    let device: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice { file, block_size: 512, len });
+    let device: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice {
+        file,
+        block_size: 512,
+        len,
+    });
     let fs = SquashFs::new(device).unwrap();
     let root = fs.root();
-    let gawk = root.lookup("usr").unwrap().lookup("bin").unwrap().lookup("gawk").unwrap();
+    let gawk = root
+        .lookup("usr")
+        .unwrap()
+        .lookup("bin")
+        .unwrap()
+        .lookup("gawk")
+        .unwrap();
     let expected_size = gawk.size();
     assert!(expected_size > 1_000_000);
     let mut buf = alloc::vec![0u8; 65536];
@@ -332,15 +371,39 @@ fn reads_images_from_disk_when_requested() {
         assert_eq!(read, want, "offset {offset}");
         offset += read as u64;
     }
-    let ld = root.lookup("usr").unwrap().lookup("lib").unwrap().lookup("ld-linux-x86-64.so.2").unwrap();
+    let ld = root
+        .lookup("usr")
+        .unwrap()
+        .lookup("lib")
+        .unwrap()
+        .lookup("ld-linux-x86-64.so.2")
+        .unwrap();
     let mut head = [0u8; 16];
     assert_eq!(ld.read(0, &mut head).unwrap(), 16);
-    let awk = root.lookup("usr").unwrap().lookup("bin").unwrap().lookup("awk").unwrap();
+    let awk = root
+        .lookup("usr")
+        .unwrap()
+        .lookup("bin")
+        .unwrap()
+        .lookup("awk")
+        .unwrap();
     assert_eq!(awk.file_type(), FileType::Symlink);
     let mut target = [0u8; 8];
     let n = awk.read(0, &mut target).unwrap();
     assert_eq!(&target[..n], b"gawk");
-    for path in ["/etc/ld.so.cache", "/etc/os-release", "/usr/lib/os-release", "/etc/passwd", "/usr/share/kavrion/installer/network.sh", "/usr/bin/mount", "/usr/lib/systemd/systemd-journald", "/usr/lib/systemd/systemd-executor", "/usr/lib/systemd/systemd-logind", "/usr/bin/agetty", "/usr/bin/dbus-broker"] {
+    for path in [
+        "/etc/ld.so.cache",
+        "/etc/os-release",
+        "/usr/lib/os-release",
+        "/etc/passwd",
+        "/usr/share/kavrion/installer/network.sh",
+        "/usr/bin/mount",
+        "/usr/lib/systemd/systemd-journald",
+        "/usr/lib/systemd/systemd-executor",
+        "/usr/lib/systemd/systemd-logind",
+        "/usr/bin/agetty",
+        "/usr/bin/dbus-broker",
+    ] {
         let mut node = fs.root();
         for comp in path.trim_start_matches('/').split('/') {
             node = match node.lookup(comp) {
@@ -353,7 +416,9 @@ fn reads_images_from_disk_when_requested() {
         let mut read = 0usize;
         while read < data.len() {
             let n = node.read(read as u64, &mut data[read..]).unwrap();
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             read += n;
         }
         assert_eq!(read as u64, size, "short read {path}");

@@ -118,10 +118,8 @@ impl IsoContext {
             return Ok(0);
         }
         let wanted = match limit {
-            Some(limit) => usize::try_from(
-                core::cmp::min(out.len() as u64, limit - byte_offset),
-            )
-            .map_err(|_| KernelError::InvalidArgument)?,
+            Some(limit) => usize::try_from(core::cmp::min(out.len() as u64, limit - byte_offset))
+                .map_err(|_| KernelError::InvalidArgument)?,
             None => out.len(),
         };
         let mut done = 0usize;
@@ -204,7 +202,7 @@ impl IsoContext {
         let mut relocated = false;
         let mut child_link: Option<u64> = None;
         let mut times = RecordTimes::from_record(record);
-        let susp_start = 33 + name_len + if name_len % 2 == 0 { 1 } else { 0 };
+        let susp_start = 33 + name_len + usize::from(name_len.is_multiple_of(2));
         if susp_start < record.len() && self.rock_ridge {
             let susp = &record[susp_start..];
             let parsed = rockridge::parse_susp(self, susp, 0)?;
@@ -303,8 +301,8 @@ fn decode_joliet(raw: &[u8]) -> KernelResult<String> {
         return Err(KernelError::Corrupted);
     }
     let mut out = String::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        let value = u16::from_be_bytes([pair[0], pair[1]]);
+    for pair in raw.as_chunks::<2>().0 {
+        let value = u16::from_be_bytes(*pair);
         if value == 0 {
             break;
         }
@@ -450,7 +448,12 @@ impl Iso9660Fs {
             rock_ridge: rock_ridge && !joliet_selected,
         });
         let root_record = &selected.root;
-        let extent = u32::from_le_bytes([root_record[2], root_record[3], root_record[4], root_record[5]]) as u64;
+        let extent = u32::from_le_bytes([
+            root_record[2],
+            root_record[3],
+            root_record[4],
+            root_record[5],
+        ]) as u64;
         let size = u32::from_le_bytes([
             root_record[10],
             root_record[11],
@@ -504,7 +507,7 @@ fn parse_descriptor(sector: &[u8; SECTOR_BYTES], joliet: bool) -> KernelResult<V
         root,
         volume_blocks,
         block_size,
-        label: String::from(label),
+        label,
     })
 }
 

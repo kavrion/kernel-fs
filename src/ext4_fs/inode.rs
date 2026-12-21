@@ -11,7 +11,6 @@ use alloc::vec::Vec;
 use kernel_abi::Errno;
 use kernel_abi::structs::Timespec;
 use kernel_abi::types::{Ino, Mode};
-use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::vfs::{
@@ -26,12 +25,12 @@ use super::dir_cache::{DirCache, DirLookup};
 use super::inode_cache::{self, InodeCache, InodeSlot};
 use super::meta;
 use super::meta::{map_xattr_error, map_xattr_write_error};
-use super::{Ext4Device, map_error, map_write_error};
+use super::{Ext4Device, Ext4State, map_error, map_write_error};
 
 /// Shared per-mount handles passed to every ext4 inode.
 #[derive(Clone)]
 pub(super) struct MountContext {
-    pub(super) state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
+    pub(super) state: Arc<Ext4State>,
     pub(super) inodes: InodeCache,
     pub(super) dirs: DirCache,
     pub(super) fs_id: u64,

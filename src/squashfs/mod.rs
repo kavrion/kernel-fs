@@ -181,7 +181,8 @@ impl SquashContext {
             return Err(KernelError::Corrupted);
         }
         let mut raw = Vec::new();
-        raw.try_reserve_exact(raw_len).map_err(|_| KernelError::NoMemory)?;
+        raw.try_reserve_exact(raw_len)
+            .map_err(|_| KernelError::NoMemory)?;
         raw.resize(raw_len, 0);
         self.read_image(offset + 2, &mut raw)?;
         let data = if header & META_UNCOMPRESSED != 0 {
@@ -254,12 +255,14 @@ impl SquashContext {
             }
         }
         let (start, size_field) = self.fragment_entry(index)?;
-        let raw_len = usize::try_from(size_field & 0x00ff_ffff).map_err(|_| KernelError::Corrupted)?;
+        let raw_len =
+            usize::try_from(size_field & 0x00ff_ffff).map_err(|_| KernelError::Corrupted)?;
         if raw_len == 0 || raw_len as u64 > self.block_size as u64 * 2 {
             return Err(KernelError::Corrupted);
         }
         let mut raw = Vec::new();
-        raw.try_reserve_exact(raw_len).map_err(|_| KernelError::NoMemory)?;
+        raw.try_reserve_exact(raw_len)
+            .map_err(|_| KernelError::NoMemory)?;
         raw.resize(raw_len, 0);
         self.read_image(start, &mut raw)?;
         let data = if size_field & DATA_UNCOMPRESSED != 0 {
@@ -292,12 +295,14 @@ impl SquashContext {
 
     /// Read a data block given its compressed location and block-list entry.
     pub(crate) fn read_data_block(&self, offset: u64, size_field: u32) -> KernelResult<Vec<u8>> {
-        let raw_len = usize::try_from(size_field & 0x00ff_ffff).map_err(|_| KernelError::Corrupted)?;
+        let raw_len =
+            usize::try_from(size_field & 0x00ff_ffff).map_err(|_| KernelError::Corrupted)?;
         if raw_len == 0 {
             return Ok(vec![0u8; self.block_size as usize]);
         }
         let mut raw = Vec::new();
-        raw.try_reserve_exact(raw_len).map_err(|_| KernelError::NoMemory)?;
+        raw.try_reserve_exact(raw_len)
+            .map_err(|_| KernelError::NoMemory)?;
         raw.resize(raw_len, 0);
         self.read_image(offset, &mut raw)?;
         let data = if size_field & DATA_UNCOMPRESSED != 0 {
@@ -372,7 +377,8 @@ impl<'a> MetaStream<'a> {
 
     pub(crate) fn read_vec(&mut self, length: usize) -> KernelResult<Vec<u8>> {
         let mut data = Vec::new();
-        data.try_reserve_exact(length).map_err(|_| KernelError::NoMemory)?;
+        data.try_reserve_exact(length)
+            .map_err(|_| KernelError::NoMemory)?;
         data.resize(length, 0);
         self.read_exact(&mut data)?;
         Ok(data)
@@ -393,7 +399,8 @@ fn load_ids(ctx: &SquashContext) -> KernelResult<Vec<u32>> {
     pointers.resize(blocks * 8, 0);
     ctx.read_image(ctx.id_table, &mut pointers)?;
     let mut ids = Vec::new();
-    ids.try_reserve_exact(count).map_err(|_| KernelError::NoMemory)?;
+    ids.try_reserve_exact(count)
+        .map_err(|_| KernelError::NoMemory)?;
     for block_index in 0..blocks {
         let at = block_index * 8;
         let pointer = u64::from_le_bytes([
@@ -457,17 +464,23 @@ fn load_fragment_pointers(ctx: &SquashContext) -> KernelResult<Vec<u64>> {
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> KernelResult<u16> {
-    let slice = bytes.get(offset..offset + 2).ok_or(KernelError::Corrupted)?;
+    let slice = bytes
+        .get(offset..offset + 2)
+        .ok_or(KernelError::Corrupted)?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> KernelResult<u32> {
-    let slice = bytes.get(offset..offset + 4).ok_or(KernelError::Corrupted)?;
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or(KernelError::Corrupted)?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn u64_at(bytes: &[u8], offset: usize) -> KernelResult<u64> {
-    let slice = bytes.get(offset..offset + 8).ok_or(KernelError::Corrupted)?;
+    let slice = bytes
+        .get(offset..offset + 8)
+        .ok_or(KernelError::Corrupted)?;
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))
@@ -624,7 +637,8 @@ impl SquashContext {
                 if data_blocks > 1_000_000 {
                     return Err(KernelError::Corrupted);
                 }
-                let block_count = usize::try_from(data_blocks).map_err(|_| KernelError::Corrupted)?;
+                let block_count =
+                    usize::try_from(data_blocks).map_err(|_| KernelError::Corrupted)?;
                 let mut blocks = Vec::new();
                 blocks
                     .try_reserve_exact(block_count)
@@ -667,8 +681,7 @@ impl SquashContext {
                     return Err(KernelError::Corrupted);
                 }
                 let target_bytes = stream.read_vec(size as usize)?;
-                let target = String::from_utf8(target_bytes)
-                    .map_err(|_| KernelError::Corrupted)?;
+                let target = String::from_utf8(target_bytes).map_err(|_| KernelError::Corrupted)?;
                 (
                     S_IFLNK,
                     if nlink == 0 { 1 } else { nlink },
@@ -757,8 +770,7 @@ impl SquashContext {
                 }
                 let name_bytes = stream.read_vec(name_size)?;
                 remaining -= name_size as u64;
-                let name = String::from_utf8(name_bytes)
-                    .map_err(|_| KernelError::Corrupted)?;
+                let name = String::from_utf8(name_bytes).map_err(|_| KernelError::Corrupted)?;
                 let inode_number_i64 = i64::from(inode_base) + i64::from(delta);
                 if inode_number_i64 <= 0 || inode_number_i64 > i64::from(u32::MAX) {
                     return Err(KernelError::Corrupted);
@@ -829,8 +841,7 @@ impl SquashFs {
         if block_size == 0
             || !block_size.is_power_of_two()
             || (1u32 << block_log) != block_size
-            || block_size < 4096
-            || block_size > 1024 * 1024
+            || !(4096..=1024 * 1024).contains(&block_size)
         {
             return Err(KernelError::Corrupted);
         }

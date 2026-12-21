@@ -18,7 +18,9 @@ pub(crate) fn decompress_lz4(input: &[u8], max_out: usize) -> KernelResult<Vec<u
         if output.len() == output.capacity() {
             reserve = reserve.saturating_mul(2).max(64).min(max_out);
             let extra = reserve.saturating_sub(output.len());
-            output.try_reserve(extra).map_err(|_| KernelError::NoMemory)?;
+            output
+                .try_reserve(extra)
+                .map_err(|_| KernelError::NoMemory)?;
         }
         output.push(byte);
         Ok(())

@@ -36,7 +36,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use kernel_abi::Errno;
-use kernel_core::sync::SpinLock;
+use kernel_core::sync::{SpinLock, SpinLockGuard};
 use kernel_core::{KernelError, KernelResult};
 
 use crate::block::BlockDevice;
@@ -61,11 +61,37 @@ use inode::child_path;
 pub struct Ext4Fs {
     fs_id: u64,
     root: InodeRef,
-    state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
+    state: Arc<Ext4State>,
     block_size: u32,
     blocks: u64,
     inodes: u64,
     writable: bool,
+}
+
+/// Shared mounted ext4 state with last-reference writeback.
+///
+/// A mount point keeps only its root inode, so the shared state can outlive
+/// the temporary [`Ext4Fs`] driver value. Flushing dirty deferred blocks when
+/// the last inode reference drops makes unmount/remount persistent even when
+/// the filesystem was modified through cached inode handles.
+pub(super) struct Ext4State {
+    inner: SpinLock<Ext4Reader<Ext4Device>>,
+    writable: bool,
+}
+
+impl Ext4State {
+    pub(super) fn lock(&self) -> SpinLockGuard<'_, Ext4Reader<Ext4Device>> {
+        self.inner.lock()
+    }
+}
+
+impl Drop for Ext4State {
+    fn drop(&mut self) {
+        if self.writable {
+            let mut filesystem = self.inner.lock();
+            let _ = filesystem.device_mut().sync_now();
+        }
+    }
 }
 
 impl Ext4Fs {
@@ -104,7 +130,10 @@ impl Ext4Fs {
         let block_size = filesystem.block_size();
         let blocks = filesystem.superblock().blocks_count();
         let inodes = u64::from(filesystem.superblock().inodes_count);
-        let state = Arc::new(SpinLock::new(filesystem));
+        let state = Arc::new(Ext4State {
+            inner: SpinLock::new(filesystem),
+            writable,
+        });
         let context = inode::MountContext {
             state: Arc::clone(&state),
             inodes: inode_cache::new_cache(),

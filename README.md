@@ -18,10 +18,12 @@ re-emisión; procfs expone `/proc/<pid>/ns/{mnt,uts}` y readlink de
 `/proc/<pid>/exe` relativo al root lógico del proceso. `shared_writable` permite
 mapeos `MAP_SHARED` escribibles en tmpfs con writeback al inodo. `readdir_cached`
 comparte listados inmutables en ext4/tmpfs y `getdents` los empaqueta sin
-reconstruirlos en cada llamada. 370 tests de host. La ISO live aún usa el
-kernel de compatibilidad Arch enmascarado con `quiet` porque Kavrion no tiene
-todavía ISO9660, SquashFS ni dispositivos loop; el sistema instalado arranca con
-Kavrion sobre ext4 y la live Kavrion completa es el siguiente hito.
+reconstruirlos en cada llamada. Lectores ISO9660 (Rock Ridge/Joliet) y
+SquashFS (gzip/LZ4) y dispositivos loop (`/dev/loop-control`, `LOOP_SET_FD`,
+etc.) permiten al live montar su propio medio con el kernel Kavrion; ext4
+soporta ACL POSIX en xattrs, escritura diferida con volcado al soltar el último
+inodo y rutas rápidas de creación en directorios grandes. 401 tests de host.
+La ISO live y el sistema instalado arrancan ambos con Kavrion.
 
 | Página | Contenido |
 |---|---|
