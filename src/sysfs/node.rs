@@ -26,7 +26,7 @@ use kernel_core::{KernelError, KernelResult};
 use crate::vfs::{DirEntry, FileType, Inode, InodeRef, S_IFDIR};
 
 use super::attr::{ATTR_MODE, Attribute, LINK_MODE, ParentAttr, SubAttr, Subdir};
-use super::catalog::{Class, Device, DeviceKind};
+use super::catalog::{BlockType, Class, Device, DeviceKind};
 use super::uevent::{self, Uevent};
 
 /// Root inode number.
@@ -77,6 +77,14 @@ pub(super) const SYSTEM_CPU_INO: u64 = 34;
 pub(super) const CPU0_INO: u64 = 35;
 /// Base inode of the static CPU files (35 + index would collide, start at 40).
 const CPU_FILE_INO_BASE: u64 = 40;
+/// Inode of `/sys/block`.
+const BLOCK_DIR_INO: u64 = 36;
+/// First inode of the `/sys/block/<disk>` symlinks.
+const BLOCK_ALIAS_INO_BASE: u64 = 50000;
+/// First inode of the partition symlinks inside a block device directory.
+const BLOCK_PART_LINK_INO_BASE: u64 = 52000;
+/// Inode stride between block disks for their partition links.
+const BLOCK_PART_LINK_DISK_STRIDE: u64 = 64;
 /// Directory mode.
 pub(super) const DIR_MODE: u32 = S_IFDIR | 0o555;
 /// First inode of the nested input directories (`capabilities/`, `id/`).
@@ -132,6 +140,16 @@ enum Node {
     Dev,
     DevChar,
     DevBlock,
+    BlockDir,
+    BlockAlias {
+        slot: usize,
+        device: Device,
+    },
+    BlockPartLink {
+        disk_slot: usize,
+        part_slot: usize,
+        part: Device,
+    },
     DevLink {
         class: Class,
         slot: usize,
@@ -249,6 +267,15 @@ impl Node {
             Self::Dev => DEV_INO,
             Self::DevChar => DEV_CHAR_INO,
             Self::DevBlock => DEV_BLOCK_INO,
+            Self::BlockDir => BLOCK_DIR_INO,
+            Self::BlockAlias { slot, .. } => BLOCK_ALIAS_INO_BASE + *slot as u64,
+            Self::BlockPartLink {
+                disk_slot,
+                part_slot,
+                ..
+            } => BLOCK_PART_LINK_INO_BASE
+                + *disk_slot as u64 * BLOCK_PART_LINK_DISK_STRIDE
+                + *part_slot as u64,
             Self::DevLink { class, slot, .. } => dev_link_ino(*class, *slot),
             Self::ClassLink { class, slot, .. } => class_link_ino(*class, *slot),
             Self::Device { class, slot, .. } => device_ino(*class, *slot),
@@ -282,7 +309,10 @@ impl Node {
 
     fn mode(&self) -> Mode {
         match self {
-            Self::DevLink { .. } | Self::ClassLink { .. } => Mode::new(LINK_MODE),
+            Self::DevLink { .. }
+            | Self::ClassLink { .. }
+            | Self::BlockAlias { .. }
+            | Self::BlockPartLink { .. } => Mode::new(LINK_MODE),
             Self::Attr { attr, .. } => attr.mode(),
             Self::SubAttr { attr, .. } => attr.mode(),
             Self::ParentAttr { attr, .. } => attr.mode(),
@@ -294,7 +324,10 @@ impl Node {
 
     fn file_type(&self) -> FileType {
         match self {
-            Self::DevLink { .. } | Self::ClassLink { .. } => FileType::Symlink,
+            Self::DevLink { .. }
+            | Self::ClassLink { .. }
+            | Self::BlockAlias { .. }
+            | Self::BlockPartLink { .. } => FileType::Symlink,
             Self::Attr { attr, .. } => attr.file_type(),
             Self::SubAttr { attr, .. } => attr.file_type(),
             Self::ParentAttr { attr, .. } => attr.file_type(),
@@ -309,6 +342,8 @@ impl Node {
             Self::DevLink { class, device, .. } | Self::ClassLink { class, device, .. } => {
                 link_target(*class, device).len() as u64
             }
+            Self::BlockAlias { device, .. } => block_alias_target(device).len() as u64,
+            Self::BlockPartLink { part, .. } => block_part_target(part).len() as u64,
             Self::Attr {
                 class,
                 device,
@@ -334,6 +369,7 @@ impl Node {
         }
         let node = match self {
             Self::Root => match name {
+                "block" => Self::BlockDir,
                 "bus" => Self::Bus,
                 "class" => Self::Class,
                 "dev" => Self::Dev,
@@ -359,6 +395,10 @@ impl Node {
                 .map(|class| Self::DevicesVirtualClass(*class))
                 .ok_or(KernelError::NotFound)?,
             Self::ClassDir(class) => Self::lookup_class_link(*class, name)?,
+            Self::BlockDir => Self::lookup_block_alias(name)?,
+            Self::BlockAlias { .. } | Self::BlockPartLink { .. } => {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            }
             Self::DevicesVirtualClass(class) => {
                 if *class == Class::Input && name == "subsystem" {
                     Self::InputParentSubsystem
@@ -416,7 +456,15 @@ impl Node {
                 slot,
                 device,
             } => {
-                if *class == Class::Drm
+                if *class == Class::Block
+                    && let Some((part_slot, part)) = find_partition(device, name)
+                {
+                    Self::BlockPartLink {
+                        disk_slot: *slot,
+                        part_slot,
+                        part,
+                    }
+                } else if *class == Class::Drm
                     && matches!(&device.kind, DeviceKind::Drm { .. })
                     && name == "device"
                 {
@@ -510,6 +558,21 @@ impl Node {
         })
     }
 
+    fn lookup_block_alias(name: &str) -> KernelResult<Self> {
+        let devices = Class::Block.devices();
+        let Some((slot, device)) = devices
+            .iter()
+            .enumerate()
+            .find(|(_, device)| is_disk(device) && device.name == name)
+        else {
+            return Err(KernelError::NotFound);
+        };
+        Ok(Self::BlockAlias {
+            slot,
+            device: device.clone(),
+        })
+    }
+
     fn lookup_device(class: Class, name: &str) -> KernelResult<Self> {
         let devices = class.devices();
         let Some((slot, device)) = devices
@@ -553,6 +616,7 @@ impl Node {
         match self {
             Self::Root => {
                 push_dots(&mut entries, self.ino(), self.ino());
+                entries.push(entry("block", BLOCK_DIR_INO, FileType::Dir));
                 entries.push(entry("bus", BUS_INO, FileType::Dir));
                 entries.push(entry("class", CLASS_INO, FileType::Dir));
                 entries.push(entry("dev", DEV_INO, FileType::Dir));
@@ -674,7 +738,22 @@ impl Node {
                 push_dots(&mut entries, self.ino(), DEV_INO);
                 push_dev_links(&mut entries, &[Class::Block]);
             }
-            Self::DevLink { .. } | Self::ClassLink { .. } => {
+            Self::BlockDir => {
+                push_dots(&mut entries, self.ino(), ROOT_INO);
+                for (slot, device) in Class::Block.devices().iter().enumerate() {
+                    if is_disk(device) {
+                        entries.push(entry(
+                            &device.name,
+                            BLOCK_ALIAS_INO_BASE + slot as u64,
+                            FileType::Symlink,
+                        ));
+                    }
+                }
+            }
+            Self::DevLink { .. }
+            | Self::ClassLink { .. }
+            | Self::BlockAlias { .. }
+            | Self::BlockPartLink { .. } => {
                 return Err(KernelError::Abi(Errno::ENOTDIR));
             }
             Self::Device {
@@ -700,6 +779,19 @@ impl Node {
                 }
                 if *class == Class::Drm && matches!(&device.kind, DeviceKind::Drm { .. }) {
                     entries.push(entry("device", drm_parent_ino(*slot), FileType::Dir));
+                }
+                if *class == Class::Block && is_disk(device) {
+                    for (part_slot, part) in Class::Block.devices().iter().enumerate() {
+                        if partition_parent(&part.name).as_deref() == Some(device.name.as_str()) {
+                            entries.push(entry(
+                                &part.name,
+                                BLOCK_PART_LINK_INO_BASE
+                                    + *slot as u64 * BLOCK_PART_LINK_DISK_STRIDE
+                                    + part_slot as u64,
+                                FileType::Symlink,
+                            ));
+                        }
+                    }
                 }
             }
             Self::Subdir {
@@ -740,6 +832,16 @@ impl Node {
             Self::DevLink { class, device, .. } | Self::ClassLink { class, device, .. } => Ok(
                 copy_out(link_target(*class, device).as_bytes(), offset, buffer),
             ),
+            Self::BlockAlias { device, .. } => Ok(copy_out(
+                block_alias_target(device).as_bytes(),
+                offset,
+                buffer,
+            )),
+            Self::BlockPartLink { part, .. } => Ok(copy_out(
+                block_part_target(part).as_bytes(),
+                offset,
+                buffer,
+            )),
             Self::Attr {
                 class,
                 device,
@@ -762,6 +864,50 @@ impl Node {
             _ => Err(KernelError::Abi(Errno::EISDIR)),
         }
     }
+}
+
+fn is_disk(device: &Device) -> bool {
+    matches!(
+        device.kind,
+        DeviceKind::Block {
+            devtype: BlockType::Disk,
+            ..
+        }
+    )
+}
+
+fn partition_parent(name: &str) -> Option<String> {
+    let digits = name.trim_end_matches(|character: char| character.is_ascii_digit());
+    if digits.len() == name.len() {
+        return None;
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let base = digits.strip_suffix('p').unwrap_or(digits);
+    if base.is_empty() {
+        return None;
+    }
+    Some(String::from(base))
+}
+
+fn find_partition(disk: &Device, name: &str) -> Option<(usize, Device)> {
+    if !is_disk(disk) {
+        return None;
+    }
+    let devices = Class::Block.devices();
+    devices.iter().enumerate().find_map(|(slot, part)| {
+        (partition_parent(&part.name).as_deref() == Some(disk.name.as_str()) && part.name == name)
+            .then(|| (slot, part.clone()))
+    })
+}
+
+fn block_alias_target(device: &Device) -> String {
+    format!("../devices/virtual/block/{}", device.name)
+}
+
+fn block_part_target(part: &Device) -> String {
+    format!("../{}", part.name)
 }
 
 /// Synthetic parent input device shared by the evdev nodes.

@@ -100,6 +100,26 @@ impl Ext4Inode {
             self.slot.update(&updated);
         }
     }
+
+    /// Prime the directory cache so a child name can be tested without a
+    /// linear `ext4-ro` directory scan.
+    ///
+    /// Returns `Some(true)` for a cached absence, `Some(false)` when the
+    /// cached listing contains the name, and `None` when the directory is too
+    /// large to cache (callers then use the normal duplicate-checking path).
+    fn cached_child_state(&self, name: &str) -> KernelResult<Option<bool>> {
+        match self.ctx.dirs.lookup(self.ino, name) {
+            Some(DirLookup::Absent) => return Ok(Some(true)),
+            Some(DirLookup::Hit(_)) | Some(DirLookup::Pending { .. }) => return Ok(Some(false)),
+            None => {}
+        }
+        let _ = self.readdir_cached()?;
+        match self.ctx.dirs.lookup(self.ino, name) {
+            Some(DirLookup::Absent) => Ok(Some(true)),
+            Some(DirLookup::Hit(_)) | Some(DirLookup::Pending { .. }) => Ok(Some(false)),
+            None => Ok(None),
+        }
+    }
 }
 
 impl Drop for Ext4Inode {
@@ -175,7 +195,7 @@ impl Inode for Ext4Inode {
 
     fn sync(&self) -> KernelResult<()> {
         let mut filesystem = self.ctx.state.lock();
-        filesystem.flush().map_err(map_error)
+        filesystem.device_mut().sync_cache().map_err(map_error)
     }
 
     fn statfs(&self) -> KernelResult<StatFs> {
@@ -323,35 +343,53 @@ impl Inode for Ext4Inode {
 
     fn create(&self, name: &str, mode: Mode) -> KernelResult<InodeRef> {
         self.require_writable()?;
+        let _ = self.cached_child_state(name)?;
         let path = child_path(&self.path, name);
         let options = create_options(mode);
         let mut filesystem = self.ctx.state.lock();
-        let inode = filesystem
-            .create_file_at(self.ino, name, &options)
-            .map_err(map_write_error)?;
+        let inode = match self.ctx.dirs.lookup(self.ino, name) {
+            Some(DirLookup::Absent) => filesystem
+                .create_file_at_assuming_absent(self.ino, name, &options)
+                .map_err(map_write_error)?,
+            Some(DirLookup::Hit(_)) | Some(DirLookup::Pending { .. }) => {
+                return Err(KernelError::AlreadyExists);
+            }
+            None => filesystem
+                .create_file_at(self.ino, name, &options)
+                .map_err(map_write_error)?,
+        };
         self.refresh_slot_from_disk(&mut filesystem);
-        drop(filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
         self.ctx
             .dirs
             .insert_entry(self.ino, name, Arc::clone(&slot));
+        drop(filesystem);
         Ok(self.child_slot(path, slot))
     }
 
     fn mkdir(&self, name: &str, mode: Mode) -> KernelResult<InodeRef> {
         self.require_writable()?;
+        let _ = self.cached_child_state(name)?;
         let path = child_path(&self.path, name);
         let options = create_options(mode);
         let mut filesystem = self.ctx.state.lock();
-        let inode = filesystem
-            .mkdir_at(self.ino, name, &options)
-            .map_err(map_write_error)?;
+        let inode = match self.ctx.dirs.lookup(self.ino, name) {
+            Some(DirLookup::Absent) => filesystem
+                .mkdir_at_assuming_absent(self.ino, name, &options)
+                .map_err(map_write_error)?,
+            Some(DirLookup::Hit(_)) | Some(DirLookup::Pending { .. }) => {
+                return Err(KernelError::AlreadyExists);
+            }
+            None => filesystem
+                .mkdir_at(self.ino, name, &options)
+                .map_err(map_write_error)?,
+        };
         self.refresh_slot_from_disk(&mut filesystem);
-        drop(filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
         self.ctx
             .dirs
             .insert_entry(self.ino, name, Arc::clone(&slot));
+        drop(filesystem);
         Ok(self.child_slot(path, slot))
     }
 
@@ -371,8 +409,8 @@ impl Inode for Ext4Inode {
             inode_cache::remove(&self.ctx.inodes, victim.ino, None);
         }
         self.refresh_slot_from_disk(&mut filesystem);
-        drop(filesystem);
         self.ctx.dirs.remove_entry(self.ino, name);
+        drop(filesystem);
         self.modified();
         Ok(())
     }
@@ -387,26 +425,35 @@ impl Inode for Ext4Inode {
             .map_err(map_write_error)?;
         inode_cache::remove(&self.ctx.inodes, victim.ino, None);
         self.refresh_slot_from_disk(&mut filesystem);
-        drop(filesystem);
         self.ctx.dirs.remove_entry(self.ino, name);
+        drop(filesystem);
         self.modified();
         Ok(())
     }
 
     fn symlink(&self, name: &str, target: &str) -> KernelResult<InodeRef> {
         self.require_writable()?;
+        let _ = self.cached_child_state(name)?;
         let path = child_path(&self.path, name);
         let options = create_options(Mode::new(0o777));
         let mut filesystem = self.ctx.state.lock();
-        let inode = filesystem
-            .symlink_at(self.ino, name, target, &options)
-            .map_err(map_write_error)?;
+        let inode = match self.ctx.dirs.lookup(self.ino, name) {
+            Some(DirLookup::Absent) => filesystem
+                .symlink_at_assuming_absent(self.ino, name, target, &options)
+                .map_err(map_write_error)?,
+            Some(DirLookup::Hit(_)) | Some(DirLookup::Pending { .. }) => {
+                return Err(KernelError::AlreadyExists);
+            }
+            None => filesystem
+                .symlink_at(self.ino, name, target, &options)
+                .map_err(map_write_error)?,
+        };
         self.refresh_slot_from_disk(&mut filesystem);
-        drop(filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
         self.ctx
             .dirs
             .insert_entry(self.ino, name, Arc::clone(&slot));
+        drop(filesystem);
         Ok(self.child_slot(path, slot))
     }
 
@@ -417,18 +464,27 @@ impl Inode for Ext4Inode {
         }
         let target_ino =
             u32::try_from(target.ino().get()).map_err(|_| KernelError::InvalidArgument)?;
+        let _ = self.cached_child_state(name)?;
         let time = now_seconds();
         let mut filesystem = self.ctx.state.lock();
-        let updated = filesystem
-            .hardlink_at(target_ino, self.ino, name, time)
-            .map_err(map_write_error)?;
+        let updated = match self.ctx.dirs.lookup(self.ino, name) {
+            Some(DirLookup::Absent) => filesystem
+                .hardlink_at_assuming_absent(target_ino, self.ino, name, time)
+                .map_err(map_write_error)?,
+            Some(DirLookup::Hit(_)) | Some(DirLookup::Pending { .. }) => {
+                return Err(KernelError::AlreadyExists);
+            }
+            None => filesystem
+                .hardlink_at(target_ino, self.ino, name, time)
+                .map_err(map_write_error)?,
+        };
         // Refresh the shared slot of the target inode so every live handle
         // observes the incremented link count.
         let _ = inode_cache::acquire(&self.ctx.inodes, &updated);
         self.refresh_slot_from_disk(&mut filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &updated);
-        drop(filesystem);
         self.ctx.dirs.insert_entry(self.ino, name, slot);
+        drop(filesystem);
         self.modified();
         Ok(())
     }
@@ -447,11 +503,11 @@ impl Inode for Ext4Inode {
             .map_err(map_write_error)?;
         let _ = inode_cache::acquire(&self.ctx.inodes, &updated);
         self.refresh_slot_from_disk(&mut filesystem);
-        drop(filesystem);
         // A rename changes two names in one or two directories; drop both
         // listings so lazy lookups rebuild them consistently.
         self.ctx.dirs.invalidate(self.ino);
         self.ctx.dirs.invalidate(new_parent_ino);
+        drop(filesystem);
         self.modified();
         Ok(())
     }
@@ -523,18 +579,27 @@ impl Inode for Ext4Inode {
         } else {
             0
         };
+        let _ = self.cached_child_state(name)?;
         let path = child_path(&self.path, name);
         let options = create_options(mode);
         let mut filesystem = self.ctx.state.lock();
-        let inode = filesystem
-            .mknod_at(self.ino, name, kind, device, &options)
-            .map_err(map_write_error)?;
+        let inode = match self.ctx.dirs.lookup(self.ino, name) {
+            Some(DirLookup::Absent) => filesystem
+                .mknod_at_assuming_absent(self.ino, name, kind, device, &options)
+                .map_err(map_write_error)?,
+            Some(DirLookup::Hit(_)) | Some(DirLookup::Pending { .. }) => {
+                return Err(KernelError::AlreadyExists);
+            }
+            None => filesystem
+                .mknod_at(self.ino, name, kind, device, &options)
+                .map_err(map_write_error)?,
+        };
         self.refresh_slot_from_disk(&mut filesystem);
-        drop(filesystem);
         let slot = inode_cache::acquire(&self.ctx.inodes, &inode);
         self.ctx
             .dirs
             .insert_entry(self.ino, name, Arc::clone(&slot));
+        drop(filesystem);
         Ok(self.child_slot(path, slot))
     }
 

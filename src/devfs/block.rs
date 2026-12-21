@@ -232,6 +232,10 @@ impl Inode for BlockInode {
         FileType::BlockDevice
     }
 
+    fn block_device(&self) -> Option<Arc<dyn BlockDevice>> {
+        Some(Arc::clone(&self.device))
+    }
+
     fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         if buffer.is_empty() {
             return Ok(0);

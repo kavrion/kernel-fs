@@ -37,12 +37,14 @@ pub mod devfs;
 pub mod devpts;
 pub mod ext4;
 pub mod ext4_fs;
+pub mod iso9660;
 pub mod mount;
 pub mod ninep;
 pub mod overlay;
 pub mod partition;
 pub mod path;
 pub mod procfs;
+pub mod squashfs;
 pub mod sysfs;
 pub mod tmpfs;
 pub mod vfat;
@@ -57,6 +59,7 @@ pub use devfs::DevFs;
 pub use devpts::DevPtsFs;
 pub use ext4::Ext4;
 pub use ext4_fs::{Ext4Device, Ext4Fs};
+pub use iso9660::Iso9660Fs;
 pub use mount::{
     DetachedMountTree, MountAttrUpdate, MountFlags, MountNamespace, MountNamespaceRegistry,
     MountPoint, MountPropagation, OpenTree, apply_mount_attr_update, flags_from_mount_attrs,
@@ -66,6 +69,7 @@ pub use ninep::{NinePChannel, NinePFs, NinePInode, Qid};
 pub use overlay::{OverlayConfig, OverlayFs};
 pub use partition::{Partition, PartitionKind, read_partitions, read_partitions_with_capacity};
 pub use procfs::ProcFs;
+pub use squashfs::SquashFs;
 pub use sysfs::SysFs;
 pub use tmpfs::{Tmpfs, TmpfsMountOptions, parse_mount_options};
 pub use vfat::VFatFs;

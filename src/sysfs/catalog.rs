@@ -511,9 +511,24 @@ pub(super) fn block_type(name: &str, names: &[String]) -> BlockType {
     BlockType::Disk
 }
 
-/// Merge the lab inventory with the live registry snapshot.
+/// Return the live registry snapshot when devices exist, or the lab fixture
+/// when the registry is empty (host tests and very early boot).
 fn block_devices() -> Vec<Device> {
-    merge_block_devices(registered_blocks())
+    let live = registered_blocks();
+    if live.is_empty() {
+        return merge_block_devices(live);
+    }
+    live.into_iter()
+        .map(|block| Device {
+            name: block.name,
+            kind: DeviceKind::Block {
+                major: block.major,
+                minor: block.minor,
+                devtype: block.devtype,
+                size_sectors: block.size_sectors,
+            },
+        })
+        .collect()
 }
 
 /// Merge pure function behind [`block_devices`], testable without the global

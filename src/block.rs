@@ -61,6 +61,14 @@ pub trait BlockDevice: Send + Sync {
     fn flush(&self) -> KernelResult<()> {
         Ok(())
     }
+
+    /// Handle a device-specific ioctl with the raw userspace argument.
+    ///
+    /// The kernel validates and copies the argument; filesystem drivers never
+    /// see raw pointers. Devices without ioctls return `ENOTTY`.
+    fn ioctl(&self, _request: u32, _arg: u64) -> KernelResult<i64> {
+        Err(KernelError::Abi(Errno::ENOTTY))
+    }
 }
 
 /// View of one partition as its own [`BlockDevice`].
@@ -190,21 +198,42 @@ pub(crate) fn read_sectors(
     }
 
     let mut scratch = vec![0u8; block_size as usize];
-    let mut copied = 0;
+    let mut copied = 0usize;
     let mut lba = first_lba;
-    while lba < end {
+    let mut remaining_sectors = (end - first_lba) as usize;
+    // Leading unaligned sectors: fill the first device block once.
+    let slot = (lba % sectors_per_block) as usize;
+    if slot != 0 && remaining_sectors > 0 {
         let block = lba / sectors_per_block;
-        let slot = (lba % sectors_per_block) as usize;
         device.read_blocks(block, &mut scratch)?;
         let available = sectors_per_block as usize - slot;
-        let remaining = (end - lba) as usize;
-        let count = core::cmp::min(available, remaining);
+        let count = core::cmp::min(available, remaining_sectors);
         let bytes = count * SECTOR_SIZE as usize;
         let source = slot * SECTOR_SIZE as usize;
         out[copied..copied + bytes].copy_from_slice(&scratch[source..source + bytes]);
         copied += bytes;
         lba += count as u64;
+        remaining_sectors -= count;
     }
+    // Coalesce every full aligned device block into one device request.
+    let full_blocks = remaining_sectors / sectors_per_block as usize;
+    if full_blocks > 0 {
+        let bytes = full_blocks * block_size as usize;
+        let block = lba / sectors_per_block;
+        device.read_blocks(block, &mut out[copied..copied + bytes])?;
+        copied += bytes;
+        lba += (full_blocks * sectors_per_block as usize) as u64;
+        remaining_sectors -= full_blocks * sectors_per_block as usize;
+    }
+    // Trailing partial device block.
+    if remaining_sectors > 0 {
+        let block = lba / sectors_per_block;
+        device.read_blocks(block, &mut scratch)?;
+        let bytes = remaining_sectors * SECTOR_SIZE as usize;
+        out[copied..copied + bytes].copy_from_slice(&scratch[..bytes]);
+        copied += bytes;
+    }
+    debug_assert_eq!(copied, out.len());
     Ok(())
 }
 

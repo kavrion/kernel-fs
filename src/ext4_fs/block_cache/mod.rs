@@ -475,6 +475,11 @@ impl BlockCache {
         Ok(())
     }
 
+    /// Number of cache blocks with pending writeback.
+    pub(crate) fn dirty_count(&self) -> usize {
+        self.dirty.len()
+    }
+
     /// Whether any dirty entry overlaps `[byte_offset, byte_offset + len)`.
     pub(crate) fn has_dirty_in_range(&self, byte_offset: u64, len: usize) -> bool {
         if len == 0 || self.dirty.is_empty() {

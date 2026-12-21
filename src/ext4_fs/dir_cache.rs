@@ -22,7 +22,12 @@ use crate::vfs::DirEntry;
 use super::inode_cache::InodeSlot;
 
 /// Default number of cached directory entries (name -> inode slot).
-pub(crate) const DEFAULT_DIR_CACHE_ENTRIES: usize = 16_384;
+///
+/// Large enough for package-extraction workloads (tens of thousands of
+/// entries) so the active parent directory stays cached while files are
+/// created; with a smaller budget every create evicted the directory and the
+/// next lookup rescanned it from disk.
+pub(crate) const DEFAULT_DIR_CACHE_ENTRIES: usize = 65_536;
 
 /// Map of child name to shared inode slot for one directory (tests and
 /// complete ready listings).
@@ -251,16 +256,34 @@ impl DirCache {
     pub(crate) fn insert_entry(&self, dir_ino: u32, name: &str, slot: Arc<InodeSlot>) {
         let mut state = self.state.lock();
         let max = state.max_entries;
-        let total = state.total;
         let Some(existing) = state.dirs.get(&dir_ino) else {
             return;
         };
         let replacing = existing.entries.contains_key(name);
-        if !replacing && total >= max {
-            if let Some(removed) = state.dirs.remove(&dir_ino) {
-                state.total = state.total.saturating_sub(removed.entries.len());
+        if !replacing && state.total >= max {
+            // Evict least-recently-used *other* directories instead of
+            // dropping the directory currently being populated. Dropping it
+            // forced every following create to rescan the whole directory.
+            while state.total >= max {
+                let victim = state
+                    .dirs
+                    .iter()
+                    .filter(|(ino, _)| **ino != dir_ino)
+                    .min_by_key(|(ino, candidate)| (candidate.tick, **ino))
+                    .map(|(ino, _)| *ino);
+                let Some(victim) = victim else {
+                    break;
+                };
+                if let Some(removed) = state.dirs.remove(&victim) {
+                    state.total = state.total.saturating_sub(removed.entries.len());
+                }
             }
-            return;
+            if state.total >= max {
+                if let Some(removed) = state.dirs.remove(&dir_ino) {
+                    state.total = state.total.saturating_sub(removed.entries.len());
+                }
+                return;
+            }
         }
         let tick = state.tick.wrapping_add(1);
         state.tick = tick;

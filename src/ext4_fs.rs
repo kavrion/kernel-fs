@@ -77,9 +77,26 @@ impl Ext4Fs {
     /// support is inherited from the block device and never changes after
     /// mount.
     pub fn new(device: Arc<dyn BlockDevice>) -> KernelResult<Self> {
+        Self::new_with_device(device, false)
+    }
+
+    /// Mount with deferred internal metadata barriers for the kernel VFS.
+    ///
+    /// Coherency within the mount is preserved by the block cache; explicit
+    /// `sync`/`fsync` flushes every dirty block and the device cache.
+    pub fn new_deferred(device: Arc<dyn BlockDevice>) -> KernelResult<Self> {
+        Self::new_with_device(device, true)
+    }
+
+    fn new_with_device(device: Arc<dyn BlockDevice>, defer_barriers: bool) -> KernelResult<Self> {
         let writable = device.is_writable();
         let fs_id = next_fs_id();
-        let mut filesystem = Ext4Reader::mount(Ext4Device::new(device)).map_err(map_error)?;
+        let ext4_device = if defer_barriers {
+            Ext4Device::new_deferred(device)
+        } else {
+            Ext4Device::new(device)
+        };
+        let mut filesystem = Ext4Reader::mount(ext4_device).map_err(map_error)?;
         let root_inode = filesystem.inode(EXT4_ROOT_INO).map_err(map_error)?;
         if !root_inode.is_dir() {
             return Err(KernelError::Corrupted);
@@ -166,7 +183,8 @@ impl FileSystem for Ext4Fs {
     }
 
     fn sync(&self) -> KernelResult<()> {
-        self.state.lock().flush().map_err(map_error)
+        let mut filesystem = self.state.lock();
+        filesystem.device_mut().sync_now().map_err(map_error)
     }
 }
 

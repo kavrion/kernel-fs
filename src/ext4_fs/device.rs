@@ -33,14 +33,60 @@ const BUFFERED_WRITE_LIMIT: usize = LARGE_READ_BYPASS_BYTES;
 pub struct Ext4Device {
     inner: Arc<dyn BlockDevice>,
     cache: BlockCache,
+    defer_barriers: bool,
 }
+
+/// Dirty cache entries at which a deferred device still flushes to bound the
+/// amount of unwritten metadata kept in memory.
+const DEFERRED_FLUSH_THRESHOLD: usize = 384;
 
 impl Ext4Device {
     pub fn new(inner: Arc<dyn BlockDevice>) -> Self {
         Self {
             inner,
             cache: BlockCache::new(),
+            defer_barriers: false,
         }
+    }
+
+    /// Build an adapter whose internal ext4 mutation barriers are deferred
+    /// until the cache fills or an explicit filesystem sync. Used by the
+    /// mounted kernel VFS, where thousands of small tar writes would otherwise
+    /// turn every write into a writeback of the same metadata blocks.
+    pub fn new_deferred(inner: Arc<dyn BlockDevice>) -> Self {
+        Self {
+            inner,
+            cache: BlockCache::new(),
+            defer_barriers: true,
+        }
+    }
+
+    /// Flush the underlying block device after cache writeback has committed.
+    ///
+    /// The internal ext4 mutation barriers write dirty metadata blocks through
+    /// the block cache but defer the expensive device FLUSH command until an
+    /// explicit `fsync`/`sync` or filesystem sync. Block-cache eviction and
+    /// direct-read bypasses still write through to the device, so data stays
+    /// coherent within the mount without issuing a device flush per syscall.
+    pub fn sync_device(&mut self) -> Result<(), Ext4Error> {
+        self.inner.flush().map_err(map_device_error)
+    }
+
+    /// Write back dirty metadata blocks without issuing a device FLUSH.
+    ///
+    /// Used by per-file `fsync`/`sync_all`; the expensive virtio-blk FLUSH is
+    /// issued by filesystem-level `sync` and unmount teardown instead.
+    pub fn sync_cache(&mut self) -> Result<(), Ext4Error> {
+        let block_size = self.inner.block_size();
+        self.cache
+            .flush_dirty(&self.inner, block_size)
+            .map_err(map_device_error)
+    }
+
+    /// Flush every dirty metadata block and the underlying device write cache.
+    pub fn sync_now(&mut self) -> Result<(), Ext4Error> {
+        self.sync_cache()?;
+        self.inner.flush().map_err(map_device_error)
     }
 
     #[cfg(test)]
@@ -52,6 +98,7 @@ impl Ext4Device {
         Self {
             inner,
             cache: BlockCache::with_tuning(capacity, prefetch),
+            defer_barriers: false,
         }
     }
 }
@@ -122,10 +169,12 @@ impl WritableBlockDevice for Ext4Device {
     }
 
     fn barrier(&mut self) -> Result<(), Ext4Error> {
+        if self.defer_barriers && self.cache.dirty_count() < DEFERRED_FLUSH_THRESHOLD {
+            return Ok(());
+        }
         let block_size = self.inner.block_size();
         self.cache
             .flush_dirty(&self.inner, block_size)
-            .map_err(map_device_error)?;
-        self.inner.flush().map_err(map_device_error)
+            .map_err(map_device_error)
     }
 }

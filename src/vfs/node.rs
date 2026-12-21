@@ -196,6 +196,11 @@ pub trait Inode: Send + Sync {
         None
     }
 
+    /// Block device backing this node, if any (devtmpfs block nodes).
+    fn block_device(&self) -> Option<alloc::sync::Arc<dyn crate::block::BlockDevice>> {
+        None
+    }
+
     /// Stable filesystem instance identifier, independent of [`Self::cache_id`].
     ///
     /// Used to reject hard links and renames across mounts. Drivers that do
