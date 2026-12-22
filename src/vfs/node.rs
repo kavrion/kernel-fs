@@ -141,6 +141,14 @@ pub trait Inode: Send + Sync {
     fn mode(&self) -> Mode;
     fn size(&self) -> u64;
 
+    /// Allocated size in 512-byte blocks reported by `stat`.
+    ///
+    /// Drivers that track real block allocation override this; the default
+    /// derives an approximate value from the logical size.
+    fn blocks(&self) -> u64 {
+        self.size().saturating_add(511) / 512
+    }
+
     fn file_type(&self) -> FileType {
         FileType::from_mode(self.mode())
     }
@@ -185,6 +193,11 @@ pub trait Inode: Send + Sync {
     /// [`crate::char::CharDevice::open`] so a driver can keep per-file state
     /// and serve `ioctl`, `poll` and device `mmap` from the descriptor.
     fn char_device(&self) -> Option<alloc::sync::Arc<dyn crate::char::CharDevice>> {
+        None
+    }
+
+    /// Block device backing this node, if any (devtmpfs block nodes).
+    fn block_device(&self) -> Option<alloc::sync::Arc<dyn crate::block::BlockDevice>> {
         None
     }
 
@@ -258,6 +271,15 @@ pub trait Inode: Send + Sync {
 
     fn readdir(&self) -> KernelResult<Vec<DirEntry>> {
         Err(KernelError::NotSupported)
+    }
+
+    /// Return a shared, immutable snapshot of this directory's entries.
+    ///
+    /// Filesystems with writable directory state cache the listing and return
+    /// the same `Arc` until a mutation invalidates it. The default wraps
+    /// [`Self::readdir`] so drivers without cache support keep working.
+    fn readdir_cached(&self) -> KernelResult<Arc<Vec<DirEntry>>> {
+        Ok(Arc::new(self.readdir()?))
     }
 
     fn create(&self, _name: &str, _mode: Mode) -> KernelResult<InodeRef> {
@@ -414,6 +436,19 @@ pub trait Inode: Send + Sync {
             self.truncate(end)?;
         }
         Ok(())
+    }
+
+    /// Flush this inode's filesystem data to stable storage.
+    ///
+    /// `fsync(2)`/`fdatasync(2)` and `sync(2)` call this. Filesystems with a
+    /// write cache override it; in-memory drivers keep the default no-op.
+    fn sync(&self) -> KernelResult<()> {
+        Ok(())
+    }
+
+    /// Report live filesystem usage counters for the mount owning this inode.
+    fn statfs(&self) -> KernelResult<super::file::StatFs> {
+        Err(KernelError::NotSupported)
     }
 
     /// Read the extended attribute `name`.

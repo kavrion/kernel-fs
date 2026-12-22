@@ -17,7 +17,7 @@ use crate::vfs::{
     S_IFSOCK, notify_modified,
 };
 
-use super::node::{NodeData, TmpInode};
+use super::node::{NodeData, TmpFile, TmpInode, now_timespec};
 use super::{TMPFS_MAX_FILE_SIZE, TMPFS_XATTR_BUDGET};
 
 /// Validate an extended-attribute name.
@@ -46,21 +46,10 @@ fn decode_dev(dev: u64) -> (u32, u32) {
     (major as u32, minor as u32)
 }
 
-/// Deterministic xorshift fill for `/dev/random` and `/dev/urandom` nodes
-/// created in tmpfs namespaces (same non-blocking software fallback used by
-/// devtmpfs fixed nodes).
+/// Fill bytes from the kernel CSPRNG for `/dev/random` and `/dev/urandom`
+/// nodes created in tmpfs namespaces.
 fn fill_pseudo_random(buf: &mut [u8]) {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-    let mut state = STATE.load(Ordering::Relaxed);
-    for chunk in buf.chunks_mut(8) {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let bytes = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
-    STATE.store(state, Ordering::Relaxed);
+    kernel_core::rand::fill_bytes_insecure(buf);
 }
 
 fn device_read(mode: u32, dev: u64, buf: &mut [u8]) -> KernelResult<usize> {
@@ -103,7 +92,7 @@ impl Inode for TmpInode {
 
     fn size(&self) -> u64 {
         match &*self.data.lock() {
-            NodeData::File(bytes) => bytes.len() as u64,
+            NodeData::File(file) => file.len() as u64,
             NodeData::Dir(_) | NodeData::Fifo | NodeData::Socket | NodeData::Device(_) => 0,
             NodeData::Symlink(target) => target.len() as u64,
         }
@@ -160,21 +149,12 @@ impl Inode for TmpInode {
     }
 
     fn readdir(&self) -> KernelResult<Vec<DirEntry>> {
-        let data = self.data.lock();
-        let NodeData::Dir(children) = &*data else {
-            return Err(KernelError::Abi(Errno::ENOTDIR));
-        };
-        let mut entries = Vec::with_capacity(children.len() + 2);
-        entries.push(DirEntry::new(String::from("."), self.ino, FileType::Dir));
-        entries.push(DirEntry::new(
-            String::from(".."),
-            Ino::new(self.parent.load(Ordering::Relaxed)),
-            FileType::Dir,
-        ));
-        for (name, node) in children {
-            entries.push(DirEntry::new(name.clone(), node.ino(), node.file_type()));
-        }
-        Ok(entries)
+        let entries = self.readdir_snapshot()?;
+        Ok(entries.as_ref().clone())
+    }
+
+    fn readdir_cached(&self) -> KernelResult<Arc<Vec<DirEntry>>> {
+        self.readdir_snapshot()
     }
 
     fn create(&self, name: &str, mode: Mode) -> KernelResult<InodeRef> {
@@ -186,9 +166,11 @@ impl Inode for TmpInode {
         if children.contains_key(name) {
             return Err(KernelError::AlreadyExists);
         }
-        let child = self.make_child(FileType::File, mode.get(), NodeData::File(Vec::new()))?;
+        let child = self.make_child(FileType::File, mode.get(), NodeData::File(TmpFile::new()))?;
         let inode: InodeRef = child.clone();
         children.insert(String::from(name), inode);
+        drop(data);
+        self.touch_modified();
         Ok(child)
     }
 
@@ -205,6 +187,8 @@ impl Inode for TmpInode {
             self.make_child(FileType::Dir, mode.get(), NodeData::Dir(Default::default()))?;
         let inode: InodeRef = child.clone();
         children.insert(String::from(name), inode);
+        drop(data);
+        self.touch_modified();
         Ok(child)
     }
 
@@ -213,7 +197,7 @@ impl Inode for TmpInode {
         // The type selects the payload; permissions are kept alongside the
         // type bits already carried by `mode`.
         let (kind, data) = match mode.get() & S_IFMT {
-            S_IFREG => (FileType::File, NodeData::File(Vec::new())),
+            S_IFREG => (FileType::File, NodeData::File(TmpFile::new())),
             S_IFIFO => (FileType::Fifo, NodeData::Fifo),
             S_IFSOCK => (FileType::Socket, NodeData::Socket),
             S_IFCHR => (FileType::CharDevice, NodeData::Device(dev)),
@@ -230,6 +214,8 @@ impl Inode for TmpInode {
         let child = self.make_child(kind, mode.get(), data)?;
         let inode: InodeRef = child.clone();
         children.insert(String::from(name), inode);
+        drop(data_lock);
+        self.touch_modified();
         Ok(child)
     }
 
@@ -251,6 +237,7 @@ impl Inode for TmpInode {
         };
         let child_id = node.cache_id().unwrap_or((0, 0));
         node.drop_link()?;
+        self.touch_modified();
         notify_modified(child_id);
         Ok(())
     }
@@ -274,6 +261,7 @@ impl Inode for TmpInode {
             (id, removed)
         };
         drop(removed);
+        self.touch_modified();
         notify_modified(child_id);
         Ok(())
     }
@@ -283,9 +271,9 @@ impl Inode for TmpInode {
             return device_read(self.mode().get(), dev, buf);
         }
         let data = self.data.lock();
-        let bytes = match &*data {
-            NodeData::File(bytes) => bytes.as_slice(),
-            NodeData::Symlink(target) => target.as_bytes(),
+        let (bytes, len) = match &*data {
+            NodeData::File(file) => (file.bytes(), file.len()),
+            NodeData::Symlink(target) => (target.as_bytes(), target.len()),
             NodeData::Dir(_) => return Err(KernelError::Abi(Errno::EISDIR)),
             // A FIFO is only read through the descriptor layer, which keeps
             // the Pipe shared between opens of the same inode.
@@ -293,12 +281,22 @@ impl Inode for TmpInode {
             NodeData::Socket => return Err(KernelError::Abi(Errno::ENXIO)),
             NodeData::Device(_) => return Err(KernelError::Abi(Errno::ENXIO)),
         };
-        if offset >= bytes.len() as u64 {
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        if offset >= len {
             return Ok(0);
         }
-        let start = offset as usize;
-        let count = core::cmp::min(buf.len(), bytes.len() - start);
-        buf[..count].copy_from_slice(&bytes[start..start + count]);
+        let count = core::cmp::min(buf.len(), len - offset);
+        let stored = if offset < bytes.len() {
+            core::cmp::min(count, bytes.len() - offset)
+        } else {
+            0
+        };
+        if stored > 0 {
+            buf[..stored].copy_from_slice(&bytes[offset..offset + stored]);
+        }
+        if stored < count {
+            buf[stored..count].fill(0);
+        }
         Ok(count)
     }
 
@@ -309,7 +307,7 @@ impl Inode for TmpInode {
         {
             let mut node = self.data.lock();
             match &mut *node {
-                NodeData::File(bytes) => {
+                NodeData::File(file) => {
                     let end = offset
                         .checked_add(data.len() as u64)
                         .ok_or(KernelError::InvalidArgument)?;
@@ -320,16 +318,19 @@ impl Inode for TmpInode {
                         usize::try_from(end).map_err(|_| KernelError::Abi(Errno::EFBIG))?;
                     let start =
                         usize::try_from(offset).map_err(|_| KernelError::Abi(Errno::EFBIG))?;
-                    let old_len = bytes.len();
-                    if end_len > old_len {
-                        let growth = (end_len - old_len) as u64;
+                    let old_len = file.len();
+                    let growth = end_len.saturating_sub(old_len) as u64;
+                    if growth > 0 {
                         self.account.reserve(growth)?;
-                        if bytes.try_reserve(end_len - old_len).is_err() {
-                            self.account.release(growth);
-                            return Err(KernelError::NoMemory);
-                        }
-                        bytes.resize(end_len, 0);
                     }
+                    if let Err(error) = file.materialize(end_len) {
+                        self.account.release(growth);
+                        return Err(error);
+                    }
+                    if end_len > old_len {
+                        file.set_len(end_len);
+                    }
+                    let bytes = file.bytes_mut();
                     bytes[start..end_len].copy_from_slice(data);
                 }
                 // FIFO I/O is resolved in the descriptor Pipe; a direct write
@@ -343,6 +344,7 @@ impl Inode for TmpInode {
                 NodeData::Device(_) => return Err(KernelError::Abi(Errno::ENXIO)),
             }
         }
+        self.touch_modified();
         notify_modified((self.fs_id, self.ino.get()));
         Ok(data.len())
     }
@@ -354,23 +356,22 @@ impl Inode for TmpInode {
         let new_len = usize::try_from(size).map_err(|_| KernelError::Abi(Errno::EFBIG))?;
         {
             let mut node = self.data.lock();
-            let NodeData::File(bytes) = &mut *node else {
+            let NodeData::File(file) = &mut *node else {
                 return Err(KernelError::Abi(Errno::EINVAL));
             };
-            let old_len = bytes.len();
+            let old_len = file.len();
             if new_len > old_len {
-                let growth = (new_len - old_len) as u64;
-                self.account.reserve(growth)?;
-                if bytes.try_reserve(new_len - old_len).is_err() {
-                    self.account.release(growth);
-                    return Err(KernelError::NoMemory);
-                }
-                bytes.resize(new_len, 0);
+                // Sparse growth: reserve accounting for the logical size but
+                // defer heap allocation until bytes are actually written.
+                self.account.reserve((new_len - old_len) as u64)?;
+                file.set_len(new_len);
             } else if new_len < old_len {
-                bytes.truncate(new_len);
+                file.truncate_backing(new_len);
+                file.set_len(new_len);
                 self.account.release((old_len - new_len) as u64);
             }
         }
+        self.touch_modified();
         notify_modified((self.fs_id, self.ino.get()));
         Ok(())
     }
@@ -411,6 +412,8 @@ impl Inode for TmpInode {
         )?;
         let inode: InodeRef = child.clone();
         children.insert(String::from(name), inode);
+        drop(data);
+        self.touch_modified();
         Ok(child)
     }
 
@@ -436,6 +439,7 @@ impl Inode for TmpInode {
             }
             return Err(error);
         }
+        self.touch_modified();
         Ok(())
     }
 
@@ -445,7 +449,10 @@ impl Inode for TmpInode {
         let NodeData::Dir(children) = &mut *data else {
             return Err(KernelError::Abi(Errno::ENOTDIR));
         };
-        children.remove(name).ok_or(KernelError::NotFound)
+        let child = children.remove(name).ok_or(KernelError::NotFound)?;
+        drop(data);
+        self.touch_modified();
+        Ok(child)
     }
 
     fn put_child(&self, name: &str, inode: InodeRef) -> KernelResult<()> {
@@ -458,6 +465,8 @@ impl Inode for TmpInode {
             return Err(KernelError::AlreadyExists);
         }
         children.insert(String::from(name), inode);
+        drop(data);
+        self.touch_modified();
         Ok(())
     }
 
@@ -469,6 +478,7 @@ impl Inode for TmpInode {
     fn add_link(&self) -> KernelResult<()> {
         let mut meta = self.meta.lock();
         meta.nlink = meta.nlink.checked_add(1).ok_or(KernelError::NoMemory)?;
+        meta.ctime = now_timespec();
         Ok(())
     }
 
@@ -477,13 +487,14 @@ impl Inode for TmpInode {
         if meta.nlink > 0 {
             meta.nlink -= 1;
         }
+        meta.ctime = now_timespec();
         Ok(())
     }
 
     fn set_mode(&self, mode: Mode) -> KernelResult<()> {
         let mut meta = self.meta.lock();
         meta.mode = Mode::new((meta.mode.get() & S_IFMT) | (mode.get() & 0o7777));
-        meta.ctime = meta.mtime;
+        meta.ctime = now_timespec();
         Ok(())
     }
 
@@ -491,7 +502,7 @@ impl Inode for TmpInode {
         let mut meta = self.meta.lock();
         meta.uid = uid;
         meta.gid = gid;
-        meta.ctime = meta.mtime;
+        meta.ctime = now_timespec();
         Ok(())
     }
 
@@ -502,7 +513,9 @@ impl Inode for TmpInode {
         }
         if let Some(mtime) = mtime {
             meta.mtime = mtime;
-            meta.ctime = mtime;
+        }
+        if atime.is_some() || mtime.is_some() {
+            meta.ctime = now_timespec();
         }
         Ok(())
     }

@@ -158,6 +158,15 @@ pub(super) fn create(full: &str, target: &str) -> KernelResult<InodeRef> {
     Ok(node as InodeRef)
 }
 
+/// Build a static symlink inode owned by the fixed `/dev` tree.
+///
+/// Static links (`fd`, `stdin`, `stdout`, `stderr`) are inserted directly in
+/// the root directory children, so they do not consume a dynamic entry from
+/// the shared symlink table and cannot collide with `/dev/log` style links.
+pub(super) fn static_link(ino: Ino, target: &str) -> InodeRef {
+    Arc::new(SymlinkInode::new(ino, target)) as InodeRef
+}
+
 /// Clone the symlink inode at `full`, if present.
 pub(super) fn lookup(full: &str) -> Option<InodeRef> {
     let table = SYMLINKS.lock();

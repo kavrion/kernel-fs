@@ -147,6 +147,14 @@ impl Inode for NinePInode {
         false
     }
 
+    fn sync(&self) -> KernelResult<()> {
+        self.state.fsync(ROOT_FID, 0)
+    }
+
+    fn statfs(&self) -> KernelResult<crate::vfs::StatFs> {
+        self.state.statfs()
+    }
+
     fn lookup(&self, name: &str) -> KernelResult<InodeRef> {
         if !self.file_type().is_dir() {
             return Err(KernelError::Abi(Errno::ENOTDIR));

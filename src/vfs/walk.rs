@@ -197,6 +197,13 @@ fn walk_logical(
         return Err(KernelError::InvalidArgument);
     }
 
+    if path.starts_with('/')
+        && let Some(result) =
+            walk_linear(mounts, root_path, &root_inode, path, follow_final, creds)?
+    {
+        return Ok(result);
+    }
+
     // Stack of pending names: the next component is at the end.
     let mut pending = Vec::new();
     split_components(path, &mut pending)?;
@@ -284,6 +291,74 @@ fn walk_logical(
         Arc::clone(&frame.node),
         global_path(root_path, &frame.logical),
     ))
+}
+
+/// Allocation-light walker for symlink-free absolute paths.
+///
+/// Returns `Ok(None)` when a `.`, `..` or symlink component needs the full
+/// symlink-aware stack walker. For the common case (`/usr/lib/foo`, `/etc/...`)
+/// it keeps one canonical path buffer instead of allocating a component vector,
+/// a frame stack, per-component path strings and canonical copies.
+fn walk_linear(
+    mounts: &dyn MountLookup,
+    root_path: &str,
+    root_inode: &InodeRef,
+    path: &str,
+    follow_final: bool,
+    creds: Option<&Credentials>,
+) -> KernelResult<Option<(InodeRef, String)>> {
+    let mut current = Arc::clone(root_inode);
+    let mut canonical = String::with_capacity(root_path.len().saturating_add(path.len()));
+    if root_path == "/" {
+        canonical.push('/');
+    } else {
+        canonical.push_str(root_path);
+    }
+    let mut components = path.split('/').filter(|part| !part.is_empty()).peekable();
+    while let Some(name) = components.next() {
+        if name == "." || name == ".." {
+            return Ok(None);
+        }
+        if name.len() > path::MAX_NAME_LEN {
+            return Err(KernelError::Abi(Errno::ENAMETOOLONG));
+        }
+        if let Some(creds) = creds
+            && current.file_type().is_dir()
+        {
+            InodeMeta::new(current.mode(), current.uid(), current.gid())
+                .check_access(creds, AccessMode::EXEC)?;
+        }
+        if !canonical.ends_with('/') {
+            canonical.push('/');
+        }
+        canonical.push_str(name);
+        let last = components.peek().is_none();
+
+        if let Some(mount) = mounts.mount_exact(&canonical) {
+            let mount_root = Arc::clone(mount.root());
+            if last {
+                return Ok(Some((mount_root, canonical)));
+            }
+            current = mount_root;
+            continue;
+        }
+
+        let child = current.lookup(name)?;
+        if child.file_type() == FileType::Symlink {
+            if last && !follow_final {
+                return Ok(Some((child, canonical)));
+            }
+            return Ok(None);
+        }
+        if last {
+            return Ok(Some((child, canonical)));
+        }
+        if !child.file_type().is_dir() {
+            return Err(KernelError::Abi(Errno::ENOTDIR));
+        }
+        current = child;
+    }
+    Ok(Some((current, canonical)))
 }
 
 /// Walk `logical` under an already-resolved logical root inside `mounts`.

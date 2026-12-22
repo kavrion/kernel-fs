@@ -2,7 +2,7 @@ use super::*;
 use crate::vfs::{File, FileType, Vfs};
 use kernel_abi::flags::OpenFlags;
 
-static TEST_LOCK: SpinLock<()> = SpinLock::new(());
+use super::TEST_LOCK;
 
 struct BackendReset;
 
@@ -49,6 +49,10 @@ impl ProcBackend for MockBackend {
         b"major minor  #blocks  name\n\n 253        0       4096 vda\n".to_vec()
     }
 
+    fn kmsg(&self) -> Vec<u8> {
+        b"kernel: mock boot\n".to_vec()
+    }
+
     fn process_ids(&self) -> Vec<u64> {
         alloc::vec![7, 42]
     }
@@ -67,6 +71,25 @@ impl ProcBackend for MockBackend {
                 vm_size: 4096,
                 rss_pages: Some(1),
                 start_ticks: 11,
+                utime_ticks: 0,
+                stime_ticks: 0,
+                cap_inheritable: 0,
+                cap_permitted: 0,
+                cap_effective: 0,
+                cap_bounding: 0,
+                cap_ambient: 0,
+                uid: 0,
+                euid: 0,
+                suid: 0,
+                fsuid: 0,
+                gid: 0,
+                egid: 0,
+                sgid: 0,
+                fsgid: 0,
+                signal_blocked: 0,
+                signal_pending: 0,
+                signal_ignored: 0,
+                signal_caught: 0,
             }),
             42 => Some(ProcProcess {
                 pid: 42,
@@ -80,6 +103,25 @@ impl ProcBackend for MockBackend {
                 vm_size: 8192,
                 rss_pages: Some(2),
                 start_ticks: 22,
+                utime_ticks: 12,
+                stime_ticks: 3,
+                cap_inheritable: 0x10,
+                cap_permitted: 0x1ff,
+                cap_effective: 0x101,
+                cap_bounding: 0x01ff_ffff_ffff,
+                cap_ambient: 0x10,
+                uid: 1000,
+                euid: 1001,
+                suid: 1002,
+                fsuid: 1003,
+                gid: 2000,
+                egid: 2001,
+                sgid: 2002,
+                fsgid: 2003,
+                signal_blocked: 0x2,
+                signal_pending: 0x4,
+                signal_ignored: 0x8,
+                signal_caught: 0x1,
             }),
             _ => None,
         }
@@ -100,6 +142,8 @@ impl ProcBackend for MockBackend {
     fn readlink(&self, pid: u64, name: &str) -> Option<Vec<u8>> {
         match (pid, name) {
             (42, "exe") => Some(b"/bin/mock".to_vec()),
+            (42, "root") => Some(b"/".to_vec()),
+            (42, "cwd") => Some(b"/work".to_vec()),
             (42, "fd/0") => Some(b"/dev/console".to_vec()),
             (42, "fd/3") => Some(b"pipe:[3]".to_vec()),
             _ => None,
@@ -159,6 +203,8 @@ fn root_directory_is_read_only_and_lists_static_entries() {
         "mounts",
         "devices",
         "partitions",
+        "loadavg",
+        "kmsg",
     ] {
         assert!(
             entries.iter().any(|entry| entry.name == name),
@@ -168,6 +214,10 @@ fn root_directory_is_read_only_and_lists_static_entries() {
     let version = root.lookup("version").unwrap();
     assert_eq!(version.file_type(), FileType::File);
     assert_eq!(version.mode(), Mode::new(0o100000 | 0o444));
+    assert_eq!(
+        root.lookup("kmsg").unwrap().mode(),
+        Mode::new(0o100000 | 0o400)
+    );
 }
 
 #[test]
@@ -180,6 +230,8 @@ fn fallback_files_have_the_expected_contents() {
     assert_eq!(read_all(&root.lookup("cmdline").unwrap()), CMDLINE);
     assert_eq!(read_all(&root.lookup("filesystems").unwrap()), FILESYSTEMS);
     assert_eq!(read_all(&root.lookup("mounts").unwrap()), MOUNTS);
+    assert_eq!(read_all(&root.lookup("loadavg").unwrap()), LOADAVG);
+    assert_eq!(read_all(&root.lookup("kmsg").unwrap()), KMSG);
     let meminfo = read_all(&root.lookup("meminfo").unwrap());
     for key in [
         b"MemTotal:".as_slice(),
@@ -220,6 +272,14 @@ fn backend_drives_root_files_and_process_listing() {
 
     let uptime = read_all(&root.lookup("uptime").unwrap());
     assert_eq!(uptime, b"123.45 0.00\n");
+    assert_eq!(
+        read_all(&root.lookup("loadavg").unwrap()),
+        b"0.00 0.00 0.00 1/2 42\n"
+    );
+    assert_eq!(
+        read_all(&root.lookup("kmsg").unwrap()),
+        b"kernel: mock boot\n"
+    );
     assert_eq!(read_all(&root.lookup("meminfo").unwrap()), MOCK.meminfo());
     assert_eq!(read_all(&root.lookup("mounts").unwrap()), MOCK.mounts());
 
@@ -274,13 +334,30 @@ fn self_resolves_to_the_backend_pid_and_reads_live_files() {
     assert!(contains(&status, b"Pid:\t42\n"));
     assert!(contains(&status, b"PPid:\t7\n"));
     assert!(contains(&status, b"State:\tR (running)\n"));
+    assert!(contains(&status, b"Uid:\t1000\t1001\t1002\t1003\n"));
+    assert!(contains(&status, b"Gid:\t2000\t2001\t2002\t2003\n"));
+    assert_eq!(self_dir.uid(), 1001);
+    assert_eq!(self_dir.gid(), 2001);
+    assert_eq!(self_dir.lookup("status").unwrap().uid(), 1001);
     assert!(contains(&status, b"VmSize:\t8 kB\n"));
     assert!(contains(&status, b"VmRSS:\t8 kB\n"));
+    assert!(contains(&status, b"CapInh:\t0000000000000010\n"));
+    assert!(contains(&status, b"CapPrm:\t00000000000001ff\n"));
+    assert!(contains(&status, b"CapEff:\t0000000000000101\n"));
+    assert!(contains(&status, b"CapBnd:\t000001ffffffffff\n"));
+    assert!(contains(&status, b"CapAmb:\t0000000000000010\n"));
+    assert!(contains(&status, b"SigPnd:\t0000000000000004\n"));
+    assert!(contains(&status, b"SigBlk:\t0000000000000002\n"));
+    assert!(contains(&status, b"SigIgn:\t0000000000000008\n"));
+    assert!(contains(&status, b"SigCgt:\t0000000000000001\n"));
+    assert!(!contains(&status, b"ffffffffffffffff"));
 
     let stat = read_all(&self_dir.lookup("stat").unwrap());
     assert!(stat.starts_with(b"42 (mock) R 7 7 7 "));
-    let fields = stat.split(|byte| *byte == b' ').count();
-    assert_eq!(fields, 52);
+    let fields: Vec<&[u8]> = stat.split(|byte| *byte == b' ').collect();
+    assert_eq!(fields.len(), 52);
+    assert_eq!(fields[13], b"12");
+    assert_eq!(fields[14], b"3");
 
     assert_eq!(
         read_all(&self_dir.lookup("cmdline").unwrap()),
@@ -295,6 +372,15 @@ fn self_resolves_to_the_backend_pid_and_reads_live_files() {
     assert_eq!(exe.file_type(), FileType::Symlink);
     assert_eq!(exe.mode(), Mode::new(S_IFLNK | 0o777));
     assert_eq!(read_all(&exe), b"/bin/mock");
+
+    let root_link = self_dir.lookup("root").unwrap();
+    assert_eq!(root_link.file_type(), FileType::Symlink);
+    assert_eq!(root_link.mode(), Mode::new(S_IFLNK | 0o777));
+    assert_eq!(read_all(&root_link), b"/");
+    let cwd_link = self_dir.lookup("cwd").unwrap();
+    assert_eq!(cwd_link.file_type(), FileType::Symlink);
+    assert_eq!(read_all(&cwd_link), b"/work");
+    assert!(root_link.lookup("x").is_err());
 
     let fd = self_dir.lookup("fd").unwrap();
     let entries = fd.readdir().unwrap();
@@ -387,6 +473,26 @@ fn vfs_readlink_follows_self_exe() {
 }
 
 #[test]
+fn vfs_follows_self_exe_symlink_to_the_real_file() {
+    let _lock = TEST_LOCK.lock();
+    let _reset = install_mock();
+    let tmpfs = crate::tmpfs::Tmpfs::new();
+    let root = tmpfs.root();
+    let bin = root.mkdir("bin", Mode::new(0o755)).unwrap();
+    let executable = bin.create("mock", Mode::new(0o755)).unwrap();
+    executable.write(0, b"ELF-mock").unwrap();
+    let mut vfs = Vfs::new();
+    vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())
+        .unwrap();
+    vfs.mount_fs("/proc", &ProcFs::new(), "proc", MountFlags::RDONLY)
+        .unwrap();
+    let followed = vfs.resolve("/proc/self/exe").unwrap();
+    assert_eq!(followed.file_type(), FileType::File);
+    assert_eq!(read_all(&followed), b"ELF-mock");
+    assert_eq!(followed.ino(), executable.ino());
+}
+
+#[test]
 fn oom_score_files_are_readable_and_adj_accepts_writes() {
     let _lock = TEST_LOCK.lock();
     let _reset = install_mock();
@@ -420,7 +526,10 @@ fn proc_sys_exposes_kernel_identity_and_writable_hostname() {
     let boot_id = random.lookup("boot_id").expect("boot_id");
     assert_eq!(read_all(&boot_id).len(), 37);
     let osrelease = kernel.lookup("osrelease").expect("osrelease");
-    assert_eq!(read_all(&osrelease), b"0.1.0\n");
+    assert_eq!(
+        read_all(&osrelease),
+        alloc::format!("{}\n", kernel_abi::identity::OS_RELEASE).as_bytes()
+    );
     assert!(kernel.lookup("missing").is_err());
     let fs = sys.lookup("fs").expect("fs");
     let file_max = fs.lookup("file-max").expect("file-max");
@@ -429,6 +538,60 @@ fn proc_sys_exposes_kernel_identity_and_writable_hostname() {
         file_max.write(0, b"zero\n"),
         Err(KernelError::InvalidArgument)
     );
+}
+
+#[test]
+fn proc_sys_net_ping_group_range_defaults_and_validates_writes() {
+    let _lock = TEST_LOCK.lock();
+    let _reset = BackendReset;
+    let root = mount_ro();
+    let net = root.lookup("sys").expect("sys").lookup("net").expect("net");
+    assert_eq!(net.file_type(), FileType::Dir);
+    let ipv4 = net.lookup("ipv4").expect("ipv4");
+    assert_eq!(ipv4.file_type(), FileType::Dir);
+    let range = ipv4.lookup("ping_group_range").expect("ping_group_range");
+    assert_eq!(range.mode(), Mode::new(S_IFREG | 0o644));
+    assert_eq!(read_all(&range), b"0 2147483647\n");
+    // Shell redirection and sysctl open writable proc files with O_TRUNC.
+    assert_eq!(range.truncate(0), Ok(()));
+    let cap = root
+        .lookup("sys")
+        .expect("sys")
+        .lookup("kernel")
+        .expect("kernel")
+        .lookup("cap_last_cap")
+        .expect("cap_last_cap");
+    assert_eq!(cap.truncate(0), Err(KernelError::Abi(Errno::EROFS)));
+
+    assert_eq!(range.write(0, b"1000 2000\n"), Ok(10));
+    assert_eq!(read_all(&range), b"1000 2000\n");
+    // Linux uses `low > high` to disable unprivileged ping sockets.
+    assert_eq!(range.write(0, b"1 0\n"), Ok(4));
+    assert_eq!(read_all(&range), b"1 0\n");
+
+    for bad in [
+        b"".as_slice(),
+        b"abc",
+        b"-1 10",
+        b"10 -1",
+        b"1 2147483648",
+        b"2147483648 0",
+        b"1",
+        b"1 2 3",
+        b"1 x",
+        b"+1 2",
+        b"4294967296 1",
+    ] {
+        assert_eq!(
+            range.write(0, bad),
+            Err(KernelError::InvalidArgument),
+            "input {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    assert_eq!(range.write(0, b"0 2147483647\n"), Ok(13));
+    assert_eq!(read_all(&range), b"0 2147483647\n");
 }
 
 struct HostState {

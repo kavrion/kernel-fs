@@ -315,6 +315,27 @@ impl Inode for OverlayInode {
         }
     }
 
+    fn cache_id(&self) -> Option<crate::vfs::CacheId> {
+        self.backing().and_then(|node| node.cache_id())
+    }
+
+    fn cache_sharable(&self) -> bool {
+        match self.upper() {
+            Some(upper) => upper.cache_sharable(),
+            None => self
+                .lower
+                .as_ref()
+                .is_some_and(|lower| lower.cache_sharable()),
+        }
+    }
+
+    fn shared_writable(&self) -> bool {
+        match self.upper() {
+            Some(upper) => upper.shared_writable(),
+            None => false,
+        }
+    }
+
     fn file_type(&self) -> FileType {
         match self.upper() {
             Some(upper) => upper.file_type(),
@@ -584,6 +605,20 @@ impl Inode for OverlayInode {
             _ => atime,
         };
         target.set_times(atime, mtime)
+    }
+
+    fn sync(&self) -> KernelResult<()> {
+        match self.backing() {
+            Some(node) => node.sync(),
+            None => Ok(()),
+        }
+    }
+
+    fn statfs(&self) -> KernelResult<crate::vfs::StatFs> {
+        match self.upper().or_else(|| self.lower.clone()) {
+            Some(node) => node.statfs(),
+            None => Err(KernelError::NotSupported),
+        }
     }
 
     fn get_xattr(&self, name: &str) -> KernelResult<Arc<[u8]>> {

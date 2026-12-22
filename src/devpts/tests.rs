@@ -79,6 +79,48 @@ fn mutations_fail_with_erofs() {
 }
 
 #[test]
+fn slave_nodes_support_chown_and_chmod_like_devpts() {
+    let root = mounted();
+    let slave = root.lookup("42").unwrap();
+    assert_eq!(slave.mode(), Mode::new(S_IFCHR | 0o620));
+    assert_eq!((slave.uid(), slave.gid()), (0, 0));
+    assert_eq!(slave.rdev(), (u64::from(DEVPTS_MAJOR) << 8) | 42);
+
+    // sudo's get_pty() hands the slave to the invoking user and tty group.
+    slave.set_owner(1000, 5).unwrap();
+    assert_eq!((slave.uid(), slave.gid()), (1000, 5));
+    assert_eq!(
+        root.lookup("42").unwrap().uid(),
+        1000,
+        "ownership must persist across lookups"
+    );
+
+    slave.set_mode(Mode::new(0o600)).unwrap();
+    assert_eq!(slave.mode(), Mode::new(S_IFCHR | 0o600));
+    assert_eq!(slave.uid(), 1000);
+
+    // Releasing the PTY resets the node metadata for the next allocation.
+    reset_slave_metadata(42);
+    let fresh = root.lookup("42").unwrap();
+    assert_eq!(fresh.mode(), Mode::new(S_IFCHR | 0o620));
+    assert_eq!((fresh.uid(), fresh.gid()), (0, 0));
+
+    // The root and ptmx nodes remain read-only.
+    assert_eq!(
+        root.set_owner(1, 1).err(),
+        Some(KernelError::Abi(Errno::EROFS))
+    );
+    assert_eq!(
+        root.lookup("ptmx").unwrap().set_owner(1, 1).err(),
+        Some(KernelError::Abi(Errno::EROFS))
+    );
+    assert_eq!(
+        root.lookup("ptmx").unwrap().rdev(),
+        (u64::from(PTMX_MAJOR) << 8) | u64::from(PTMX_MINOR)
+    );
+}
+
+#[test]
 fn mounts_through_the_vfs() {
     let mut vfs = Vfs::new();
     vfs.mount_fs("/dev/pts", &DevPtsFs::new(), "devpts", MountFlags::RDONLY)

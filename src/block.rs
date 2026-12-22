@@ -61,6 +61,14 @@ pub trait BlockDevice: Send + Sync {
     fn flush(&self) -> KernelResult<()> {
         Ok(())
     }
+
+    /// Handle a device-specific ioctl with the raw userspace argument.
+    ///
+    /// The kernel validates and copies the argument; filesystem drivers never
+    /// see raw pointers. Devices without ioctls return `ENOTTY`.
+    fn ioctl(&self, _request: u32, _arg: u64) -> KernelResult<i64> {
+        Err(KernelError::Abi(Errno::ENOTTY))
+    }
 }
 
 /// View of one partition as its own [`BlockDevice`].
@@ -190,18 +198,97 @@ pub(crate) fn read_sectors(
     }
 
     let mut scratch = vec![0u8; block_size as usize];
-    let mut copied = 0;
+    let mut copied = 0usize;
+    let mut lba = first_lba;
+    let mut remaining_sectors = (end - first_lba) as usize;
+    // Leading unaligned sectors: fill the first device block once.
+    let slot = (lba % sectors_per_block) as usize;
+    if slot != 0 && remaining_sectors > 0 {
+        let block = lba / sectors_per_block;
+        device.read_blocks(block, &mut scratch)?;
+        let available = sectors_per_block as usize - slot;
+        let count = core::cmp::min(available, remaining_sectors);
+        let bytes = count * SECTOR_SIZE as usize;
+        let source = slot * SECTOR_SIZE as usize;
+        out[copied..copied + bytes].copy_from_slice(&scratch[source..source + bytes]);
+        copied += bytes;
+        lba += count as u64;
+        remaining_sectors -= count;
+    }
+    // Coalesce every full aligned device block into one device request.
+    let full_blocks = remaining_sectors / sectors_per_block as usize;
+    if full_blocks > 0 {
+        let bytes = full_blocks * block_size as usize;
+        let block = lba / sectors_per_block;
+        device.read_blocks(block, &mut out[copied..copied + bytes])?;
+        copied += bytes;
+        lba += (full_blocks * sectors_per_block as usize) as u64;
+        remaining_sectors -= full_blocks * sectors_per_block as usize;
+    }
+    // Trailing partial device block.
+    if remaining_sectors > 0 {
+        let block = lba / sectors_per_block;
+        device.read_blocks(block, &mut scratch)?;
+        let bytes = remaining_sectors * SECTOR_SIZE as usize;
+        out[copied..copied + bytes].copy_from_slice(&scratch[..bytes]);
+        copied += bytes;
+    }
+    debug_assert_eq!(copied, out.len());
+    Ok(())
+}
+
+/// Write whole 512-byte sectors starting at LBA `first_lba` from `data`.
+///
+/// Mirrors [`read_sectors`]: supports devices whose logical block size is a
+/// multiple of 512 by translating LBAs and read-modify-writing partial blocks.
+pub(crate) fn write_sectors(
+    device: &dyn BlockDevice,
+    first_lba: u64,
+    data: &[u8],
+) -> KernelResult<()> {
+    if data.is_empty() || !data.len().is_multiple_of(SECTOR_SIZE as usize) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !device.is_writable() {
+        return Err(KernelError::Abi(Errno::EROFS));
+    }
+    let block_size = device.block_size();
+    if block_size < BLOCK_SIZE || !block_size.is_multiple_of(BLOCK_SIZE) {
+        return Err(KernelError::NotSupported);
+    }
+    let sectors_per_block = u64::from(block_size / BLOCK_SIZE);
+    let sectors = data.len() as u64 / SECTOR_SIZE;
+    let end = first_lba
+        .checked_add(sectors)
+        .ok_or(KernelError::InvalidArgument)?;
+    if sectors_per_block == 1 {
+        return device.write_blocks(first_lba, data);
+    }
+
+    let mut scratch = vec![0u8; block_size as usize];
+    let mut copied = 0usize;
     let mut lba = first_lba;
     while lba < end {
         let block = lba / sectors_per_block;
         let slot = (lba % sectors_per_block) as usize;
-        device.read_blocks(block, &mut scratch)?;
         let available = sectors_per_block as usize - slot;
         let remaining = (end - lba) as usize;
         let count = core::cmp::min(available, remaining);
         let bytes = count * SECTOR_SIZE as usize;
-        let source = slot * SECTOR_SIZE as usize;
-        out[copied..copied + bytes].copy_from_slice(&scratch[source..source + bytes]);
+        let offset = slot * SECTOR_SIZE as usize;
+        let source = data
+            .get(copied..copied + bytes)
+            .ok_or(KernelError::InvalidArgument)?;
+        if slot == 0 && bytes == block_size as usize {
+            device.write_blocks(block, source)?;
+        } else {
+            device.read_blocks(block, &mut scratch)?;
+            scratch
+                .get_mut(offset..offset + bytes)
+                .ok_or(KernelError::InvalidArgument)?
+                .copy_from_slice(source);
+            device.write_blocks(block, &scratch)?;
+        }
         copied += bytes;
         lba += count as u64;
     }
@@ -249,6 +336,11 @@ pub(crate) mod test_support {
         /// Copy out one byte range for assertions.
         pub(crate) fn snapshot(&self, offset: usize, len: usize) -> Vec<u8> {
             self.data.lock()[offset..offset + len].to_vec()
+        }
+
+        /// Total device length in bytes.
+        pub(crate) fn len(&self) -> usize {
+            self.data.lock().len()
         }
 
         fn range(&self, first: u64, len: usize) -> KernelResult<(usize, usize)> {

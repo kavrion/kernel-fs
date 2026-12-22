@@ -80,8 +80,12 @@ fn procs_and_threads_validate_pids_and_report_the_current_one() {
     );
 
     set_process_hooks(|| 7, |pid| pid == 7);
-    assert_eq!(read_all(&procs), b"7\n");
+    assert!(
+        read_all(&procs).is_empty(),
+        "recorded pid 1 is no longer alive"
+    );
     assert_eq!(procs.write(0, b"7").unwrap(), 1);
+    assert_eq!(read_all(&procs), b"7\n");
     assert_eq!(
         procs.write(0, b"8").err(),
         Some(KernelError::InvalidArgument)
@@ -255,4 +259,55 @@ fn mounts_and_traverses_through_the_vfs() {
             .iter()
             .any(|entry| entry.name == "init.scope")
     );
+}
+
+#[test]
+fn cgroup_ownership_and_modes_follow_delegation() {
+    let root = mounted();
+    let service = root.mkdir("user@1000.service", Mode::new(0o755)).unwrap();
+    assert_eq!(service.mode(), Mode::new(DIR_MODE));
+    assert_eq!(service.uid(), 0);
+    assert_eq!(service.gid(), 0);
+
+    // The executor chowns the delegated unit cgroup to the service user.
+    service.set_owner(1000, 1000).unwrap();
+    assert_eq!(service.uid(), 1000);
+    assert_eq!(service.gid(), 1000);
+
+    let procs = service.lookup("cgroup.procs").unwrap();
+    assert_eq!(procs.uid(), 1000);
+    assert_eq!(procs.gid(), 1000);
+    assert_eq!(procs.mode(), Mode::new(FILE_MODE));
+
+    let user = crate::vfs::Credentials::new(1000, 1000, 0);
+    let dir_meta = crate::vfs::InodeMeta::from_inode(service.as_ref());
+    assert!(dir_meta.check_create(&user).is_ok());
+    let procs_meta = crate::vfs::InodeMeta::from_inode(procs.as_ref());
+    assert!(procs_meta.check_write(&user).is_ok());
+
+    // A subcgroup created by the delegated user starts writable by that user.
+    let init = service.mkdir("init.scope", Mode::new(0o755)).unwrap();
+    init.set_owner(1000, 1000).unwrap();
+    assert_eq!(init.uid(), 1000);
+    assert_eq!(init.gid(), 1000);
+    let init_procs = init.lookup("cgroup.procs").unwrap();
+    assert_eq!(init_procs.uid(), 1000);
+    assert_eq!(init_procs.gid(), 1000);
+    assert!(
+        crate::vfs::InodeMeta::from_inode(init_procs.as_ref())
+            .check_write(&user)
+            .is_ok()
+    );
+
+    // Explicit attribute chmod/chown is stored independently of the directory.
+    init_procs.set_mode(Mode::new(0o600)).unwrap();
+    assert_eq!(init_procs.mode(), Mode::new(crate::vfs::S_IFREG | 0o600));
+    init_procs.set_owner(0, 0).unwrap();
+    service.set_owner(2000, 2000).unwrap();
+    assert_eq!(init_procs.uid(), 0, "explicit chown must stick");
+    assert_eq!(service.uid(), 2000);
+
+    // Directory mode changes keep the S_IFDIR type bits.
+    service.set_mode(Mode::new(0o700)).unwrap();
+    assert_eq!(service.mode(), Mode::new(DIR_MODE & !0o055));
 }

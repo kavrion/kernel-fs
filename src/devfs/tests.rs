@@ -63,13 +63,13 @@ fn mount_builds_the_expected_tree() {
         .collect();
     names.sort();
     let expected = [
-        ".", "..", "console", "full", "null", "ptmx", "pts", "random", "shm", "tty", "tty0",
-        "tty1", "ttyS0", "urandom", "zero",
+        ".", "..", "console", "fd", "full", "null", "ptmx", "pts", "random", "shm", "stderr",
+        "stdin", "stdout", "tty", "tty0", "tty1", "ttyS0", "urandom", "zero",
     ];
     assert_eq!(names, expected);
 
     let entries = root.readdir().unwrap();
-    assert_eq!(entries.len(), 15);
+    assert_eq!(entries.len(), 19);
     assert!(
         entries
             .iter()
@@ -85,6 +85,11 @@ fn mount_builds_the_expected_tree() {
         root.lookup("null").unwrap().file_type(),
         FileType::CharDevice
     );
+    let fd = root.lookup("fd").unwrap();
+    assert_eq!(fd.file_type(), FileType::Symlink);
+    let mut target = [0u8; 13];
+    assert_eq!(fd.read(0, &mut target).unwrap(), 13);
+    assert_eq!(&target, b"/proc/self/fd");
     assert_eq!(root.lookup("missing").err().unwrap(), KernelError::NotFound);
     assert_eq!(
         root.lookup("..").err().unwrap(),
@@ -393,15 +398,27 @@ fn block_device_names_are_validated() {
 }
 
 #[test]
-fn writable_registration_reports_eopnotsupp() {
+fn writable_block_nodes_accept_sector_writes_and_flush() {
     let _guard = TEST_LOCK.lock();
     reset_block_devices();
     let root = mounted();
-    register_block_device("vdz", pattern_device(1), SECTOR_SIZE, false).unwrap();
+    register_block_device("vdz", pattern_device(2), 2 * SECTOR_SIZE, false).unwrap();
     let node = root.lookup("vdz").unwrap();
     assert_eq!(
         node.write(0, b"x").err().unwrap(),
-        KernelError::Abi(Errno::EOPNOTSUPP)
+        KernelError::InvalidArgument
+    );
+    let mut payload = [0u8; 512];
+    payload[..4].copy_from_slice(b"test");
+    assert_eq!(node.write(SECTOR_SIZE, &payload).unwrap(), 512);
+    let mut readback = [0u8; 512];
+    assert_eq!(node.read(SECTOR_SIZE, &mut readback).unwrap(), 512);
+    assert_eq!(readback, payload);
+    assert_eq!(node.sync(), Ok(()));
+    // Out-of-bounds writes are rejected.
+    assert_eq!(
+        node.write(2 * SECTOR_SIZE, &payload).err().unwrap(),
+        KernelError::InvalidArgument
     );
     reset_block_devices();
 }

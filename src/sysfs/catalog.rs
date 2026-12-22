@@ -1,7 +1,8 @@
 //! Fixed lab inventories and the live block-device snapshot.
 //!
-//! The device model is intentionally small. `tty`, `net`, `input` and `tpm`
-//! publish fixed lab entries; `block` merges the fixed inventory below with the names
+//! The device model is intentionally small. `tty` and `tpm` publish fixed lab
+//! entries; `net` and `input` query the live registration hooks with a fixed
+//! lab fallback; `block` merges the fixed inventory below with the names
 //! registered in [`crate::devfs`]. When a name is registered, its `major`/
 //! `minor` pair and size come from the registry so `/sys` and `/dev` agree.
 //! Unregistered lab names keep stable fallback values so udev can resolve the
@@ -13,7 +14,12 @@
 //! exercised deterministically; the live lookup is a thin delegation.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use super::drm_connectors;
+use super::input;
+use super::net;
 
 #[cfg(not(test))]
 use crate::block::SECTOR_SIZE;
@@ -28,7 +34,9 @@ struct LabTty {
 /// Terminals matched by the fixed devtmpfs nodes and the uevent replay.
 ///
 /// Sorted by name so class listings and inode slots are deterministic.
-const TTY_DEVICES: [LabTty; 5] = [
+/// `tty0` is the active virtual console (`4:0`), the node systemd-logind opens
+/// as `/sys/class/tty/tty0/active` and resolves through `/sys/dev/char/4:0`.
+const TTY_DEVICES: [LabTty; 6] = [
     LabTty {
         name: "console",
         major: 5,
@@ -45,6 +53,11 @@ const TTY_DEVICES: [LabTty; 5] = [
         minor: 0,
     },
     LabTty {
+        name: "tty0",
+        major: 4,
+        minor: 0,
+    },
+    LabTty {
         name: "tty1",
         major: 4,
         minor: 1,
@@ -55,48 +68,6 @@ const TTY_DEVICES: [LabTty; 5] = [
         minor: 64,
     },
 ];
-
-/// One network interface of the lab model.
-struct LabNet {
-    name: &'static str,
-    ifindex: u32,
-    arp_type: u32,
-    address: &'static str,
-}
-
-/// Loopback and Ethernet interfaces without a `major:minor` pair.
-const NET_DEVICES: [LabNet; 2] = [
-    LabNet {
-        name: "eth0",
-        ifindex: 2,
-        arp_type: 1,
-        address: "00:00:00:00:00:00",
-    },
-    LabNet {
-        name: "lo",
-        ifindex: 1,
-        arp_type: 772,
-        address: "00:00:00:00:00:00",
-    },
-];
-
-/// One evdev node of the lab model.
-struct LabInput {
-    name: &'static str,
-    major: u32,
-    minor: u32,
-    devname: &'static str,
-    label: &'static str,
-}
-
-/// Matches the node published by the kernel input driver.
-const INPUT_DEVICES: [LabInput; 1] = [LabInput {
-    name: "event0",
-    major: 13,
-    minor: 64,
-    devname: "input/event0",
-    label: "Kavrion input",
-}];
 
 /// One TPM character device of the lab model.
 struct LabTpm {
@@ -113,6 +84,32 @@ const TPM_DEVICES: [LabTpm; 1] = [LabTpm {
     minor: 224,
     version_major: 2,
 }];
+
+/// One DRM minor published under `class/drm` and `devices/virtual/drm`.
+struct LabDrm {
+    name: &'static str,
+    major: u32,
+    minor: u32,
+    devname: &'static str,
+}
+
+/// Primary and render DRM nodes exposed by the mem/virtio-gpu backend. Each
+/// node publishes a synthetic virtio-pci parent `device` directory in `attr.rs`
+/// so libdrm can classify the bus and read the device identifiers.
+const DRM_DEVICES: [LabDrm; 2] = [
+    LabDrm {
+        name: "card0",
+        major: 226,
+        minor: 0,
+        devname: "dri/card0",
+    },
+    LabDrm {
+        name: "renderD128",
+        major: 226,
+        minor: 128,
+        devname: "dri/renderD128",
+    },
+];
 
 /// Fallback block device of the lab inventory.
 struct LabBlock {
@@ -169,13 +166,35 @@ pub(super) enum Class {
     Net,
     Input,
     Tpm,
+    Drm,
+    Sound,
+    Backlight,
+    PowerSupply,
+    Thermal,
+    Hwmon,
+    Leds,
+    Rfkill,
 }
 
 impl Class {
-    pub(super) const ALL: [Self; 5] = [Self::Tty, Self::Block, Self::Net, Self::Input, Self::Tpm];
+    pub(super) const ALL: [Self; 13] = [
+        Self::Tty,
+        Self::Block,
+        Self::Net,
+        Self::Input,
+        Self::Tpm,
+        Self::Drm,
+        Self::Sound,
+        Self::Backlight,
+        Self::PowerSupply,
+        Self::Thermal,
+        Self::Hwmon,
+        Self::Leds,
+        Self::Rfkill,
+    ];
     /// Classes that publish a `major:minor` pair and therefore appear under
     /// `/sys/dev/char`.
-    pub(super) const CHAR: [Self; 3] = [Self::Tty, Self::Input, Self::Tpm];
+    pub(super) const CHAR: [Self; 4] = [Self::Tty, Self::Input, Self::Tpm, Self::Drm];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -184,6 +203,14 @@ impl Class {
             Self::Net => "net",
             Self::Input => "input",
             Self::Tpm => "tpm",
+            Self::Drm => "drm",
+            Self::Sound => "sound",
+            Self::Backlight => "backlight",
+            Self::PowerSupply => "power_supply",
+            Self::Thermal => "thermal",
+            Self::Hwmon => "hwmon",
+            Self::Leds => "leds",
+            Self::Rfkill => "rfkill",
         }
     }
 
@@ -197,6 +224,14 @@ impl Class {
             Self::Net => 2,
             Self::Input => 3,
             Self::Tpm => 4,
+            Self::Drm => 5,
+            Self::Sound => 6,
+            Self::Backlight => 7,
+            Self::PowerSupply => 8,
+            Self::Thermal => 9,
+            Self::Hwmon => 10,
+            Self::Leds => 11,
+            Self::Rfkill => 12,
         }
     }
 
@@ -208,6 +243,14 @@ impl Class {
             Self::Net => 10,
             Self::Input => 11,
             Self::Tpm => 18,
+            Self::Drm => 20,
+            Self::Sound => 48,
+            Self::Backlight => 50,
+            Self::PowerSupply => 52,
+            Self::Thermal => 54,
+            Self::Hwmon => 56,
+            Self::Leds => 58,
+            Self::Rfkill => 60,
         }
     }
 
@@ -219,6 +262,14 @@ impl Class {
             Self::Net => 13,
             Self::Input => 14,
             Self::Tpm => 19,
+            Self::Drm => 21,
+            Self::Sound => 49,
+            Self::Backlight => 51,
+            Self::PowerSupply => 53,
+            Self::Thermal => 55,
+            Self::Hwmon => 57,
+            Self::Leds => 59,
+            Self::Rfkill => 61,
         }
     }
 
@@ -229,19 +280,46 @@ impl Class {
             Self::Tty => 64,
             Self::Block => 128,
             Self::Net => 640,
-            Self::Input => 704,
-            Self::Tpm => 768,
+            Self::Input => 768,
+            Self::Tpm => 832,
+            Self::Drm => 848,
+            Self::Sound => 896,
+            Self::Backlight => 928,
+            Self::PowerSupply => 960,
+            Self::Thermal => 992,
+            Self::Hwmon => 1056,
+            Self::Leds => 1088,
+            Self::Rfkill => 1120,
+        }
+    }
+
+    /// Inode stride between consecutive devices of the class. Network
+    /// interfaces publish more than seven attributes, so their slots reserve
+    /// sixteen inodes while the other classes keep eight.
+    pub(super) fn device_ino_stride(self) -> u64 {
+        match self {
+            Self::Net => 16,
+            Self::Drm => 16,
+            _ => 8,
         }
     }
 
     /// Maximum devices published for the class.
     pub(super) fn capacity(self) -> usize {
         match self {
-            Self::Tty => 5,
+            Self::Tty => 6,
             Self::Block => 64,
             Self::Net => 8,
-            Self::Input => 8,
+            Self::Input => 32,
             Self::Tpm => 1,
+            Self::Drm => 8,
+            Self::Sound
+            | Self::Backlight
+            | Self::PowerSupply
+            | Self::Thermal
+            | Self::Hwmon
+            | Self::Leds
+            | Self::Rfkill => 4,
         }
     }
 
@@ -259,29 +337,8 @@ impl Class {
                 })
                 .collect(),
             Self::Block => block_devices(),
-            Self::Net => NET_DEVICES
-                .iter()
-                .map(|net| Device {
-                    name: String::from(net.name),
-                    kind: DeviceKind::Net {
-                        ifindex: net.ifindex,
-                        arp_type: net.arp_type,
-                        address: net.address,
-                    },
-                })
-                .collect(),
-            Self::Input => INPUT_DEVICES
-                .iter()
-                .map(|input| Device {
-                    name: String::from(input.name),
-                    kind: DeviceKind::Input {
-                        major: input.major,
-                        minor: input.minor,
-                        devname: input.devname,
-                        label: input.label,
-                    },
-                })
-                .collect(),
+            Self::Net => net::devices(),
+            Self::Input => input::devices(),
             Self::Tpm => TPM_DEVICES
                 .iter()
                 .map(|tpm| Device {
@@ -293,6 +350,29 @@ impl Class {
                     },
                 })
                 .collect(),
+            Self::Drm => {
+                let mut devices: Vec<Device> = DRM_DEVICES
+                    .iter()
+                    .map(|drm| Device {
+                        name: String::from(drm.name),
+                        kind: DeviceKind::Drm {
+                            major: drm.major,
+                            minor: drm.minor,
+                            devname: drm.devname,
+                        },
+                    })
+                    .collect();
+                devices.extend(drm_connectors::devices());
+                devices.truncate(Self::Drm.capacity());
+                devices
+            }
+            Self::Sound
+            | Self::Backlight
+            | Self::PowerSupply
+            | Self::Thermal
+            | Self::Hwmon
+            | Self::Leds
+            | Self::Rfkill => Vec::new(),
         }
     }
 }
@@ -305,7 +385,7 @@ pub(super) struct Device {
 }
 
 /// Class-specific attributes of one device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DeviceKind {
     Tty {
         major: u32,
@@ -318,20 +398,26 @@ pub(super) enum DeviceKind {
         size_sectors: u64,
     },
     Net {
-        ifindex: u32,
-        arp_type: u32,
-        address: &'static str,
+        info: Arc<net::NetDeviceInfo>,
     },
     Input {
         major: u32,
         minor: u32,
-        devname: &'static str,
-        label: &'static str,
+        devname: String,
+        info: Arc<input::InputDeviceInfo>,
     },
     Tpm {
         major: u32,
         minor: u32,
         version_major: u32,
+    },
+    Drm {
+        major: u32,
+        minor: u32,
+        devname: &'static str,
+    },
+    DrmConnector {
+        info: Arc<drm_connectors::DrmConnectorInfo>,
     },
 }
 
@@ -339,7 +425,8 @@ impl Device {
     /// Value published as `DEVNAME` in the uevent payload and hook event.
     pub(super) fn devname(&self) -> &str {
         match &self.kind {
-            DeviceKind::Input { devname, .. } => devname,
+            DeviceKind::Input { devname, .. } => devname.as_str(),
+            DeviceKind::Drm { devname, .. } => devname,
             _ => self.name.as_str(),
         }
     }
@@ -352,8 +439,9 @@ impl DeviceKind {
             Self::Tty { major, minor }
             | Self::Block { major, minor, .. }
             | Self::Input { major, minor, .. }
-            | Self::Tpm { major, minor, .. } => Some((*major, *minor)),
-            Self::Net { .. } => None,
+            | Self::Tpm { major, minor, .. }
+            | Self::Drm { major, minor, .. } => Some((*major, *minor)),
+            Self::Net { .. } | Self::DrmConnector { .. } => None,
         }
     }
 
@@ -423,9 +511,24 @@ pub(super) fn block_type(name: &str, names: &[String]) -> BlockType {
     BlockType::Disk
 }
 
-/// Merge the lab inventory with the live registry snapshot.
+/// Return the live registry snapshot when devices exist, or the lab fixture
+/// when the registry is empty (host tests and very early boot).
 fn block_devices() -> Vec<Device> {
-    merge_block_devices(registered_blocks())
+    let live = registered_blocks();
+    if live.is_empty() {
+        return merge_block_devices(live);
+    }
+    live.into_iter()
+        .map(|block| Device {
+            name: block.name,
+            kind: DeviceKind::Block {
+                major: block.major,
+                minor: block.minor,
+                devtype: block.devtype,
+                size_sectors: block.size_sectors,
+            },
+        })
+        .collect()
 }
 
 /// Merge pure function behind [`block_devices`], testable without the global

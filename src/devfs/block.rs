@@ -232,6 +232,10 @@ impl Inode for BlockInode {
         FileType::BlockDevice
     }
 
+    fn block_device(&self) -> Option<Arc<dyn BlockDevice>> {
+        Some(Arc::clone(&self.device))
+    }
+
     fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         if buffer.is_empty() {
             return Ok(0);
@@ -252,12 +256,29 @@ impl Inode for BlockInode {
         Ok(buffer.len())
     }
 
-    fn write(&self, _offset: u64, _data: &[u8]) -> KernelResult<usize> {
-        if self.read_only {
-            Err(KernelError::Abi(Errno::EROFS))
-        } else {
-            Err(KernelError::Abi(Errno::EOPNOTSUPP))
+    fn write(&self, offset: u64, data: &[u8]) -> KernelResult<usize> {
+        if self.read_only || !self.device.is_writable() {
+            return Err(KernelError::Abi(Errno::EROFS));
         }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let length = data.len() as u64;
+        if !offset.is_multiple_of(SECTOR_SIZE) || !length.is_multiple_of(SECTOR_SIZE) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let end = offset
+            .checked_add(length)
+            .ok_or(KernelError::InvalidArgument)?;
+        if self.size_bytes != 0 && end > self.size_bytes {
+            return Err(KernelError::InvalidArgument);
+        }
+        crate::block::write_sectors(self.device.as_ref(), offset / SECTOR_SIZE, data)?;
+        Ok(data.len())
+    }
+
+    fn sync(&self) -> KernelResult<()> {
+        self.device.flush()
     }
 
     fn truncate(&self, _size: u64) -> KernelResult<()> {

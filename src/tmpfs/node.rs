@@ -12,7 +12,7 @@ use kernel_abi::types::{Ino, Mode};
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::vfs::{FileType, InodeRef};
+use crate::vfs::{DirEntry, FileType, InodeRef};
 
 /// Initial inode number; inode 0 is reserved, inode 1 is the root.
 pub(super) const ROOT_INO: u64 = 1;
@@ -155,8 +155,79 @@ impl TmpAccounting {
     }
 }
 
+/// Regular-file payload: logical length plus the contiguous backing grown on
+/// demand.
+///
+/// `len` is the file size reported by `stat` and used for tmpfs accounting;
+/// `bytes` only holds the highest byte range that has actually been written
+/// (or whose gap had to be materialized for a later write). `ftruncate` grows
+/// `len` without allocating, so sparse files (for example 64 MiB PulseAudio
+/// shared-memory ring buffers) cost no heap until pages are written.
+pub(super) struct TmpFile {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl TmpFile {
+    pub(super) const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            len: 0,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn bytes_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+
+    pub(super) fn set_len(&mut self, len: usize) {
+        self.len = len;
+    }
+
+    /// Number of bytes currently materialized in the backing vector.
+    #[cfg(test)]
+    pub(super) fn stored(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Grow the backing vector to cover `end` bytes, zero-filling the gap
+    /// fallibly. Does not change `len` or accounting.
+    pub(super) fn materialize(&mut self, end: usize) -> KernelResult<()> {
+        if end <= self.bytes.len() {
+            return Ok(());
+        }
+        let extra = end - self.bytes.len();
+        self.bytes
+            .try_reserve(extra)
+            .map_err(|_| KernelError::NoMemory)?;
+        self.bytes.resize(end, 0);
+        Ok(())
+    }
+
+    /// Truncate the materialized backing to `len` bytes.
+    pub(super) fn truncate_backing(&mut self, len: usize) {
+        if len < self.bytes.len() {
+            self.bytes.truncate(len);
+        }
+    }
+}
+
+impl Default for TmpFile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(super) enum NodeData {
-    File(Vec<u8>),
+    File(TmpFile),
     Dir(BTreeMap<String, InodeRef>),
     Symlink(String),
     /// Named FIFO. The buffer and endpoints live in the descriptor layer
@@ -184,16 +255,37 @@ pub(super) struct FileMeta {
     pub(super) ctime: Timespec,
 }
 
+/// Convert a boot wall-clock epoch plus monotonic uptime to a `Timespec`.
+///
+/// Seconds saturate at zero (a corrupt/pre-RTC epoch never surfaces a
+/// negative timestamp) and nanoseconds stay in `0..1_000_000_000`.
+pub(super) fn wall_clock_timespec(epoch: i64, monotonic_nanos: u64) -> Timespec {
+    let seconds = monotonic_nanos / 1_000_000_000;
+    let nanos = (monotonic_nanos % 1_000_000_000) as i64;
+    let secs = kernel_core::time::realtime_seconds(epoch, seconds).max(0);
+    Timespec::new(secs, nanos)
+}
+
+/// Current wall-clock time from the kernel-core clock: boot epoch plus
+/// monotonic uptime, with nanosecond resolution from the monotonic counter.
+pub(super) fn now_timespec() -> Timespec {
+    wall_clock_timespec(
+        kernel_core::time::realtime_epoch(),
+        kernel_core::arch::monotonic_nanos(),
+    )
+}
+
 impl FileMeta {
     pub(super) fn new(mode: Mode) -> Self {
+        let now = now_timespec();
         Self {
             mode,
             uid: 0,
             gid: 0,
             nlink: 1,
-            atime: Timespec::ZERO,
-            mtime: Timespec::ZERO,
-            ctime: Timespec::ZERO,
+            atime: now,
+            mtime: now,
+            ctime: now,
         }
     }
 }
@@ -205,6 +297,10 @@ pub(super) struct TmpInode {
     pub(super) meta: SpinLock<FileMeta>,
     pub(super) ino_seq: Arc<AtomicU64>,
     pub(super) data: SpinLock<NodeData>,
+    /// Monotonic namespace version used to keep the readdir snapshot coherent.
+    pub(super) generation: AtomicU64,
+    /// Cached directory listing; cleared by [`Self::touch_modified`].
+    pub(super) listing: SpinLock<Option<Arc<Vec<DirEntry>>>>,
     /// Extended attributes live outside [`NodeData`] so truncating, writing or
     /// chmod-ing a node never touches them, and hard links share them because
     /// every link points at the same `Arc<TmpInode>`.
@@ -230,6 +326,8 @@ impl TmpInode {
             meta: SpinLock::new(FileMeta::new(mode)),
             ino_seq,
             data: SpinLock::new(data),
+            generation: AtomicU64::new(0),
+            listing: SpinLock::new(None),
             xattrs: SpinLock::new(BTreeMap::new()),
             account,
         }
@@ -261,12 +359,68 @@ impl TmpInode {
     pub(super) fn meta(&self) -> FileMeta {
         *self.meta.lock()
     }
+
+    /// Build or reuse the immutable readdir snapshot of this directory.
+    ///
+    /// The snapshot is stored with the namespace generation captured before
+    /// the children map is read, so a concurrent mutation cannot leave a stale
+    /// listing cached. Non-directories report `ENOTDIR`.
+    pub(super) fn readdir_snapshot(&self) -> KernelResult<Arc<Vec<DirEntry>>> {
+        if let Some(listing) = self.listing.lock().clone() {
+            return Ok(listing);
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let entries = {
+            let data = self.data.lock();
+            let NodeData::Dir(children) = &*data else {
+                return Err(KernelError::Abi(Errno::ENOTDIR));
+            };
+            let mut entries = Vec::with_capacity(children.len() + 2);
+            entries.push(DirEntry::new(String::from("."), self.ino, FileType::Dir));
+            entries.push(DirEntry::new(
+                String::from(".."),
+                Ino::new(self.parent.load(Ordering::Relaxed)),
+                FileType::Dir,
+            ));
+            for (name, node) in children {
+                entries.push(DirEntry::new(name.clone(), node.ino(), node.file_type()));
+            }
+            entries
+        };
+        let listing = Arc::new(entries);
+        if self.generation.load(Ordering::Acquire) == generation {
+            let mut cache = self.listing.lock();
+            if self.generation.load(Ordering::Acquire) == generation {
+                if let Some(existing) = cache.as_ref() {
+                    return Ok(Arc::clone(existing));
+                }
+                *cache = Some(Arc::clone(&listing));
+                return Ok(listing);
+            }
+        }
+        Ok(listing)
+    }
+
+    /// Update `mtime`/`ctime` after modifying this inode or its entries.
+    ///
+    /// Directory namespace changes also bump the cached listing version so
+    /// stale snapshots are never handed out after create/unlink/rename.
+    pub(super) fn touch_modified(&self) {
+        let now = now_timespec();
+        {
+            let mut meta = self.meta.lock();
+            meta.mtime = now;
+            meta.ctime = now;
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        *self.listing.lock() = None;
+    }
 }
 
 impl Drop for TmpInode {
     fn drop(&mut self) {
         let bytes = match &*self.data.lock() {
-            NodeData::File(bytes) => bytes.len() as u64,
+            NodeData::File(file) => file.len() as u64,
             NodeData::Dir(_)
             | NodeData::Symlink(_)
             | NodeData::Fifo
@@ -277,5 +431,28 @@ impl Drop for TmpInode {
             self.account.release(bytes);
         }
         self.account.release_inode();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TmpFile;
+
+    #[test]
+    fn sparse_file_materializes_only_written_ranges() {
+        let mut file = TmpFile::new();
+        file.set_len(64 * 1024 * 1024);
+        assert_eq!(file.len(), 64 * 1024 * 1024);
+        assert_eq!(file.stored(), 0);
+
+        file.materialize(16).unwrap();
+        file.bytes_mut()[..2].copy_from_slice(b"hi");
+        assert_eq!(file.stored(), 16);
+        assert_eq!(&file.bytes()[..4], b"hi\0\0");
+
+        file.truncate_backing(8);
+        assert_eq!(file.stored(), 8);
+        file.truncate_backing(4);
+        assert_eq!(file.stored(), 4);
     }
 }

@@ -50,8 +50,8 @@ use self::state::ROOT_INO;
 
 pub use self::attr::CONTROLLERS;
 pub use self::hooks::{
-    CgroupEvent, CgroupEventHook, CgroupEventKind, CpuStatHook, CpuTimes, CurrentPid, PidExists,
-    clear_cpu_stat_hook, clear_event_hook, clear_process_hooks, set_cpu_stat_hook, set_event_hook,
-    set_process_hooks,
+    CgroupEvent, CgroupEventHook, CgroupEventKind, CpuStatHook, CpuTimes, CurrentPid,
+    PidCgroupHook, PidExists, clear_cpu_stat_hook, clear_event_hook, clear_pid_cgroup_hook,
+    clear_process_hooks, set_cpu_stat_hook, set_event_hook, set_pid_cgroup_hook, set_process_hooks,
 };
 pub use self::inode::{Cgroup2Fs, Cgroup2Mount, CgroupHandle};

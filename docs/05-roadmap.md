@@ -2,15 +2,18 @@
 
 Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-tests-limites.md) §límites.
 
-1. Permisos POSIX y `mknod` de char/block/socket; la resolución de symlinks en
-   el path walk (límite `MAX_SYMLINKS`), los FIFOs, `dirfd`, xattrs, `flock`,
-   `readlink` y la creación de enlaces ya están cubiertos entre este crate y
-   `kernel`, incluidos los symlinks dinámicos de devtmpfs.
+1. Permisos POSIX, `mknod` de char/block/socket en tmpfs/ext4, la resolución de
+   symlinks en el path walk (límite `MAX_SYMLINKS`), los FIFOs, `dirfd`, xattrs,
+   `flock`, `readlink` y la creación de enlaces ya están cubiertos entre este
+   crate y `kernel`, incluidos los symlinks dinámicos de devtmpfs.
 2. Permisos POSIX reales (`umask`, comprobación de uid/gid) y `setattr`
    completo; los campos ya se guardan y reportan en tmpfs.
-3. Dentry cache para ext4; la caché de bloques de 4 KiB con read-ahead y la
-   caché de inodos por handles vivos ya están implementadas y las lecturas
-   normales por descriptor usan el page cache read-through de `kernel`.
+3. La caché de bloques de 4 KiB con read-ahead, la caché de inodos por handles
+   vivos (`Weak<InodeSlot>`) y la caché de directorios por montaje de ext4
+   (`ext4_fs/dir_cache.rs`, LRU acotada a 16384 entradas, invalidada en las
+   mutaciones) ya están implementadas; las lecturas normales por descriptor
+   usan el page cache read-through de `kernel`. El VFS sigue sin dentry cache
+   global.
 4. Compartición de páginas en tmpfs: los mapeos `MAP_SHARED` (RO y RW) ya
    comparten páginas pinneadas y hacen writeback al desmapear/`msync` mediante
    `shared_writable = true`; faltan seguimiento de páginas sucias y coherencia
@@ -35,29 +38,44 @@ Detalle canónico: [`tecnica/03-errores-tests-limites.md`](tecnica/03-errores-te
    kernel/random/boot_id`, `sysconf`/`sysinfo` e inotify nativo ya están en
    `kernel`.
 8. devtmpfs con hotplug real: eventos, registro de drivers y
-   creación/eliminación de nodos en caliente; los nodos de bloque ya existen y
-   son de solo lectura. La metadata mutable (`set_mode`/`set_owner` con
+   creación/eliminación de nodos en caliente; los nodos de bloque ya existen
+   (escribibles si el dispositivo lo permite). La metadata mutable (`set_mode`/`set_owner` con
    `DeviceMeta` atómico en nodos fijos, dinámicos, de bloque, symlinks y
    directorios), los symlinks dinámicos (`/dev/log`) y el alias `tty0` de
    consola (`4:0`) ya están cubiertos para `agetty`/`login` y systemd.
-9. ext4 RW sin journal ya existe (ADR-0019) y sus metadatos mutables se
-   guardan en memoria por montaje (`set_mode`/`set_owner`/`set_times`); faltan
-   persistir esos cambios en disco con coherencia con `ext4-ro`, journal/replay,
-   consistencia ante power-cut y htree. 9p ya es read-write (F3.3-c), pero
-   siguen faltando sus xattrs y `mknod` de char/block/socket.
+9. ext4 RW sin journal ya existe y persiste en disco metadatos, xattrs y
+   `mknod` mediante `ext4-ro` (`set_inode_*`, `set_xattr`, `dev_t` en
+   `i_block[0]`); los htree de profundidad 0 se convierten a lineales y los de
+   mayor profundidad/`EA_INODE` se rechazan, sin dentry cache global y con un
+   solo dispositivo por montaje. Faltan journal/replay, consistencia
+   transaccional ante power-cut y htree de mayor profundidad. 9p ya es
+   read-write (F3.3-c), pero siguen faltando sus xattrs y `mknod` de
+   char/block/socket.
 10. Integración `xpm`/`xpm-aur` sobre la escritura real y, más adelante,
     virtio-fs como alternativa a 9p; la deuda de servidor TCP y red externa
     queda en `kernel-tests`.
 
 ## Pendientes del workspace
 
-Además de la deuda anterior, el workspace mantiene tres pendientes
-obligatorios que condicionan el cierre:
+Además de la deuda anterior, el estado de los pendientes obligatorios
+(2026-12-17) es:
 
-1. Identidad Kavrion sin romper la ABI Linux: la identidad propia sigue
-   pendiente aunque el contrato ABI de `kernel-abi` se mantiene.
-2. Reducir el tiempo de arranque.
-3. Garantizar la instalación completa de `xinstall`.
+1. Identidad Kavrion sin romper la ABI Linux: cerrada con
+   `kernel-abi/src/identity.rs` (`SYSNAME="Linux"`, `PRODUCT="Kavrion"`,
+   release `0.1.0-kavrion`, `VERSION_LINE` de Kavrion); verificada en VM con
+   `uname -a`, `hostnamectl` y `/proc/sys/kernel/osrelease`.
+2. Tiempo de arranque: cerrado con la caché de directorios de ext4; QEMU/OVMF/KVM
+   baja de ~41 s a ~28 s de pared (kernel ~0.25 s, userspace dominante).
+3. Instalación completa de `xinstall`: cerrada el 2026-12-17 con validación
+   post-instalación y autoinstalación `cidata`, confirmada en la ISO online
+   final del 2026-12-20.
 
-Límites de alcance del MVP: ping/ICMP sigue pendiente en red; LUKS y el btrfs
-real (solo sonda de superbloque aquí) quedan fuera del MVP.
+Límites de alcance del MVP: los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y
+`ping_group_range` funcionan; faltan los errores ICMP completos. El DNS externo
+no se puede verificar en el entorno; LUKS y el btrfs real (solo sonda de
+superbloque aquí) quedan fuera del MVP; systemd mantiene el Warning/taint
+old-kernel por la versión numérica `0.1.0` (< 5.14) aunque la identidad sea
+Kavrion; polkit y las ACL de journal tienen limitaciones conocidas. La ISO live
+aún usa el kernel de compatibilidad Arch enmascarado con `quiet` (Kavrion no
+tiene ISO9660, SquashFS ni loop devices); el sistema instalado arranca con
+Kavrion sobre ext4 y la live Kavrion completa es el siguiente hito.

@@ -8,7 +8,7 @@
 //! | `null` | EOF (`0`) | discards, returns `len` |
 //! | `zero` | fills with zeros | discards, returns `len` |
 //! | `full` | fills with zeros | `ENOSPC` |
-//! | `random`, `urandom` | xorshift64* bytes | discards, returns `len` |
+//! | `random`, `urandom` | kernel CSPRNG bytes | discards, returns `len` |
 //! | `console`, `tty`, `ttyS0`, `tty0`, `tty1` | console callback | console callback |
 //! | `ptmx` | `ENXIO` (opened through the descriptor layer) | `ENXIO` |
 //! | `pts/` | directory; slaves are resolved by the descriptor layer | - |
@@ -118,10 +118,6 @@ const CHAR_PERMISSIONS: u32 = 0o600;
 const FIRST_BLOCK_INO: u64 = 256;
 /// Maximum accepted block-device name length (`NAME_MAX`).
 const MAX_BLOCK_NAME_LEN: usize = 255;
-/// Seed used when `rdtsc` and the inode number both yield zero (host tests).
-const FALLBACK_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-/// Multiplier of the xorshift64* output function.
-const XORSHIFT_MULTIPLIER: u64 = 0x2545_f491_4f6c_dd1d;
 
 /// Console write callback: sends bytes to the kernel console.
 pub type ConsoleWrite = fn(&[u8]);

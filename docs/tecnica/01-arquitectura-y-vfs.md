@@ -18,7 +18,9 @@ Arc<dyn Inode> ── InodeFile (offset + OpenFlags)
    ├── CpioFs (initramfs read-only por prefijo)
    ├── ProcFs (backend dinámico con fallback estático)
    ├── DevFs (devtmpfs con nodos char y registro de bloque)
-   ├── Ext4Fs (ext4 RO/RW sobre BlockDevice; metadata mutable en memoria)
+   ├── DevPtsFs (vista /dev/pts sobre la capa PTY nativa)
+   ├── Ext4Fs (ext4 RO/RW sobre BlockDevice; metadatos, xattrs y mknod persistentes)
+   ├── VFatFs (FAT12/16/32 read-write con LFN UTF-16LE)
    ├── NinePFs (9P2000.L read-write sobre NinePChannel)
    ├── OverlayFs (lower RO + upper RW con whiteouts y copy-up)
    ├── Ext4 (probe)
@@ -45,7 +47,9 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 | `tmpfs` | `mod.rs` (fachada y `FileSystem`), `node.rs` (almacén y contabilidad `TmpAccounting`), `inode.rs` (operaciones `Inode`), `options.rs` (`mode=`/`size=`) y tests |
 | `cpio_fs` | Initramfs read-only indexado por prefijo (`CpioFs`, `CpioEntrySpec`) |
 | `ext4` | Estructuras on-disk y `probe`/`mount_ro` |
-| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device` con caché de bloques por montaje, `Ext4Inode` con caché de inodo compartida (`inode_cache.rs`) y overrides de metadata en memoria (`meta.rs`) |
+| `ext4_fs` | Adaptador VFS de `ext4-ro`: `Ext4Fs`, `Ext4Device` con caché de bloques por montaje (write-back por barrera y coalescencia en `block_cache/`), `Ext4Inode` con `MountContext` compartido (estado, inodos, directorios, `fs_id`, `writable`), APIs `*_at` por inodo, caché de inodo con `Weak<InodeSlot>` (`inode_cache.rs`), caché de directorios perezosa LRU de 16384 entradas (`dir_cache.rs`) y helpers de metadatos persistentes (`meta.rs`: modo, tiempos, `dev_t`, errores xattr) |
+| `vfat` | FAT12/FAT16/FAT32 read-write sobre `BlockDevice`: BPB, LFN UTF-16LE, subdirectorios, create/unlink/rmdir/rename, FAT espejo, FSInfo/flush y `statfs` (`vfat/{mod,dir,name,inode}.rs`) |
+| `devpts` | Vista `/dev/pts` sobre la capa PTY nativa: `DevPtsFs`, `ptmx` 5:2, esclavos 136:N con metadata mutable y mutaciones EROFS (`devpts.rs`) |
 | `ninep` | Cliente 9P2000.L read-write: `NinePFs`, `NinePInode`, `NinePChannel`, fids y mensajes (`ninep/proto.rs`, `ninep/inode.rs`) |
 | `btrfs` | Superbloque, `probe`/`mount_ro` |
 | `overlay` | Overlay read/write: merge, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links y rename de ficheros (`overlay/copy.rs`, `overlay/links.rs`, `overlay/xattr.rs`) |
@@ -89,9 +93,13 @@ kernel para `statx` y `/proc/<pid>/fdinfo`.
 El trait `Inode` expone tres capas:
 
 - **Lectura y recorrido**: `ino`, `mode`, `size`, `file_type`, `lookup`,
-  `readdir`, `read`, `cache_id`, `cache_sharable` y `shared_writable`.
+  `readdir`, `readdir_cached` (snapshot `Arc<Vec<DirEntry>>`; por defecto
+  envuelve `readdir`), `read`, `cache_id`, `cache_sharable` y `shared_writable`.
 - **Metadatos**: getters `uid`, `gid`, `nlink`, `atime`, `mtime` y `ctime`.
   Los defaults son `0/0/1/{0,0}`; el kernel compone `Metadata` con ellos.
+  `tmpfs` los inicializa y actualiza con el reloj de pared de `kernel-core`
+  (`realtime_epoch` + uptime) en creación, `write`, `truncate`, `set_times` y
+  mutaciones de directorio/enlaces.
 - **Mutaciones**: `create`, `mkdir`, `mknod`, `unlink`, `rmdir`, `write`,
   `truncate`, `symlink`, `hard_link`, `take_child`, `put_child`, `set_parent`,
   `materialize_upper`, `add_link`, `drop_link`, `set_mode`, `set_owner` y
@@ -102,13 +110,17 @@ El trait `Inode` expone tres capas:
   default de las cuatro es `EOPNOTSUPP` y un atributo ausente en un driver que
   sí los soporta devuelve `ENODATA`.
 
-`tmpfs` implementa las mutaciones (incluido `mknod` de `S_IFREG`/`S_IFIFO`),
-los getters y los xattrs (`user.*`); `cpio` conserva los defaults read-only;
-`ext4` implementa getters sobre el `InodeSlot` cacheado (refrescado en
-`lookup` y tras `write`/`truncate`) y `set_mode`/`set_owner`/`set_times` sobre una tabla
-de overrides en memoria por montaje (`set_mode` conserva `S_IFMT`, `set_times`
-trata `None` como `UTIME_OMIT` y los setters devuelven `EROFS` si el bloque no
-es escribible), sin persistirla en disco; `overlay` implementa los getters,
+`tmpfs` implementa las mutaciones (incluido `mknod` de REG/FIFO/char/block/
+socket con `dev_t`), los getters y los xattrs (`user.*`); `cpio` conserva los
+defaults read-only; `ext4` implementa getters sobre el `InodeSlot` cacheado
+(refrescado en `lookup` y tras mutaciones) y persiste `set_mode`/`set_owner`/
+`set_times`, `mknod` y xattrs con `ext4-ro::Ext4::set_inode_*`/`set_xattr`
+(`set_mode` conserva `S_IFMT`, `set_times` trata `None` como `UTIME_OMIT`, los
+setters devuelven `EROFS` si el bloque no es escribible o el montaje es RO, y
+los htree de profundidad 0 se convierten a lineales mientras los de mayor
+profundidad se rechazan); `vfat` implementa mutaciones FAT12/16/32 y
+`statfs`; `devpts` solo permite metadata mutable de esclavos y devuelve `EROFS`
+en el resto; `overlay` implementa los getters,
 `materialize_upper`, `symlink`, `hard_link`, `take_child`/`put_child` y
 `set_mode`/`set_owner`/`set_times`/xattrs con copy-up, pero el rename de
 directorios devuelve `EXDEV`. El kernel
@@ -182,6 +194,24 @@ Coherencia y límites de los mapeos `MAP_SHARED` escribibles:
 Un fallo de `cache_sharable` o de `shared_writable` no invalida `cache_id`: el
 kernel puede cachear la página y materializar una copia privada o rechazar la
 escritura compartida según la política.
+
+El adaptador ext4 mantiene además cachés propias por montaje, independientes de
+la identidad de page cache: la de bloques (`ext4_fs/block_cache/mod.rs`) y la de
+directorios (`ext4_fs/dir_cache.rs`, `BTreeMap<String, DirSlot>` por inodo de
+directorio con presupuesto global de 16384 entradas, expulsión LRU y snapshot
+`Arc<Vec<DirEntry>>` del listado completo con su tabla `Pending`).
+La tabla de inodos (`ext4_fs/inode_cache.rs`) guarda `Weak<InodeSlot>`: los
+slots los poseen los handles vivos y las entradas de la caché de directorios;
+`release` retira la entrada débil cuando se suelta el último handle. `lookup`
+consulta la caché de directorios (hit, pendiente o ausente) y resuelve solo el
+componente pedido; `readdir_cached` devuelve el snapshot compartido o lo
+construye una vez con `Ext4::for_each_entry_in` (streaming por bloques con
+nombre prestado) e instala snapshot y tabla de nombres bajo el lock del
+filesystem; las mutaciones (create/mkdir/unlink/rmdir/symlink/hard_link/rename)
+invalidan el directorio afectado y descartan el snapshot. `readdir` conserva la
+API `Vec<DirEntry>` clonando el snapshot. El VFS sigue sin dentry cache global;
+los paths absolutos sin symlinks ni `.`/`..` usan un walker lineal con un solo
+buffer canónico y `mount_snapshot_absolute` evita renormar el path ya canónico.
 
 `set_modify_hook(hook)` instala un callback global que se invoca tras
 `write`/`truncate` de tmpfs y antes de eliminar un hijo con `unlink`/`rmdir`.
@@ -298,8 +328,8 @@ resolviendo bajo lock porque solo se usan con tmpfs.
   `install_initial_namespace`, `set_initial_namespace`,
   `unshare_mount_namespace`). `mount`, `mount_fs`, `mount_fs_with_data`,
   `bind_mount`, `remount`, `move_mount`, `umount`, `umount_detach`,
-  `set_mount_attrs` y propagación viven en el namespace. El kernel aún no
-  expone un namespace por proceso.
+  `set_mount_attrs` y propagación viven en el namespace. El kernel expone un
+  namespace de montaje por proceso (`unshare`/`setns` de `CLONE_NEWNS`).
 - La propagación (`MountPropagation`: `Shared`/`Slave`/`Private`/`Unbindable`)
   se valida y se acepta como no-op privado; no hay shared-subtrees reales. El
   kernel traduce `MS_SHARED`/`MS_SLAVE`/`MS_PRIVATE`/`MS_UNBINDABLE` a esa

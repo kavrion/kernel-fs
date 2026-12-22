@@ -14,6 +14,12 @@ kernel-fs/
 ├── rust-toolchain.toml
 ├── docs/
 │   ├── README.md
+│   ├── 01-proposito.md
+│   ├── 02-interfaz-publica.md
+│   ├── 03-estado.md
+│   ├── 04-build-y-testing.md
+│   ├── 05-roadmap.md
+│   ├── 06-licencia-y-referencias.md
 │   ├── tecnica.md
 │   ├── tecnica/
 │   │   ├── 01-arquitectura-y-vfs.md
@@ -53,7 +59,9 @@ kernel-fs/
     │       ├── options.rs
     │       └── size.rs
     ├── cpio_fs.rs
+    ├── devpts.rs
     ├── procfs.rs
+    ├── procfs/sysctl.rs
     ├── procfs/tests.rs
     ├── devfs/
     │   ├── mod.rs
@@ -80,12 +88,21 @@ kernel-fs/
     ├── ext4.rs
     ├── ext4_fs.rs
     ├── ext4_fs/
-    │   ├── block_cache.rs
+    │   ├── block_cache/
+    │   │   ├── mod.rs
+    │   │   └── tests.rs
     │   ├── device.rs
+    │   ├── dir_cache.rs
     │   ├── error.rs
     │   ├── inode.rs
     │   ├── inode_cache.rs
     │   ├── meta.rs
+    │   └── tests.rs
+    ├── vfat/
+    │   ├── mod.rs
+    │   ├── dir.rs
+    │   ├── name.rs
+    │   ├── inode.rs
     │   └── tests.rs
     ├── btrfs.rs
     ├── ninep.rs
@@ -102,9 +119,13 @@ kernel-fs/
     └── sysfs/
         ├── mod.rs
         ├── catalog.rs
+        ├── input.rs
+        ├── net.rs
         ├── attr.rs
         ├── node.rs
         ├── uevent.rs
+        ├── input_tests.rs
+        ├── net_tests.rs
         ├── replay_tests.rs
         ├── tpm_tests.rs
         └── tests.rs
@@ -121,13 +142,13 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 |---|---:|---|---|
 | `lib.rs` | 60 | Declara los módulos y re-exporta la API pública. No contiene lógica. | Re-exports de `Vfs`, `MountFlags`, `Tmpfs`, `ProcFs`, `DevFs`, `Ext4`, `Btrfs`, `NinePFs`/`NinePInode`, `OverlayFs`/`OverlayConfig`, `SysFs` y los traits del VFS. |
 | `vfs/mod.rs` | 34 | Declara los submódulos de `vfs/`, re-exporta la API pública (incluidos los helpers de permisos y `walk_*`) y declara los tests. | Re-exports de `Inode`, `File`, `FileSystem`, `InodeFile`, `Mount`, `Vfs`, `DirEntry`, `StatFs`, `CacheId`, `set_modify_hook`, `Credentials`, `AccessMode`, `InodeMeta`, `check_*`, `walk_mount*`. |
-| `vfs/node.rs` | ~280 | Contrato `Inode` (lectura, metadatos, mutaciones, xattrs con defaults), `FileType`, bits `S_IF*`, identidad de caché, `CacheId`, `next_fs_id` y `ModifyHook`. | `Inode`, `InodeRef`, `DirEntry`, `FileType`, `CacheId`, `ModifyHook`, `set_modify_hook`, `S_IF*`. |
+| `vfs/node.rs` | 469 | Contrato `Inode` (lectura, `readdir_cached`, metadatos, mutaciones, xattrs con defaults), `FileType`, bits `S_IF*`, identidad de caché, `CacheId`, `next_fs_id` y `ModifyHook`. | `Inode`, `InodeRef`, `DirEntry`, `FileType`, `CacheId`, `ModifyHook`, `set_modify_hook`, `S_IF*`. |
 | `vfs/file.rs` | ~240 | `FileSystem` (`mount`, `mount_with_data`, `statfs`, `sync`), `InodeFile` (offset + flags), `Mount` y `StatFs`. | `File`, `FileSystem`, `InodeFile`, `Mount`, `StatFs`. |
 | `vfs/permissions.rs` | 575 | DAC POSIX: `Credentials` (fsuid/fsgid, hasta 32 grupos, capabilities), `AccessMode`, `InodeMeta` (modo/uid/gid) con owner/group/other, root/`CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` (execute bits obligatorios), sticky (`S_ISVTX` + `CAP_FOWNER`) y helpers `check_open`/`check_create`/`check_write`/`check_truncate`/`check_delete`/`check_rename`; tests inline (7). | `Credentials`, `AccessMode`, `InodeMeta`, `MAX_GROUPS`, `ALL_CAPABILITIES`, `S_ISVTX`, `check_access`, `check_open`, `check_create`, `check_write`, `check_truncate`, `check_sticky_delete`, `check_delete`, `check_rename`, `open_access_mode`, `may_access`. |
-| `vfs/walk.rs` | ~395 | Path walk con symlinks, chroot lógico y anclaje de targets absolutos; variantes con credenciales (`walk_mount_as`, `walk_mount_nofollow_as`) que validan permiso `X` de directorios. | `walk_mount`, `walk_mount_as`, `walk_mount_nofollow`, `walk_mount_nofollow_as`, `walk_path` (interno). |
-| `vfs/registry.rs` | ~488 | `Vfs` sobre `MountNamespace`: montajes, resolución (`resolve*`, `*_as`), `open_as`/`create_as`/`mkdir_as`/`unlink_as`/`rmdir_as`/`parent_as`, snapshot de montaje y helpers de acceso/permiso. | `Vfs` (todas las variantes `*_as`), `check_access`, `may_access`. |
+| `vfs/walk.rs` | 469 | Path walk con symlinks, chroot lógico y anclaje de targets absolutos; fast path lineal sin allocaciones de componentes para paths absolutos sin symlinks ni `.`/`..`; variantes con credenciales (`walk_mount_as`, `walk_mount_nofollow_as`) que validan permiso `X` de directorios. | `walk_mount`, `walk_mount_as`, `walk_mount_nofollow`, `walk_mount_nofollow_as`, `walk_path` (interno). |
+| `vfs/registry.rs` | 502 | `Vfs` sobre `MountNamespace`: montajes, resolución (`resolve*`, `*_as`), `open_as`/`create_as`/`mkdir_as`/`unlink_as`/`rmdir_as`/`parent_as`, snapshots de montaje (`mount_snapshot`, `mount_snapshot_absolute`) y helpers de acceso/permiso. | `Vfs` (todas las variantes `*_as`), `check_access`, `may_access`. |
 | `vfs/tests.rs` + `vfs/tests/{walk,permissions,mount_api}.rs` | 14 + 16 + 4 + 4 | Tests base del VFS, walk/resolución, permisos DAC y namespaces/atributos/árboles de montaje. | 45 tests. |
-| `path.rs` | 211 | Normalización léxica de paths, join contra `cwd`, split padre/hijo y validación de nombres. | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`. |
+| `path.rs` | 316 | Normalización léxica de paths con fast path para absolutos ya canónicos (`is_normalized_absolute`), join contra `cwd`, split padre/hijo y validación de nombres. | `normalize`, `resolve_at`, `split_parent`, `validate_name`, `is_normalized_absolute`, `MAX_PATH_LEN`, `MAX_NAME_LEN`, `MAX_SYMLINKS`, `MAX_DEPTH`. |
 | `mount.rs` | ~277 | Flags de montaje, `MountPoint` e identidad estable de cada montaje; fachada de `mount/`. | `MountFlags`, `MountPoint`, `MountPoint::id`, `bind_at`, `moved_to`, `set_flags`, `covers`, `path_covers`, `covering_mount`, `mount_id_for_path`; re-exports de `mount/`. |
 | `mount/attrs.rs` | ~283 | Traducción y validación de `MOUNT_ATTR_*` para `fsmount`/`mount_setattr`: atime, máscaras disjuntas, `IDMAP` y bits desconocidos rechazados, `NOSYMFOLLOW` aceptado e ignorado. | `MountAttrUpdate`, `validate_mount_attrs`, `flags_from_mount_attrs`, `apply_mount_attr_update`. |
 | `mount/namespace.rs` | ~423 | `MountNamespace` clonable con tabla plana (último gana), `mount`/`mount_fs(_with_data)`, bind recursivo, remount, move, umount, detach, atributos recursivos y propagación validada no-op; registro del namespace inicial y `unshare`. | `MountNamespace`, `MountNamespaceRegistry`, `MountPropagation`, `initial_namespace`, `install_initial_namespace`, `set_initial_namespace`, `unshare_mount_namespace`. |
@@ -136,32 +157,40 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 | `block.rs` | 200+ | Contrato de dispositivo de bloques síncrono y read-only; vistas de partición. | `BlockDevice`, `BLOCK_SIZE`, `PartitionDevice`, `SECTOR_SIZE`. |
 | `partition.rs` | 500+ | Parser MBR/GPT con CRC32, protective MBR y límites. | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind`. |
 | `tmpfs/mod.rs` | 175 | Fachada de tmpfs: construcción con opciones, `root`, `fs_id`, `inode_count`, `size_limit`, `used_bytes`, `FileSystem` (`mount`, `mount_with_data`, `statfs`). | `Tmpfs`, `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET`. |
-| `tmpfs/node.rs` | ~201 | Nodo `TmpInode`, `NodeData`, `FileMeta`, `TmpAccounting` (usado/límite atómicos) y constantes de inodo/`TMPFS_UNLIMITED`. | Internos; `TMPFS_UNLIMITED`, `TmpAccounting`. |
-| `tmpfs/inode.rs` | ~501 | Implementación de `Inode` sobre tmpfs: crear/leer/escribir/esparsear, truncate/fallocate, symlink/hard_link/rename vía take/put, `mknod` REG/FIFO, xattrs `user.*` con presupuesto, contabilidad y `EFBIG`/`ENOSPC`. | `Inode` implementado. |
+| `tmpfs/node.rs` | 458 | Nodo `TmpInode`, `NodeData`, `TmpFile` (longitud lógica `len` y `Vec<u8>` materializado bajo demanda con `materialize`/`truncate_backing`), `FileMeta` (timestamps de reloj de pared vía `wall_clock_timespec`), `TmpAccounting` (usado/límite atómicos), `readdir_snapshot` con generación y snapshot `Arc<Vec<DirEntry>>`, marcas `touch_modified` (invalidan el snapshot) y constantes de inodo/`TMPFS_UNLIMITED`. | Internos; `TMPFS_UNLIMITED`, `TmpAccounting`. |
+| `tmpfs/inode.rs` | 597 | Implementación de `Inode` sobre tmpfs: crear/leer/escribir con `TmpFile` disperso (lectura con ceros sintetizados, `write`/`truncate` con reserva lógica y materialización diferida), `set_times`, `set_mode`/`set_owner`, enlaces y mutaciones de directorio; truncate/fallocate, symlink/hard_link/rename vía take/put, `mknod` de REG/FIFO/char/block/socket con `dev_t`, xattrs `user.*` con presupuesto, contabilidad y `EFBIG`/`ENOSPC`. | `Inode` implementado. |
 | `tmpfs/options.rs` | 176 | Parseo de `mode=` (octal ≤ `0o7777`) y `size=` (dígitos + sufijo K/M/G binario, case-insensitive), ignorando opciones desconocidas, con `EINVAL` en valores inválidos; tests inline. | `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`. |
-| `tmpfs/tests.rs` + `tmpfs/tests/{options,size}.rs` | 17 + 6 + 5 (+2 inline en options.rs) | Tests base de tmpfs, opciones de montaje y contabilidad de tamaño (`with_mount_data`, `used_bytes`, `ENOSPC`, `EFBIG`, liberación al truncar/borrar/hard links). | 30 tests. |
+| `tmpfs/tests.rs` + `tmpfs/tests/{options,size}.rs` | 21 + 6 + 5 (+4 inline en options.rs y node.rs) | Tests base de tmpfs, opciones de montaje, contabilidad de tamaño (`with_mount_data`, `used_bytes`, `ENOSPC`, `EFBIG`, liberación al truncar/borrar/hard links), truncado disperso de 64 MiB sin materializar, `TmpFile` bajo demanda y timestamps con reloj avanzado (`wall_clock_timespec`, create/write/truncate/set_times y directorios). | 36 tests. |
 | `cpio_fs.rs` | 575 | Initramfs read-only indexado por prefijo: índice de `CpioEntrySpec`, inos deterministas, `cache_id` y `cache_sharable = true`. | `CpioFs::new(prefix, entries)`, `CpioFs::root`, `CpioEntrySpec`; `FileSystem`/`Inode` implementados. |
-| `procfs.rs` | 1585 | procfs con backend dinámico y fallback estático; escritura validada en `oom_score_adj`, `loginuid`, nodos sintéticos de login y `proc_sys` (hostname/domainname vía `ProcBackend`); `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir` como symlinks mágicos resueltos por `kernel` en la resolución de paths y `access`. | `ProcFs`, `ProcBackend` (incluye `hostname`/`domainname`/`set_hostname`/`set_domainname`), `ProcProcess`, `ProcFdInfo`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/fdinfo/maps/ns, `loginuid`, `uid_map`, `limits`. |
+| `procfs.rs` | ~1610 | procfs con backend dinámico y fallback estático; escritura validada en `oom_score_adj`, `loginuid`, nodos sintéticos de login y `proc_sys` (hostname/domainname y `net/ipv4/ping_group_range` vía `ProcBackend`; `ostype`/`osrelease`/`version` e `/proc/version` desde `kernel_abi::identity`); `/proc/<pid>/status` incluye `CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb` en hex de 16 dígitos desde `ProcProcess`; `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir` como symlinks mágicos resueltos por `kernel` en la resolución de paths y `access`. | `ProcFs`, `ProcBackend` (incluye `hostname`/`domainname`/`set_hostname`/`set_domainname`, `ping_group_range`/`set_ping_group_range` y `cgroup_for(pid)` con default al raíz), `ProcProcess` (con los cinco conjuntos de capabilities), `ProcFdInfo`, `set_backend`, `clear_backend`; uptime/meminfo/mounts/pid/self/fd/fdinfo/maps/ns, `loginuid`, `uid_map`, `limits`, `cgroup`. |
+| `procfs/sysctl.rs` | ~430 | Árbol `/proc/sys`: `kernel/{hostname,domainname,ostype,osrelease,version,cap_last_cap,random/boot_id}`, `fs/{file-max,nr_open}` y `net/ipv4/ping_group_range` (0644, `"low high\\n"` en `0..=0x7fffffff`, `low > high` permitido para deshabilitar); backends opcionales para UTS y rango ping con fallback estático en host tests. | `SysNode`, `SysFile`, `parse_ping_group_range`, `SYSCTL_INO_BASE`. |
 | `devfs/mod.rs` | 216 | Punto de entrada de devtmpfs: documentación, constantes, `DeviceMeta` atómico, callbacks de consola, `DevFs`/`FileSystem` y re-exports de los submódulos. | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `reset_symlinks`; re-exporta la API de `nodes.rs` y `block.rs`. |
 | `devfs/nodes.rs` | 689 | Árbol fijo de once nodos de carácter y directorios estáticos (`pts`, `shm`), registro dinámico de caracteres, `lookup`/`readdir`, mutaciones de directorio (`symlink`/`unlink`/`rmdir`) y validación de colisiones. | `register_char_device`, `unregister_char_device`, `char_device`, `char_device_names`, `reset_char_devices`, `fixed_device_numbers`, `char_device_numbers`, `register_tpm_device`, `unregister_tpm_device`; nodos `null`, `zero`, `full`, `random`, `urandom`, `console`, `tty`, `tty0`, `ttyS0`, `tty1`, `ptmx`, `pts/`, `shm`, `tpm0`, `S_IFCHR`, `S_IFDIR` y `S_IFLNK`. |
 | `devfs/block.rs` | 266 | Registro global de dispositivos de bloque, inodos `BlockInode` con E/S por sectores y números sintéticos para procfs/sysfs. | `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `block_device_numbers`, `block_device_size`, `reset_block_devices`; `S_IFBLK \| 0o660`. |
 | `devfs/links.rs` | 227 | Tabla global de symlinks dinámicos: `SymlinkInode` (`S_IFLNK \| 0o777`, `size()` = target, `read` del payload), validación de target, colisiones con los otros registros, poda de directorios desaparecidos y reset. | `reset_symlinks`; helpers internos usados por `nodes.rs` y `block.rs` (`symlink`/`read`/`unlink`/`rmdir` llegan por el trait `Inode`). |
 | `devfs/tests.rs` + `devfs/tests/symlink.rs` + inline de `devfs/nodes.rs` | 687 + 373 | Tests de host: helpers y 19 tests base de devtmpfs (incluido `tty0`); `symlink.rs` añade 7 tests de symlinks (creación, payload/metadatos, follow/nofollow y cadenas en el VFS, colisiones en ambos sentidos, validación de nombres/targets, poda en directorios dinámicos, `unlink`/`rmdir` y reset) y `nodes.rs` aporta el test de `tpm0`. | 27 tests. |
-| `cgroup2/mod.rs` | 57 | Punto de entrada del módulo: declara los submódulos internos y re-exporta la API pública (incluidos eventos, CPU y handles). | `Cgroup2Fs`, `Cgroup2Mount`, `CgroupHandle`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`, `CurrentPid`, `PidExists`, `CONTROLLERS`. |
-| `cgroup2/attr.rs` | ~541 | Inventario de atributos v2 (`cgroup.*`, `memory.*`, `pids.*`, `cpu.*`): nombres, inodos sintéticos, payloads, lectura de límites y validación de escrituras; `cgroup.events`/`pids.events`/`cpu.stat` formateados, recoge eventos `Populated`/`Frozen` al escribir y consulta `CpuStatHook`. | `Attr` (privado), `CONTROLLERS`; `content`/`write` usados por los inodos. |
-| `cgroup2/hooks.rs` | 150 | Callbacks globales: PID actual/existencia, hook de eventos (`Populated`/`Frozen`/`Removed`, se llama fuera del lock), hook de CPU (`CpuTimes`) y `PendingEvent`/`emit_events` en orden. | `CurrentPid`, `PidExists`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`. |
-| `cgroup2/inode.rs` | ~521 | Inodos del VFS de la jerarquía: directorios, atributos, `mkdir`/`rmdir` (emite `Removed` antes de soltar el nodo y `Populated` del padre después), `readdir`, metadatos, montaje, `Cgroup2Mount` y `CgroupHandle` (`add_cpu_usage`/`add_cpu_time`, saturantes, `NotFound` tras `rmdir`). | `Cgroup2Fs`, `Cgroup2Mount`, `CgroupHandle`; `FileSystem`/`Inode` implementados. |
-| `cgroup2/state.rs` | ~421 | Árbol en memoria y estado por nodo: `subtree_control`, freezer, límites `memory.*`/`pids.*`/`cpu.*`, PIDs e hilos deduplicados, `populated`, `CpuTimes` saturantes, `parse_cpu_max`/`parse_cpu_weight` y `format_cpu_stat`. | `State`, `Inner`, `DirNode`, `Limits`, `Cpu`, `CpuTimes`, `UNLIMITED`. |
-| `cgroup2/tests.rs` + `cgroup2/tests/` | ~2.1k | Tests de host: helpers y módulos `attributes`, `memory`, `pids`, `tree`, `events` (transiciones/hook/rmdir) y `cpu` (`cpu.*`, handles y hook). | 23 tests. |
+| `cgroup2/mod.rs` | 60 | Punto de entrada del módulo: declara los submódulos internos y re-exporta la API pública (incluidos eventos, CPU, handles y `PidCgroupHook`). | `Cgroup2Fs`, `Cgroup2Mount`, `CgroupHandle`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`, `set_pid_cgroup_hook`, `clear_pid_cgroup_hook`, `CurrentPid`, `PidExists`, `PidCgroupHook`, `CONTROLLERS`. |
+| `cgroup2/attr.rs` | ~535 | Inventario de atributos v2 (`cgroup.*`, `memory.*`, `pids.*`, `cpu.*`): nombres, inodos sintéticos, payloads, lectura de límites y validación de escrituras; `cgroup.events`/`pids.events`/`cpu.stat` formateados, recoge eventos `Populated`/`Frozen` al escribir y consulta `CpuStatHook`. | `Attr` (privado), `CONTROLLERS`; `content`/`write` usados por los inodos. |
+| `cgroup2/hooks.rs` | 175 | Callbacks globales: PID actual/existencia, migración de PID a ruta (`PidCgroupHook`), hook de eventos (`Populated`/`Frozen`/`Removed`, se llama fuera del lock), hook de CPU (`CpuTimes`) y `PendingEvent`/`emit_events` en orden. | `CurrentPid`, `PidExists`, `PidCgroupHook`, `CgroupEvent`, `CgroupEventKind`, `CgroupEventHook`, `set_event_hook`, `clear_event_hook`, `CpuTimes`, `CpuStatHook`, `set_cpu_stat_hook`, `clear_cpu_stat_hook`, `set_process_hooks`, `clear_process_hooks`, `set_pid_cgroup_hook`, `clear_pid_cgroup_hook`. |
+| `cgroup2/inode.rs` | ~560 | Inodos del VFS de la jerarquía: directorios, atributos, `mkdir`/`rmdir` (emite `Removed` antes de soltar el nodo y `Populated` del padre después), `readdir`, metadatos owner/modo, `cgroup.procs`/`threads` vivos, montaje, `Cgroup2Mount` y `CgroupHandle` (`add_cpu_usage`/`add_cpu_time`, saturantes, `NotFound` tras `rmdir`). | `Cgroup2Fs`, `Cgroup2Mount`, `CgroupHandle`; `FileSystem`/`Inode` implementados. |
+| `cgroup2/state.rs` | ~480 | Árbol en memoria y estado por nodo: `subtree_control`, freezer, `NodeMeta` (uid/gid/modo), límites `memory.*`/`pids.*`/`cpu.*`, PIDs e hilos deduplicados con migración y filtro de vivos, `populated`, `CpuTimes` saturantes, `parse_cpu_max`/`parse_cpu_weight` y `format_cpu_stat`. | `State`, `Inner`, `DirNode`, `NodeMeta`, `Limits`, `Cpu`, `CpuTimes`, `UNLIMITED`. |
+| `cgroup2/tests.rs` + `cgroup2/tests/` | ~2.2k | Tests de host: helpers y módulos `attributes`, `memory`, `pids`, `tree`, `events` (transiciones/hook/rmdir), `cpu` (`cpu.*`, handles y hook), delegación de owner/modo, migración y filtrado de vivos. | 26 tests. |
 | `ext4.rs` | 509 | Estructuras on-disk de ext4, validación de geometría y sonda de montaje. | `Ext4Superblock`, `Ext4Inode`, `Ext4ExtentHeader`, `Ext4Extent`, `Ext4ExtentIndex`, `probe`, `mount_ro`, `Ext4`. |
-| `ext4_fs.rs` | 168 | Fachada del adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone `Ext4Fs` (`FileSystem`, `statfs`), `root`/`fs_id`/`is_writable` y los módulos de caché, inodo, dispositivo y metadatos. | `Ext4Device` (re-export), `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` implementado. |
-| `ext4_fs/device.rs` | 84 | `Ext4Device`: adaptador a `ext4_ro::BlockDevice`/`WritableBlockDevice` con una caché de bloques por montaje; `write_blocks` invalida el rango escrito y `barrier` reenvía `flush`. | `Ext4Device::new`, `Ext4Device::with_cache` (solo tests). |
-| `ext4_fs/block_cache.rs` | 521 | Caché directa de 512 bloques de 4 KiB (2 MiB), read-ahead de 8 bloques (32 KiB) con fallback a un bloque, invalidación por rango y contadores; tests (6) de aciertos, prefetch, sub-bloques, fallback e invalidación. | `BlockCache`, `BlockCacheStats`, `CACHE_BLOCK_SIZE`, `DEFAULT_CACHE_ENTRIES`, `DEFAULT_PREFETCH_BLOCKS` (privados del módulo). |
-| `ext4_fs/inode.rs` | 427 | `Ext4Inode`: implementa `Inode` sobre el parser; `read` usa la instantánea del `InodeSlot`, `write`/`truncate` actualizan el slot y notifican el page cache, y los getters aplican los overrides de metadata. | `Ext4Inode` (privado); `Inode` implementado. |
-| `ext4_fs/inode_cache.rs` | 194 | Tabla de slots de inodo por montaje, compartidos por los handles vivos: `InodeSlot` con `ext4_ro::Inode`+`AtomicU64` de tamaño, refresco en `lookup`/mutaciones y retirada al soltar el último handle; tests (3). | `InodeCache`, `InodeSlot`, `new_cache`, `acquire`, `store`, `release` (privados del módulo). |
-| `ext4_fs/meta.rs` | 189 | Tabla compartida de overrides de metadatos por inodo (`MetaOverrides = Arc<SpinLock<BTreeMap<u32, MetaOverride>>>`) y helpers puros de merge; sin persistencia en disco. Tests unitarios (3). | `new_table`, `merge_mode`, `effective_*`, `set_mode`/`set_owner`/`set_times` (privados del módulo). |
+| `ext4_fs.rs` | 171 | Fachada del adaptador VFS sobre `libs/ext4-ro`: monta el parser, expone `Ext4Fs` (`FileSystem`, `statfs`), `root`/`fs_id`/`is_writable` y crea el `MountContext` (estado, inodos, directorios, `fs_id` y `writable`). | `Ext4Device` (re-export), `Ext4Fs`, `Ext4Fs::new`, `root`; `FileSystem` implementado. |
+| `ext4_fs/device.rs` | 132 | `Ext4Device`: adaptador a `ext4_ro::BlockDevice`/`WritableBlockDevice` con una caché de bloques por montaje; las escrituras pequeñas se bufferizan en la caché y `barrier` vuelca las entradas sucias coalescidas y llama `flush`; las grandes van directas y actualizan las entradas cacheadas. | `Ext4Device::new`, `Ext4Device::with_cache` (solo tests). |
+| `ext4_fs/block_cache/mod.rs` | 580 | Caché LRU de 512 bloques de 4 KiB (2 MiB), read-ahead de 8 bloques (32 KiB) con fallback a un bloque, entradas sucias con volcado por rangos contiguos (`flush_dirty`), actualización en sitio (`update_range`), contadores y expulsión que vuelca sucias. `Ext4Device` salta la caché para lecturas/escrituras >= 64 KiB. | `BlockCache`, `BlockCacheStats`, `CACHE_BLOCK_SIZE`, `DEFAULT_CACHE_ENTRIES`, `DEFAULT_PREFETCH_BLOCKS` (privados del módulo). |
+| `ext4_fs/block_cache/tests.rs` | 238 | 7 tests: aciertos/read-ahead, sub-bloques, fallback al final, LRU, invalidación exacta, troceo de rangos y escritura diferida/expulsión sucia. | — |
+| `ext4_fs/inode.rs` | 496 | `MountContext` compartido (estado, inodos, directorios, `fs_id` y `writable`) y `Ext4Inode`: implementa `Inode` sobre el parser usando las APIs por inodo de `ext4-ro` (`*_at`, `readlink_ino`, `for_each_entry_in`), `lookup` consulta la `DirCache` perezosa y resuelve solo el componente pedido, `readdir_cached` cachea el listado con streaming y lo instala bajo el lock del filesystem, `read` usa la instantánea del `InodeSlot`, `write`/`truncate` actualizan el slot y notifican el page cache, y `set_mode`/`set_owner`/`set_times`/`mknod`/xattrs persisten con `ext4-ro` actualizando el slot. | `Ext4Inode`, `MountContext` (privados); `Inode` implementado. |
+| `ext4_fs/inode_cache.rs` | 207 | Tabla por montaje de slots de inodo compartidos por handles vivos y entradas de `DirCache`: la tabla guarda `Weak<InodeSlot>`, los slots los poseen los handles y la caché de directorios, y `release` retira la entrada débil cuando se suelta el último handle; `InodeSlot::ino()` expone el número on-disk; tests (3). | `InodeCache`, `InodeSlot`, `new_cache`, `acquire`, `store`, `release`, `InodeSlot::ino` (privados del módulo). |
+| `ext4_fs/dir_cache.rs` | 482 | Caché de entradas de directorio por montaje, acotada a 16384 entradas con expulsión LRU por directorio: entradas `Ready`/`Pending`, snapshot `Arc<Vec<DirEntry>>` del listado (`listing`/`store_listing`), listados completos o parciales, distingue `DirLookup::Hit`/`Pending`/`Absent`, resolución perezosa al consultar, invalidación total del snapshot en mutaciones y no cachea directorios mayores que el presupuesto; tests (5). | `DirCache`, `DirLookup`, `DirSlot`, `DEFAULT_DIR_CACHE_ENTRIES` (privados del módulo). |
+| `ext4_fs/meta.rs` | 99 | Helpers puros para persistir metadatos: merge de modo conservando el tipo, conversion de `Timespec` a segundos ext4, conversion `dev_t` Linux <-> campo ext4 y mapeo de errores xattr (`ENODATA`/`EOPNOTSUPP`). Tests unitarios (3). | `merge_mode`, `timespec_seconds`, `ext4_device_field`, `map_xattr_error`, `map_xattr_write_error` (privados del módulo). |
 | `ext4_fs/error.rs` | 56 | Traducción de `ext4_ro::Error`, `WriteError` y errores de bloque a `KernelError`. | `map_error`, `map_write_error`, `map_device_error` (privados del módulo). |
-| `ext4_fs/tests.rs` | 599 | Tests host del adaptador: dispositivo y caché (aciertos, read-ahead, invalidación), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, overrides persistentes, aislamiento entre montajes, `EROFS`, dispositivo intacto, lecturas cacheadas y coherencia entre handles tras `write`/`truncate`. | 15 tests. |
+| `ext4_fs/tests.rs` | 960 | Tests host del adaptador: dispositivo y caché, modos de montaje, mapeo de errores, metadatos persistentes, xattrs (incluido `security.capability`), `mknod`, `nlink`, `blocks`, `statfs`/`sync`, `shared_writable`, lecturas cacheadas y persistencia con `e2fsck -fn` sobre una imagen real. | 22 tests. |
+| `vfat/mod.rs` | 650 | `VFatFs`/`VFatState`: parseo de BPB FAT12/16/32, lectura/escritura de sectores, FAT espejo, cadenas de clusters, reserva/liberacion, FSInfo y `FileSystem` (`statfs`, `sync`). | `VFatFs`. |
+| `vfat/dir.rs` | 660 | Directorios FAT: parser de entradas + LFN, huecos libres, crecimiento por clusters, creacion/borrado/rename, `..` y metadatos de entrada. | Internos del modulo. |
+| `vfat/name.rs` | 320 | Nombres 8.3, LFN UTF-16LE, checksum, atributos y conversion de timestamps DOS/Unix. | Internos del modulo. |
+| `vfat/inode.rs` | 980 | Implementacion de `Inode` sobre FAT: lookup/readdir/read/write/truncate/create/mkdir/unlink/rmdir/rename, metadatos y `statfs`/`sync`. | `VFatInode`. |
+| `vfat/tests.rs` | 380 | Tests host con `mkfs.vfat`: FAT12/16/32, LFN, subdirectorios, rename, huecos, lectura de arboles mtools y `fsck.vfat -n`. | 6 tests. |
 | `btrfs.rs` | 336 | Superbloque btrfs, validación de geometría y sonda de montaje. | `BtrfsSuperblock`, `probe`, `mount_ro`, `Btrfs`. |
 | `ninep.rs` | 126 | Fachada del cliente 9P2000.L read-write: `NinePFs`, el canal inyectable y el `FileSystem` (`mount`, `statfs` y `sync`). Re-exporta `NinePInode`, `Qid` y `MAX_MSIZE`. | `NinePFs::new`, `root`, `fs_id`, `msize`, `tag`; `NinePChannel`; `FileSystem` implementado. |
 | `ninep/proto.rs` | 847 | Protocolo 9P2000.L: negociación, reader/writer, `TempFid`, `Tgetattr`/`Tsetattr`, `Twalk`/`Tlopen`/`Tread`/`Treaddir`, `Tlcreate`/`Tmkdir`/`Tmknod`/`Tsymlink`/`Treadlink`, `Tlink`/`Trenameat`/`Tunlinkat`, `Twrite` (troceado a `msize - 23`), `Tfsync`, clunk y mapeo de `Rlerror`. | `MAX_MSIZE`, `Qid`; `NinePState`; `Attr`; usado por `inode.rs`. |
@@ -172,7 +201,7 @@ cuando conviene separar un bloque de tests (`cgroup2` y `devfs`).
 | `overlay/links.rs` | 142 | Hard links, `take_child`/`put_child` (rename) y `set_parent`: materialización del target, comprobación de `cache_id` y restauración de whiteouts. | `hard_link`, `take_child`, `put_child`, `set_parent`. |
 | `overlay/xattr.rs` | 43 | Xattrs del overlay: lectura del backing efectivo y mutaciones con copy-up. | `get_xattr`, `set_xattr`, `list_xattrs`, `remove_xattr`. |
 | `overlay/tests.rs` | 1234 | Tests de host del overlay con tres `Tmpfs`. | Merge, whiteouts, copy-up, symlinks, metadatos, xattrs, hard links, rename, rollback, directorios, errores y `RDONLY`. |
-| `sysfs/` | ~3200 | `mod.rs` (montaje y re-exports), `catalog.rs` (clases e inventario vivo de block, con los cinco tty del replay, `lo`/`eth0` en `net` y `tpm0`), `attr.rs` (dev/uevent/subsystem, `ifindex`/`type`/`address`, `tpm_version_major` y extras), `node.rs` (árbol, inodos, symlinks de clase y `/sys/dev`), `uevent.rs` (validación de `uevent` y hook `set_uevent_hook`), `replay_tests.rs` (DEVPATH canónico y eventos sobre la clase symlink), `tpm_tests.rs` (2 tests de `tpm0`/`10:224`) y `tests.rs` (20 tests + 4 de `uevent.rs` + 2 de `replay_tests.rs` + 2 de `tpm_tests.rs` = 28). | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook`; publica tty, block, net (`lo`/`eth0`), input y tpm con `/sys/class/...` y `/sys/dev/...` como symlinks, atributos y `uevent` escribible (`INTERFACE`/`IFINDEX` en `net`). |
+| `sysfs/` | ~4200 | `mod.rs` (montaje y re-exports), `catalog.rs` (clases e inventario vivo de block, tty del replay, `tpm0`/DRM y llamada a los hooks de net/input), `input.rs` (modelo `InputDeviceInfo`/`InputAbsInfo`, hook `InputDevicesHook`, fallback `event0`/`event1`), `net.rs` (modelo `NetDeviceInfo`, hook `NetDevicesHook`, fallback `lo`/`eth0`), `attr.rs` (`dev`/`uevent`/`subsystem`, atributos net completos, `tpm_version_major`, input `name`/`phys`/`uniq`/`properties`, `capabilities/{ev,key,rel,abs,msc,sw,led,snd}`, `id/*` y atributos del padre virtio de DRM), `node.rs` (árbol, inodos con stride 16 en net, symlinks de clase y `/sys/dev`, `bus/virtio`), `uevent.rs` (validación de `uevent` y hook `set_uevent_hook`), `input_tests.rs`/`net_tests.rs`, `replay_tests.rs` y `tpm_tests.rs`. | `SysFs`, `Uevent`, `UeventAction`, `UeventHook`, `set_uevent_hook`, `clear_uevent_hook`, `InputDeviceInfo`, `InputAbsInfo`, `InputDevicesHook`, `set_input_devices_hook`, `clear_input_devices_hook`, `NetDeviceInfo`, `NetDevicesHook`, `set_net_devices_hook`, `clear_net_devices_hook`; publica tty, block, net/input dinámicos, tpm y drm con `/sys/class/...` y `/sys/dev/...` como symlinks, atributos, padre virtio sintético (`device/`) para libdrm y `uevent` escribible. |
 
 ## 3. Mapa de módulos
 
@@ -221,8 +250,9 @@ el mapa solo detalla las dependencias estructurales.
    `libs/<nombre>-ro/` según el estándar 19 §2.3 y deja en este crate solo el
    adaptador VFS y la sonda. `ext4-ro` es el ejemplo: `ext4_fs.rs` conecta el
    trait `block::BlockDevice` con el parser y construye `Ext4Inode`;
-   `ext4_fs/meta.rs` guarda los overrides de metadata en memoria y
-   `ext4_fs/error.rs` concentra el mapeo de errores.
+   `ext4_fs/meta.rs` concentra helpers de metadatos/dev/xattr y
+   `ext4_fs/error.rs` el mapeo de errores; `vfat/` es el ejemplo de filesystem
+   on-disk nuevo con subdirectorios y `Inode` propio.
 
 ### Cambios en VFS, permisos y montajes
 
@@ -238,7 +268,10 @@ el mapa solo detalla las dependencias estructurales.
    `MOUNT_ATTR_*` y `mount/tree.rs` implementa árboles detached. `Vfs` solo
    delega y añade las variantes por credenciales. Al añadir una operación de
    montaje, impleméntala en `MountNamespace` y exponla en `Vfs`.
-4. No hay dentry cache; `dirfd`/`flock`/locks POSIX siguen en `kernel`.
+4. No hay dentry cache en el VFS; ext4 tiene una caché de directorios por
+   montaje (`ext4_fs/dir_cache.rs`, LRU acotada a 16384 entradas) que `lookup`
+   consulta y rellena y las mutaciones invalidan. `dirfd`/`flock`/locks POSIX
+   siguen en `kernel`.
 
 ### Cambios en overlay
 
@@ -308,14 +341,16 @@ el mapa solo detalla las dependencias estructurales.
    contadores `CgroupHandle` o `CpuStatHook` (sin lock), `cpu.max`/`cpu.weight`
    validan rango y se guardan sin aplicar.
 4. Los PIDs de `cgroup.procs` y los TIDs de `cgroup.threads` se guardan en
-   listas deduplicadas por nodo; `pids.current` solo cuenta PIDs. No hay
-   notificación de salida de procesos: las entradas viven hasta el `rmdir` del
-   nodo, que no falla por tener PIDs/hilos registrados. Los cambios de
-   `populated`/`frozen` y el `rmdir` se emiten por `set_event_hook` fuera del
-   lock (`CgroupEvent { path, ino, kind }`, orden `Removed` antes de soltar el
-   nodo y `Populated` del padre después). `populated` es recursivo en nodos no
-   raíz (incluye hilos) y la raíz conserva el valor histórico 2 sin emitir
-   eventos de población.
+   listas deduplicadas por nodo y migran entre nodos; `pids.current`,
+   `cgroup.procs` y `populated` filtran los PIDs que `pid_exists` da por
+   muertos (el kernel excluye zombis). `NodeMeta` guarda uid/gid/modo de
+   directorios y atributos (los atributos heredan el dueño del directorio hasta
+   un `chown` explícito). `set_pid_cgroup_hook(pid, path)` informa de cada
+   migración para `/proc/<pid>/cgroup`. Los cambios de `populated`/`frozen` y el
+   `rmdir` se emiten por `set_event_hook` fuera del lock (`CgroupEvent { path,
+   ino, kind }`, orden `Removed` antes de soltar el nodo y `Populated` del
+   padre después); la raíz conserva el valor histórico 2 sin emitir eventos de
+   población.
 
 ### Cambios en sysfs
 
@@ -326,10 +361,17 @@ el mapa solo detalla las dependencias estructurales.
 2. Los dispositivos se publican en `/sys/devices/virtual/<class>/<device>` y
    `/sys/class/<class>/<device>` es un symlink relativo a esa ruta canónica.
    Mantén ambos rangos de inodos separados (dispositivos y symlinks de clase) y
-   actualiza `inodes_are_unique_and_stable_across_both_views`.
+   actualiza `inodes_are_unique_and_stable_across_both_views`. Los nodos DRM
+   añaden `device/` (padre virtio-pci con `subsystem` relativo
+   `../../../../../bus/virtio`, `uevent` con `PCI_SLOT_NAME` y `vendor`/
+   `device`/`revision`/`subsystem_vendor`/`subsystem_device`) y
+   `/sys/bus/virtio` usa los inodos 22/23; el rango del padre DRM empieza en
+   1280.
 3. Solo `Attribute::Uevent` admite `write`/`truncate`; el resto de atributos y
    operaciones de namespace devuelven `EROFS`. Un test de escritura de `uevent`
    debe tomar `sysfs::uevent::TEST_LOCK` para no interferir con el hook global.
+   Los hooks de input/net usan almacenamiento thread-local bajo `cfg(test)` para
+   aislar tests en paralelo; en producción son `SpinLock` globales.
    `replay_tests.rs` fija el contrato con `kernel/src/net/uevent.rs`: cada nodo
    tty del replay debe existir en `/sys/devices/virtual/tty/<name>` y su
    symlink de clase debe resolver al mismo inodo. La clase `net` publica `lo`
@@ -387,20 +429,20 @@ se consumen en `kernel/src/vfs/`.
 | `mount` | 19 | Flags y máscara mutable, cobertura de prefijos, IDs únicos, montajes anidados, bind/move y `path_covers`; `MOUNT_ATTR_*`/`MountAttrUpdate`/atime y rechazos. |
 | `block` | 8 | CRC32, lectura por sectores/bloques, `PartitionDevice`, escritura y límites. |
 | `partition` | 13 | MBR/GPT válidos, protective MBR, CRC, capacidad y errores. |
-| `tmpfs` | 30 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs; opciones `mode=`/`size=` (octal, K/M/G binario, duplicados, inválidos), aplicación a la raíz, contabilidad de bytes vivos, `ENOSPC`, `EFBIG` antes del cargo, shrink/unlink/hard links y `with_mount_data`; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
+| `tmpfs` | 32 | Crear, leer, escribir, sparse, truncate, readdir, errores, `cache_id`, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs; opciones `mode=`/`size=` (octal, K/M/G binario, duplicados, inválidos), aplicación a la raíz, contabilidad de bytes vivos, `ENOSPC`, `EFBIG` antes del cargo, shrink/unlink/hard links, `with_mount_data` y timestamps con avance de reloj; el contrato de symlink/hard link/rename se cubre desde el VFS del kernel. |
 | `cpio_fs` | 8 | Índice por prefijo, inos deterministas, `cache_id` y `EROFS`. |
-| `procfs` | 22 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `fdinfo`, `/proc/<pid>/ns/{mnt,uts}`, nodos de login (`loginuid`, `uid_map`, `limits`) y `proc_sys` (hostname/domainname). |
+| `procfs` | 24 | Backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `fdinfo`, `/proc/<pid>/ns/{mnt,uts}`, status con capabilities, nodos de login (`loginuid`, `uid_map`, `limits`), `proc_sys` (hostname/domainname y `net/ipv4/ping_group_range`) y seguimiento VFS de `/proc/self/exe`. |
 | `devfs` | 27 | Árbol de once nodos (incluido `tty0`), modos, null/zero/full, random, consola, `ENXIO`, mutaciones, registro de bloque y de carácter anidado, lectura por sectores, `EROFS`, validación de nombres y metadata mutable (`set_mode`/`set_owner`) en nodos fijos, dinámicos, bloque y directorios; 7 tests de symlinks (creación, payload, follow/nofollow y cadenas en el VFS, duplicados y colisiones, nombres/targets inválidos, poda en directorios dinámicos, `unlink`/`rmdir` y reset) y el test de `tpm0`. |
-| `devpts` | 4 | Montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY y mutaciones `EROFS`. |
+| `devpts` | 4 | Montaje por VFS, `ptmx`/esclavos, deferencia a la capa PTY, metadata mutable de esclavos y mutaciones `EROFS`. |
 | `char` | 2 | Tokens de mapping (retain/release por página) y validación de nombres. |
 | `ext4` | 7 | Magic, geometría, offsets, extents y `mount_ro`. |
-| `ext4_fs` | 27 | Adaptador de dispositivo y caché de bloques (6 tests en `block_cache`), inodo cacheado (3 tests en `inode_cache`), overrides de metadata (3 tests en `meta`), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, aislamiento entre montajes, `EROFS`, dispositivo sin cambios y coherencia tras `write`/`truncate`. |
+| `ext4_fs` | 43 | Adaptador de dispositivo y caché de bloques (7 tests en `block_cache`), inodo cacheado (3 tests en `inode_cache`), caché de directorios (5 tests en `dir_cache`), helpers de metadatos persistentes/`dev_t`/errores xattr (3 tests en `meta`), modos de montaje, mapeo de errores, imagen ext4 sintética con lookup real, metadatos/xattrs/`mknod` persistentes, aislamiento entre montajes, `EROFS`, dispositivo sin cambios, coherencia tras `write`/`truncate` y `e2fsck` sobre imagen real. |
 | `btrfs` | 7 | Magic, geometría, offsets y `mount_ro`. |
 | `ninep` | 22 | Handshake, `msize`, attach, walk, read/readdir, create/write/truncate, mkdir/mknod/symlink/readlink, hard link/rename, setattr, fsync, clunk en error, `Rlerror`, respuestas malformadas y versión no soportada. |
 | `overlay` | 39 | Lower RO, upper RW, whiteouts, copy-up de datos/metadatos/xattrs, symlinks, hard links, rename de ficheros, rollback, merge, directorios, errores y `RDONLY`. |
-| `sysfs` | 28 | Clases tty/block/net (`lo`/`eth0` con `ifindex`/`type`/`address` y `uevent` `INTERFACE`/`IFINDEX`)/input/tpm, symlinks de clase y `/sys/dev/{char,block}`, atributos, escritura de `uevent` con validación y hook, `EROFS`, inodos únicos, VFS y replay canónico de todos los tty. |
-| `cgroup2` | 23 | Inventario de atributos, límites `memory.*`/`pids.*`/`cpu.*` por nodo, validación `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, eventos `Populated`/`Frozen`/`Removed` con hook fuera de lock y orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` y `CpuStatHook`, hooks de proceso y montaje por VFS. |
-| **Total** | **336** | |
+| `sysfs` | 39 | Clases tty/block/net/input/tpm/drm, catálogo dinámico de input (`event0..event7`, capacidades y `id/*`) y net (`ifindex`/`iflink`/`flags`/`mtu`/`operstate`/`carrier`/`speed`, etc.), hooks de registro y fallback, symlinks de clase y `/sys/dev/{char,block}`, escritura de `uevent` con validación, `EROFS`, inodos únicos, VFS y replay canónico de todos los tty. |
+| `cgroup2` | 26 | Inventario de atributos, límites `memory.*`/`pids.*`/`cpu.*` por nodo, validación `max`/dígitos, `EINVAL`/`EROFS`, PIDs e hilos deduplicados, `populated` recursivo, eventos `Populated`/`Frozen`/`Removed` con hook fuera de lock y orden de `rmdir`, `pids.events` estable, `cpu.stat`/`cpu.max`/`cpu.weight`, `CgroupHandle` y `CpuStatHook`, hooks de proceso y montaje por VFS. |
+| **Total** | **370** | |
 
 Comandos:
 
@@ -450,12 +492,34 @@ kernel-fs -> kernel-abi, kernel-core
   `ninep/tests.rs` (1510) es un archivo de tests y sigue el mismo criterio que
   `overlay/tests.rs`. El overlay ya separó `copy.rs`, `links.rs`, `xattr.rs` y
   `tests.rs`; mantén las operaciones nuevas en el módulo correspondiente.
-  `ext4_fs.rs` (168) ya está dividido en `ext4_fs/`: `device.rs` (84),
-  `block_cache.rs` (521), `inode.rs` (427), `inode_cache.rs` (194),
-  `meta.rs` (189), `error.rs` (56) y `tests.rs` (599); todos quedan por debajo
-  del límite duro y solo `tests.rs` supera ligeramente el blando. Mantén la
-  caché de bloques en `block_cache.rs` y la de inodos en `inode_cache.rs`.
+  `ext4_fs.rs` (171) ya está dividido en `ext4_fs/`: `device.rs` (132),
+  `block_cache/mod.rs` (580) + `block_cache/tests.rs` (238), `inode.rs` (480),
+  `inode_cache.rs` (196), `dir_cache.rs` (408), `meta.rs` (189), `error.rs`
+  (56) y `tests.rs` (718); todos quedan por debajo del límite blando salvo
+  `tests.rs`. Mantén la caché de bloques en `block_cache/`, la de inodos en
+  `inode_cache.rs` y la de directorios en `dir_cache.rs`.
   `cgroup2.rs` (711) se dividió en `src/cgroup2/` (`mod.rs` 47, `attr.rs` 471,
   `hooks.rs` 35, `inode.rs` 354, `state.rs` 186 y tests en `tests.rs` más
   `tests/`); todos los archivos quedan por debajo del límite blando. Mantén
   `mod.rs` limitado a declaraciones y re-exportaciones.
+
+## Archivos añadidos (extensiones de escritorio, 2026-12-19)
+
+- `src/procfs/api.rs`: trait `ProcBackend`, `ProcProcess`, `ProcFdInfo`, tabla
+  de backend instalada y funciones `set_backend`/`clear_backend`/`backend`.
+- `src/procfs/paths.rs`: resolución y listados de `/proc` (`root_*`,
+  `process_lookup/entries`, `task_*`, `net_*`, `ns_*`, `fd*`) y contenido por
+  defecto de `/proc/net`.
+- `src/procfs/process.rs`: acceso por PID, tablas `COMM_NAMES`, formateo de
+  `stat`/`status`/`smaps`, `loginuid`/`limits`, `comm` y utilidades.
+- `src/procfs/node_impl.rs` y `src/procfs/unit_tests.rs`: `impl Node` y tests
+  inline de fdinfo/login separados para respetar el límite de tamaño.
+- `src/procfs/desktop_tests.rs`: tests de task/comm, statm/smaps/environ/auxv/
+  io/sched, `/proc/net`, `/proc/stat`, `/proc/cpuinfo`, control de acceso y
+  sysctl ampliado.
+- `src/sysfs/drm_connectors.rs` y `src/sysfs/vt.rs`: hooks de conectores DRM y
+  VT activo (thread-local en tests).
+- `src/sysfs/node/inode.rs` y `src/sysfs/node/inventory.rs`: `Inode` de sysfs y
+  cálculo de inodos/listados extraídos de `node.rs`.
+- `src/sysfs/desktop_tests.rs`: tests de conectores/EDID, VT activo, árbol de
+  CPU/firmware/módulos/buses y clases nuevas.

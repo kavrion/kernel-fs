@@ -54,6 +54,13 @@ pub struct CpuTimes {
     pub system_ns: u64,
 }
 
+/// Callback reporting that `pid` is now a member of the cgroup at `path`.
+///
+/// The path is relative to the hierarchy root (`/`, `/a`, `/a/b`). The kernel
+/// uses it to serve `/proc/<pid>/cgroup`, which systemd reads to discover the
+/// delegated cgroup root of user managers and sessions.
+pub type PidCgroupHook = fn(pid: u64, path: &str);
+
 /// Callback returning live CPU accounting for a cgroup.
 ///
 /// The hook receives the cgroup directory path and inode. Returning `Some`
@@ -65,6 +72,7 @@ static CURRENT_PID_HOOK: SpinLock<Option<CurrentPid>> = SpinLock::new(None);
 static PID_EXISTS_HOOK: SpinLock<Option<PidExists>> = SpinLock::new(None);
 static EVENT_HOOK: SpinLock<Option<CgroupEventHook>> = SpinLock::new(None);
 static CPU_STAT_HOOK: SpinLock<Option<CpuStatHook>> = SpinLock::new(None);
+static PID_CGROUP_HOOK: SpinLock<Option<PidCgroupHook>> = SpinLock::new(None);
 
 /// Install the process hooks used by `cgroup.procs` and `cgroup.threads`.
 ///
@@ -92,6 +100,16 @@ pub fn clear_event_hook() {
     *EVENT_HOOK.lock() = None;
 }
 
+/// Install the hook reporting process-to-cgroup migrations.
+pub fn set_pid_cgroup_hook(hook: PidCgroupHook) {
+    *PID_CGROUP_HOOK.lock() = Some(hook);
+}
+
+/// Remove the process-to-cgroup migration hook.
+pub fn clear_pid_cgroup_hook() {
+    *PID_CGROUP_HOOK.lock() = None;
+}
+
 /// Install the optional live CPU accounting provider for `cpu.stat`.
 pub fn set_cpu_stat_hook(hook: CpuStatHook) {
     *CPU_STAT_HOOK.lock() = Some(hook);
@@ -102,6 +120,7 @@ pub fn clear_cpu_stat_hook() {
     *CPU_STAT_HOOK.lock() = None;
 }
 
+#[allow(dead_code)]
 pub(crate) fn current_pid() -> u64 {
     let hook = *CURRENT_PID_HOOK.lock();
     hook.map_or(0, |hook| hook())
@@ -110,6 +129,13 @@ pub(crate) fn current_pid() -> u64 {
 pub(crate) fn pid_exists(pid: u64) -> bool {
     let hook = *PID_EXISTS_HOOK.lock();
     hook.is_none_or(|hook| hook(pid))
+}
+
+pub(crate) fn notify_pid_cgroup(pid: u64, path: &str) {
+    let hook = *PID_CGROUP_HOOK.lock();
+    if let Some(hook) = hook {
+        hook(pid, path);
+    }
 }
 
 pub(crate) fn cpu_stat_from_hook(path: &str, ino: u64) -> Option<CpuTimes> {

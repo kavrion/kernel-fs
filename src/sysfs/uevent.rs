@@ -68,7 +68,8 @@ impl UeventAction {
 ///
 /// `devpath` is relative to `/sys`, matching Linux `DEVPATH`, for example
 /// `/devices/virtual/tty/ttyS0`. `devname` is the value used for `DEVNAME`
-/// (`ttyS0`, `input/event0`, ...). Network interfaces have no `major`/`minor`.
+/// (`ttyS0`, `input/event0`, ...). Network interfaces have no `major`/`minor`
+/// but carry their `IFINDEX`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Uevent<'a> {
     pub action: UeventAction,
@@ -77,6 +78,7 @@ pub struct Uevent<'a> {
     pub devname: &'a str,
     pub major: Option<u32>,
     pub minor: Option<u32>,
+    pub ifindex: Option<u32>,
     pub uuid: Option<&'a str>,
 }
 
@@ -215,6 +217,7 @@ mod tests {
         devname: String,
         major: Option<u32>,
         minor: Option<u32>,
+        ifindex: Option<u32>,
         uuid: Option<String>,
     }
 
@@ -228,6 +231,7 @@ mod tests {
             devname: event.devname.to_string(),
             major: event.major,
             minor: event.minor,
+            ifindex: event.ifindex,
             uuid: event.uuid.map(String::from),
         });
     }
@@ -339,6 +343,7 @@ mod tests {
                 devname: String::from("ttyS0"),
                 major: Some(4),
                 minor: Some(64),
+                ifindex: None,
                 uuid: Some(String::from(TTYS0_UUID)),
             }
         );
@@ -381,7 +386,7 @@ mod tests {
     fn other_uevent_nodes_are_writable_too() {
         let _guard = TEST_LOCK.lock().expect("uevent test lock");
         let root = mounted();
-        for (path, action, devpath, subsystem, devname, major, minor) in [
+        for (path, action, devpath, subsystem, devname, major, minor, ifindex) in [
             (
                 "devices/virtual/net/eth0/uevent",
                 "change",
@@ -390,6 +395,7 @@ mod tests {
                 "eth0",
                 None,
                 None,
+                Some(2),
             ),
             (
                 "devices/virtual/block/vda/uevent",
@@ -399,6 +405,7 @@ mod tests {
                 "vda",
                 Some(253),
                 Some(1),
+                None,
             ),
             (
                 "devices/virtual/input/event0/uevent",
@@ -408,6 +415,17 @@ mod tests {
                 "input/event0",
                 Some(13),
                 Some(64),
+                None,
+            ),
+            (
+                "devices/virtual/input/event1/uevent",
+                "add",
+                "/devices/virtual/input/event1",
+                "input",
+                "input/event1",
+                Some(13),
+                Some(65),
+                None,
             ),
         ] {
             let node = lookup(&root, path);
@@ -426,6 +444,7 @@ mod tests {
             assert_eq!(event.devname, devname);
             assert_eq!(event.major, major);
             assert_eq!(event.minor, minor);
+            assert_eq!(event.ifindex, ifindex);
             drop(events);
             clear_uevent_hook();
         }

@@ -8,8 +8,10 @@ resolución de paths, tabla de montajes y drivers de filesystem. Es la base real
 y testeable sobre la que `kernel` monta `/`, `/dev`, `/proc`, `/sys`, `/mnt` y
 `/overlay`, y la que integra ext4 RO/RW de `libs/ext4-ro`. Incluye tmpfs,
 `CpioFs`, procfs (con `/proc/<pid>/ns/{mnt,uts}`), devtmpfs (con `tty0` como
-alias de consola), ext4 RO/RW, 9P2000.L, overlay, cgroup2 y sysfs (`lo`/`eth0`
-en `net`, `uevent` escribible); btrfs solo se sondea.
+alias de consola), devpts sobre la capa PTY, ext4 RO/RW (metadatos, xattrs y
+`mknod` persistentes vía `ext4-ro`), vfat FAT12/16/32 read-write con LFN
+UTF-16LE, 9P2000.L, overlay, cgroup2 y sysfs (`lo`/`eth0` en `net`, `uevent`
+escribible); btrfs solo se sondea.
 
 ## Capa
 

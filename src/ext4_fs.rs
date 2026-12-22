@@ -36,7 +36,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use kernel_abi::Errno;
-use kernel_core::sync::SpinLock;
+use kernel_core::sync::{SpinLock, SpinLockGuard};
 use kernel_core::{KernelError, KernelResult};
 
 use crate::block::BlockDevice;
@@ -46,6 +46,7 @@ use ext4_ro::{EXT4_ROOT_INO, Ext4 as Ext4Reader, MAX_NAME_LEN};
 
 mod block_cache;
 mod device;
+mod dir_cache;
 mod error;
 mod inode;
 mod inode_cache;
@@ -60,11 +61,37 @@ use inode::child_path;
 pub struct Ext4Fs {
     fs_id: u64,
     root: InodeRef,
-    state: Arc<SpinLock<Ext4Reader<Ext4Device>>>,
+    state: Arc<Ext4State>,
     block_size: u32,
     blocks: u64,
     inodes: u64,
     writable: bool,
+}
+
+/// Shared mounted ext4 state with last-reference writeback.
+///
+/// A mount point keeps only its root inode, so the shared state can outlive
+/// the temporary [`Ext4Fs`] driver value. Flushing dirty deferred blocks when
+/// the last inode reference drops makes unmount/remount persistent even when
+/// the filesystem was modified through cached inode handles.
+pub(super) struct Ext4State {
+    inner: SpinLock<Ext4Reader<Ext4Device>>,
+    writable: bool,
+}
+
+impl Ext4State {
+    pub(super) fn lock(&self) -> SpinLockGuard<'_, Ext4Reader<Ext4Device>> {
+        self.inner.lock()
+    }
+}
+
+impl Drop for Ext4State {
+    fn drop(&mut self) {
+        if self.writable {
+            let mut filesystem = self.inner.lock();
+            let _ = filesystem.device_mut().sync_now();
+        }
+    }
 }
 
 impl Ext4Fs {
@@ -76,9 +103,26 @@ impl Ext4Fs {
     /// support is inherited from the block device and never changes after
     /// mount.
     pub fn new(device: Arc<dyn BlockDevice>) -> KernelResult<Self> {
+        Self::new_with_device(device, false)
+    }
+
+    /// Mount with deferred internal metadata barriers for the kernel VFS.
+    ///
+    /// Coherency within the mount is preserved by the block cache; explicit
+    /// `sync`/`fsync` flushes every dirty block and the device cache.
+    pub fn new_deferred(device: Arc<dyn BlockDevice>) -> KernelResult<Self> {
+        Self::new_with_device(device, true)
+    }
+
+    fn new_with_device(device: Arc<dyn BlockDevice>, defer_barriers: bool) -> KernelResult<Self> {
         let writable = device.is_writable();
         let fs_id = next_fs_id();
-        let mut filesystem = Ext4Reader::mount(Ext4Device::new(device)).map_err(map_error)?;
+        let ext4_device = if defer_barriers {
+            Ext4Device::new_deferred(device)
+        } else {
+            Ext4Device::new(device)
+        };
+        let mut filesystem = Ext4Reader::mount(ext4_device).map_err(map_error)?;
         let root_inode = filesystem.inode(EXT4_ROOT_INO).map_err(map_error)?;
         if !root_inode.is_dir() {
             return Err(KernelError::Corrupted);
@@ -86,15 +130,19 @@ impl Ext4Fs {
         let block_size = filesystem.block_size();
         let blocks = filesystem.superblock().blocks_count();
         let inodes = u64::from(filesystem.superblock().inodes_count);
-        let state = Arc::new(SpinLock::new(filesystem));
-        let meta = meta::new_table();
-        let inode_cache = inode_cache::new_cache();
-        let root = Arc::new(Ext4Inode::from_inode(
-            Arc::clone(&state),
-            Arc::clone(&meta),
-            inode_cache,
+        let state = Arc::new(Ext4State {
+            inner: SpinLock::new(filesystem),
+            writable,
+        });
+        let context = inode::MountContext {
+            state: Arc::clone(&state),
+            inodes: inode_cache::new_cache(),
+            dirs: dir_cache::DirCache::new(),
             fs_id,
             writable,
+        };
+        let root = Arc::new(Ext4Inode::from_inode(
+            context,
             String::from("/"),
             &root_inode,
         )) as InodeRef;
@@ -161,6 +209,11 @@ impl FileSystem for Ext4Fs {
             files_free: u64::from(superblock.free_inodes_count),
             name_len: MAX_NAME_LEN as u32,
         })
+    }
+
+    fn sync(&self) -> KernelResult<()> {
+        let mut filesystem = self.state.lock();
+        filesystem.device_mut().sync_now().map_err(map_error)
     }
 }
 

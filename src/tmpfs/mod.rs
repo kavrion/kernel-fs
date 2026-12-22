@@ -10,7 +10,9 @@
 //! `K`/`M`/`G` suffix) and `nr_inodes=` (positive live-inode cap). Writes,
 //! truncates and fallocates that would exceed the configured size fail with
 //! `ENOSPC`; create/mkdir/mknod/symlink fail with `ENOSPC` at the inode cap.
-//! The default mount has no limits and keeps the existing per-file cap.
+//! The default mount has no total-size or inode cap; per-file length is
+//! bounded only by the signed 64-bit offset range and sparse writes allocate
+//! backing memory fallibly.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -32,15 +34,22 @@ mod tests;
 
 pub use options::{
     TMPFS_DEFAULT_ROOT_MODE, TmpfsMountOptions, parse_decimal_u32, parse_mount_options,
-    parse_octal_mode, parse_positive_u64, parse_size, set_total_memory_bytes,
+    parse_octal_mode, parse_positive_u64, parse_size, set_total_memory_bytes, total_memory_bytes,
 };
 
 use node::{FIRST_FREE_INO, NodeData, ROOT_INO, TMPFS_UNLIMITED, TmpAccounting, TmpInode};
 
 /// Page/block size reported by `statfs`.
 pub const TMPFS_BLOCK_SIZE: u32 = 4096;
-/// Hard per-file cap for the current in-memory implementation (64 MiB).
-pub const TMPFS_MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+/// Hard per-file cap for the current in-memory implementation.
+///
+/// File lengths are tracked sparsely as a logical size (`ftruncate` only
+/// reserves accounting, not backing memory), so the old 64 MiB cap that broke
+/// browsers, PulseAudio shared rings and `memfd` regions is gone. The limit is
+/// now the largest signed 64-bit offset (`i64::MAX`); actual backing memory
+/// still grows fallibly on write and is bounded by the mount `size=` option
+/// and available heap.
+pub const TMPFS_MAX_FILE_SIZE: u64 = i64::MAX as u64;
 /// Per-inode budget shared by the values of all extended attributes (64 KiB).
 pub const TMPFS_XATTR_BUDGET: usize = 64 * 1024;
 
