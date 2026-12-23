@@ -217,15 +217,19 @@ Los pendientes del workspace están en [`05-roadmap.md`](05-roadmap.md): la
 identidad Kavrion (`kernel-abi::identity`, `SYSNAME=Linux`, release
 `0.1.0-kavrion`), el tiempo de arranque (caché de directorios de ext4; VM de
 ~41 s a ~28 s de pared) y `xinstall` (validación post-instalación y
-autoinstalación `cidata`, confirmado en la ISO online final del 2026-12-20)
-quedaron cerrados el 2026-12-17. Los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y
-`ping_group_range` funcionan; faltan los errores ICMP completos. Siguen como
-límites conocidos el DNS externo no verificable en el entorno, LUKS/btrfs fuera
-del MVP, el Warning/taint old-kernel de systemd por versión numérica `0.1.0` y
-las limitaciones de polkit/ACL de journal. La ISO live aún usa el kernel de
-compatibilidad Arch enmascarado con `quiet` porque Kavrion no tiene ISO9660,
-SquashFS ni dispositivos loop; el sistema instalado arranca con Kavrion sobre
-ext4 y la live Kavrion completa es el siguiente hito.
+autoinstalación `cidata`) quedaron cerrados el 2026-12-17. El live Kavrion real
+(ISO9660/SquashFS/loop/overlay, initramfs live, KBI UEFI) está cerrado y
+validado en libvirt (`live`, `auto` core e `installed`) con la ISO final
+`out/kavrion-live-final31/kavrion-2026.12.20-x86_64.iso` (SHA-256
+`7129e16a0f50289fda91493f78b4eb6b5cf2033581aa6d5d6def20df2165e86e`),
+reproducible bit a bit en `out/kavrion-live-final32/`; la autoinstalación core
+bajó a ~8,5 min (ciclo `--phase all` 8 min 52 s). Los sockets ICMP
+`SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range` funcionan; faltan los errores ICMP
+completos. Siguen como límites conocidos el DNS externo no verificable en el
+entorno, LUKS/btrfs fuera del MVP, el Warning/taint old-kernel de systemd por
+versión numérica `0.1.0` y las limitaciones de polkit/ACL de journal. Quedan
+pendientes el E2E interactivo full/Hyprland con el live Kavrion, el release
+firmado y la validación en hardware físico UEFI/Secure Boot/TPM.
 
 ## Extensiones de escritorio (2026-12-19)
 

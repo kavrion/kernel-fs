@@ -75,7 +75,11 @@ Límites de alcance del MVP: los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y
 no se puede verificar en el entorno; LUKS y el btrfs real (solo sonda de
 superbloque aquí) quedan fuera del MVP; systemd mantiene el Warning/taint
 old-kernel por la versión numérica `0.1.0` (< 5.14) aunque la identidad sea
-Kavrion; polkit y las ACL de journal tienen limitaciones conocidas. La ISO live
-aún usa el kernel de compatibilidad Arch enmascarado con `quiet` (Kavrion no
-tiene ISO9660, SquashFS ni loop devices); el sistema instalado arranca con
-Kavrion sobre ext4 y la live Kavrion completa es el siguiente hito.
+Kavrion; polkit y las ACL de journal tienen limitaciones conocidas. El live
+Kavrion real con ISO9660, SquashFS, loop, overlay, initramfs live y KBI UEFI
+está cerrado y validado en libvirt (`live`, `auto` core e `installed`) con la
+ISO final `out/kavrion-live-final31/kavrion-2026.12.20-x86_64.iso` (SHA-256
+`7129e16a0f50289fda91493f78b4eb6b5cf2033581aa6d5d6def20df2165e86e`),
+reproducible bit a bit en `out/kavrion-live-final32/`; el sistema instalado
+arranca con Kavrion sobre ext4. Quedan pendientes el E2E interactivo
+full/Hyprland con el live Kavrion, el release firmado y el hardware físico.

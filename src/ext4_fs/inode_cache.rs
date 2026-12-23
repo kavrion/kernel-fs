@@ -21,6 +21,7 @@ use kernel_core::sync::SpinLock;
 pub(crate) struct InodeSlot {
     inode: SpinLock<Inode>,
     size: AtomicU64,
+    cache_key: u64,
 }
 
 impl InodeSlot {
@@ -28,6 +29,7 @@ impl InodeSlot {
         Self {
             inode: SpinLock::new(inode.clone()),
             size: AtomicU64::new(inode.size),
+            cache_key: (u64::from(inode.generation) << 32) | u64::from(inode.ino),
         }
     }
 
@@ -39,6 +41,11 @@ impl InodeSlot {
     /// On-disk inode number of this slot.
     pub(crate) fn ino(&self) -> u32 {
         self.inode.lock().ino
+    }
+
+    /// Stable page-cache and identity key for this inode instance.
+    pub(crate) fn cache_key(&self) -> u64 {
+        self.cache_key
     }
 
     /// Size cached separately so `Inode::size()` stays lock-free.

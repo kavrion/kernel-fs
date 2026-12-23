@@ -10,19 +10,22 @@ Cada nodo `TmpInode` guarda:
   asignar inodos hijos;
 - `SpinLock<FileMeta>` con `mode`, `uid`, `gid`, `nlink`, `atime`, `mtime` y
   `ctime`;
-- `SpinLock<NodeData>` con `File(TmpFile)` (longitud lógica más `Vec<u8>`
-  materializado solo hasta lo escrito), `Dir(BTreeMap<String, ...>)`,
+- `SpinLock<NodeData>` con `File(TmpFile)` (longitud lógica más páginas de
+  4 KiB en un `BTreeMap` asignadas solo al escribir), `Dir(BTreeMap<String, ...>)`,
   `Symlink(String)`, `Fifo` o `Device`;
 - `SpinLock<BTreeMap<String, Arc<[u8]>>>` con los xattrs del inodo.
 
 Los locks son por nodo, no globales. `readdir` devuelve `.` y `..` seguidos de
-los hijos en orden determinista. Las escrituras dispersas rellenan con ceros y
-el tamaño máximo por fichero es 64 MiB (`EFBIG`). `truncate`/`fallocate` al
-crecer reservan solo la contabilidad lógica y no asignan heap hasta que se
-escribe: `TmpFile` mantiene `len` separado de `bytes`, `read` sintetiza ceros
-fuera de lo materializado y `write` llama a `materialize(end)` con
-`try_reserve` (fallo → `NoMemory`). Así un `ftruncate(fd, 64 MiB)` de un memfd
-(por ejemplo los anillos de PulseAudio) no consume 64 MiB de heap. No hay
+los hijos en orden determinista. Las lecturas de huecos sintetizan ceros y el
+tamaño lógico máximo es `i64::MAX` (`EFBIG` por encima). `truncate`/`fallocate`
+al crecer reservan solo la contabilidad lógica y no asignan heap hasta que se
+escribe: `TmpFile` mantiene `len` separado de las páginas, `read_at` sintetiza
+ceros en páginas ausentes y `write_at` asigna solo páginas nuevas de 4 KiB con
+`try_reserve_exact`, sin exigir una asignación contigua del tamaño del fichero
+(los temporales LTO de rustc escriben bloques de ~2 MiB en `/tmp`); un fallo de
+asignación devuelve `NoMemory`. Así un `ftruncate(fd, 64 MiB)` de un memfd
+(por ejemplo los anillos de PulseAudio) no consume 64 MiB de heap; las
+páginas parciales se zeroan al truncar y el rango se poda en el `BTreeMap`. No hay
 `unwrap` en código de kernel. Una FIFO no tiene buffer en el inodo: `read`/`write`/`truncate`
 directos devuelven `ENXIO`/`EINVAL` porque la E/S la resuelve la capa de
 descriptores del kernel.

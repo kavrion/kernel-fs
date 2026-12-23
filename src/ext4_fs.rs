@@ -89,6 +89,7 @@ impl Drop for Ext4State {
     fn drop(&mut self) {
         if self.writable {
             let mut filesystem = self.inner.lock();
+            let _ = filesystem.release_all_append_reservations();
             let _ = filesystem.device_mut().sync_now();
         }
     }

@@ -73,20 +73,30 @@ impl MountNamespace {
         recursive: bool,
     ) -> KernelResult<DetachedMountTree> {
         let normalized = normalize_target(target)?;
-        let _ = walk_path(self.mounts(), &normalized, true, None)?;
+        let (target_inode, _) = walk_path(self.mounts(), &normalized, true, None)?;
         let root_mount = self
             .covering_mount(&normalized)
             .ok_or(KernelError::NotFound)?;
-        let root_target = String::from(root_mount.target());
         let mut mounts = Vec::new();
-        mounts.push(root_mount.bind_at("/")?);
+        // A cloned tree is rooted at the resolved target path, not at the
+        // covering mount's root: `open_tree(OPEN_TREE_CLONE)` on a
+        // subdirectory must expose that subdirectory as `/`.
+        mounts.push(MountPoint::new(
+            "/",
+            target_inode,
+            root_mount.flags(),
+            root_mount.fs_name(),
+        )?);
         if recursive {
             let mut descendants = Vec::new();
             for entry in self.mounts() {
-                if entry.target() == root_target || !path_covers(&root_target, entry.target()) {
+                if entry.id() == root_mount.id()
+                    || entry.target() == normalized
+                    || !path_covers(&normalized, entry.target())
+                {
                     continue;
                 }
-                let Some(suffix) = suffix_below(&root_target, entry.target()) else {
+                let Some(suffix) = suffix_below(&normalized, entry.target()) else {
                     continue;
                 };
                 if suffix.is_empty() {

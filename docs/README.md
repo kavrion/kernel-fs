@@ -4,10 +4,10 @@ Esta carpeta reúne la documentación de `kernel-fs`, la capa de ficheros del
 kernel: objetos del VFS, resolución de paths, registro de montajes y drivers de
 filesystem. El portal no sustituye a los documentos técnicos ni a
 `estructura.md`: sirve para decidir qué documento leer, qué módulo tocar y qué
-test o smoke valida el cambio. La ISO live aún usa el kernel de compatibilidad
-Arch enmascarado con `quiet` porque Kavrion no tiene todavía ISO9660, SquashFS
-ni dispositivos loop; el sistema instalado arranca con Kavrion sobre ext4 y la
-live Kavrion completa es el siguiente hito.
+test o smoke valida el cambio. El live y el sistema instalado arrancan ambos con
+el kernel Kavrion: el live monta ISO9660 (Rock Ridge/Joliet) + SquashFS
+(gzip/LZ4) + loop + overlay con el initramfs propio y systemd-boot UEFI, sin
+kernel Arch ni `quiet`.
 
 ## Qué es esta carpeta y cómo usarla
 
@@ -99,7 +99,7 @@ El README raíz es un índice breve. El contenido que alojaba está en:
 | `mount` | [`mount.rs`](../src/mount.rs), [`mount/attrs.rs`](../src/mount/attrs.rs), [`mount/namespace.rs`](../src/mount/namespace.rs), [`mount/tree.rs`](../src/mount/tree.rs) | Flags internos de montaje, `MountPoint` con inodo raíz, `MountNamespace` clonable (`unshare`, registro inicial, propagación validada no-op), atención `MOUNT_ATTR_*` (`MountAttrUpdate`, `flags_from_mount_attrs`), `DetachedMountTree`/`OpenTree` y tests (`mount/tests.rs` + `attrs.rs`) | `MountFlags`, `MountPoint`, `MountNamespace`, `MountNamespaceRegistry`, `MountPropagation`, `initial_namespace`, `install_initial_namespace`, `set_initial_namespace`, `unshare_mount_namespace`, `MountAttrUpdate`, `apply_mount_attr_update`, `flags_from_mount_attrs`, `validate_mount_attrs`, `DetachedMountTree`, `OpenTree` | 19 |
 | `block` | [`block.rs`](../src/block.rs) | Contrato de dispositivo de bloques síncrono con escritura opcional; vista de partición | `BlockDevice`, `BLOCK_SIZE`, `SECTOR_SIZE`, `PartitionDevice` | 8 |
 | `partition` | [`partition.rs`](../src/partition.rs) | Parser de tabla primaria MBR/GPT con CRC32 y protective MBR | `read_partitions`, `read_partitions_with_capacity`, `Partition`, `PartitionKind` | 13 |
-| `tmpfs` | [`tmpfs/mod.rs`](../src/tmpfs/mod.rs), [`tmpfs/node.rs`](../src/tmpfs/node.rs), [`tmpfs/inode.rs`](../src/tmpfs/inode.rs), [`tmpfs/options.rs`](../src/tmpfs/options.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado, rename vía take/put, `shared_writable` y opciones `mode=`/`size=` (modo octal; tamaño con K/M/G binario; contabilidad de bytes vivos de ficheros regulares con `ENOSPC`, `EFBIG` antes del cargo; tests en `tmpfs/tests.rs` y `tests/{options,size}.rs`) | `Tmpfs`, `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 30 |
+| `tmpfs` | [`tmpfs/mod.rs`](../src/tmpfs/mod.rs), [`tmpfs/node.rs`](../src/tmpfs/node.rs), [`tmpfs/inode.rs`](../src/tmpfs/inode.rs), [`tmpfs/options.rs`](../src/tmpfs/options.rs) | Filesystem en RAM con directorios, ficheros, symlinks, FIFOs, hard links, metadatos mutables, xattrs `user.*`, sparse writes, truncado, rename vía take/put, `shared_writable` y opciones `mode=`/`size=` (modo octal; tamaño con K/M/G binario; contabilidad de bytes vivos de ficheros regulares con `ENOSPC`, `EFBIG` antes del cargo; tests en `tmpfs/tests.rs` y `tests/{options,size}.rs`) | `Tmpfs`, `TmpfsMountOptions`, `parse_mount_options`, `parse_octal_mode`, `parse_size`, `TMPFS_DEFAULT_ROOT_MODE`, `TMPFS_BLOCK_SIZE`, `TMPFS_MAX_FILE_SIZE`, `TMPFS_XATTR_BUDGET` | 38 |
 | `cpio_fs` | [`cpio_fs.rs`](../src/cpio_fs.rs) | Vista read-only del initramfs indexada por prefijo; `cache_sharable` | `CpioFs`, `CpioEntrySpec` | 8 |
 | `procfs` | [`procfs.rs`](../src/procfs.rs) | procfs con backend dinámico y fallback estático; control files `oom_score_adj`/`loginuid`/`uid_map`/`limits`/`proc_sys` (con `/proc/version` = `VERSION_LINE`, `ostype`/`osrelease`/`version` desde `kernel_abi::identity` y `net/ipv4/ping_group_range`); status con `CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb`; `/proc/<pid>/ns/{mnt,uts}` visibles en `lookup`/`readdir` (los enlaces mágicos `mnt:[id]`/`uts:[id]` los resuelve `kernel` en la resolución de paths y `access`) y `/proc/<pid>/exe` seguible por el VFS | `ProcFs`, `ProcBackend`, `ProcProcess`, `set_backend`, `clear_backend` | 24 |
 | `devfs` | [`devfs/mod.rs`](../src/devfs/mod.rs), [`devfs/nodes.rs`](../src/devfs/nodes.rs), [`devfs/block.rs`](../src/devfs/block.rs), [`devfs/links.rs`](../src/devfs/links.rs) | devtmpfs con nodos de carácter fijos (once, con `tty0` como alias de consola `4:0`) y dinámicos, metadata mutable (`set_mode`/`set_owner`), callbacks de consola, registro global de bloque y symlinks dinámicos (`/dev/log`) con colisiones coherentes, follow/nofollow en el VFS y `unlink` | `DevFs`, `set_console_io`, `ConsoleWrite`, `ConsoleRead`, `register_block_device`, `unregister_block_device`, `block_device`, `block_device_names`, `reset_block_devices`, `register_char_device`, `unregister_char_device`, `register_tpm_device`, `unregister_tpm_device`, `reset_char_devices`, `reset_symlinks` | 27 |
@@ -291,10 +291,14 @@ local.
 
 Límites actuales:
 
-- La ISO live aún usa el kernel de compatibilidad Arch enmascarado con `quiet`;
-  Kavrion no tiene todavía ISO9660, SquashFS ni dispositivos loop, así que la
-  live Kavrion completa es el siguiente hito. El sistema instalado arranca con
-  Kavrion sobre ext4.
+- ISO9660 (Rock Ridge/Joliet), SquashFS (gzip/LZ4), dispositivos loop
+  (`/dev/loop-control`, `LOOP_SET_FD`, `LOOP_SET_STATUS64`, `LOOP_CLR_FD`) y
+  overlay están implementados y son la base del live Kavrion; el sistema
+  instalado arranca con Kavrion sobre ext4 sin journal. La ISO final validada es
+  `out/kavrion-live-final31/kavrion-2026.12.20-x86_64.iso` (SHA-256
+  `7129e16a0f50289fda91493f78b4eb6b5cf2033581aa6d5d6def20df2165e86e`),
+  reproducible bit a bit en `out/kavrion-live-final32/` y validada en libvirt
+  (`live`, `auto` core e `installed`).
 - ext4 persiste datos, namespace, `mode`/`uid`/`gid`/`atime`/`mtime`/`ctime`,
   `nlink`, `size`/`i_blocks`, xattrs (incluido `security.capability` y ACLs) y
   nodos especiales (`mknod`). Los directorios htree de profundidad 0 se
@@ -381,7 +385,8 @@ Deuda y próximos pasos coherentes con F3:
    La persistencia de metadatos/xattrs/mknod, la conversion segura de htree de
    profundidad 0 y el primitivo `write_file_at` ya estan implementados; el VFS
    sigue sin dentry cache global. vfat cubre FAT12/16/32 con LFN, subdirectorios,
-   rename y flush; faltan exFAT/NTFS, loop devices y squashfs/iso9660.
+   rename y flush; faltan exFAT/NTFS. ISO9660, SquashFS y loop devices ya están
+   implementados y usados por el live.
 2. 9p RW: ya cubre escritura, creación, enlaces, rename y metadatos (F3.3-c);
    faltan xattrs, `mknod` de char/block/socket y `fsync` desde el VFS. Después,
    virtio-fs. La deuda de servidor TCP y red externa se cubre en
@@ -414,15 +419,27 @@ Deuda y próximos pasos coherentes con F3:
 Pendientes del workspace: la identidad Kavrion (`kernel-abi::identity`,
 `SYSNAME=Linux`, release `0.1.0-kavrion`), el tiempo de arranque (caché de
 directorios de ext4; QEMU/OVMF/KVM de ~41 s a ~28 s de pared) y `xinstall`
-(validación post-instalación y autoinstalación `cidata`, confirmado en la ISO
-online final del 2026-12-20) quedaron cerrados el 2026-12-17. Los sockets ICMP
-`SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range` funcionan; faltan los errores ICMP
-completos. Límites conocidos: DNS externo no verificable en el entorno,
-LUKS/btrfs fuera del MVP, Warning/taint old-kernel de systemd por la versión
-numérica `0.1.0` y limitaciones de polkit/ACL de journal. La ISO live aún usa
-el kernel de compatibilidad Arch enmascarado con `quiet` (Kavrion no tiene
-ISO9660, SquashFS ni loop devices); el sistema instalado arranca con Kavrion
-sobre ext4 y la live Kavrion completa es el siguiente hito.
+(validación post-instalación y autoinstalación `cidata`) quedaron cerrados el
+2026-12-17. El live Kavrion real (ISO9660/SquashFS/loop/overlay, initramfs live
+y KBI UEFI) y el ciclo `xinstall` se cerraron después: la ISO final
+`out/kavrion-live-final31/kavrion-2026.12.20-x86_64.iso` (SHA-256
+`7129e16a0f50289fda91493f78b4eb6b5cf2033581aa6d5d6def20df2165e86e`) es
+reproducible bit a bit (`out/kavrion-live-final32/`) y pasó libvirt `live`,
+`auto` core e `installed`; la autoinstalación core bajó a ~8,5 min (ciclo
+`--phase all` 8 min 52 s) tras amortiguar la extracción de `xpm` con
+`BufWriter` de 1 MiB y bins por tamaño en el heap del kernel
+(`free-list-alloc`). Correcciones de kernel-fs cubiertas por tests: ACL POSIX
+en ext4-ro (`system.posix_acl_access/default` con nombre vacío y bloque
+externo), inserción de directorios ext4-ro desde el final, caché de ausencias,
+barreras diferidas con volcado al soltar el último inodo del montaje y rutas
+rápidas de creación; `readlinkat(fd, "", ...)` sobre `O_PATH`, liberación de
+locks OFD al cerrar descriptores y `unshare(CLONE_NEWPID)` modelado se cerraron
+en `kernel`. Los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range`
+funcionan; faltan los errores ICMP completos. Límites conocidos: DNS externo
+no verificable en el entorno, LUKS/btrfs fuera del MVP, Warning/taint
+old-kernel de systemd por la versión numérica `0.1.0` y limitaciones de
+polkit/ACL de journal. Quedan pendientes el E2E interactivo full/Hyprland con
+el live Kavrion, el release firmado y el hardware físico UEFI/Secure Boot/TPM.
 
 ## Documentos relacionados y mantenimiento
 

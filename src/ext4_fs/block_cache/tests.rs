@@ -236,3 +236,27 @@ fn dirty_entries_survive_reads_and_flush_on_eviction() {
     cache.flush_dirty(&device, 512).unwrap();
     assert_eq!(inner.write_count(), 2);
 }
+
+#[test]
+fn prefetch_flushes_dirty_blocks_before_caching_the_device_snapshot() {
+    let inner = Arc::new(CountingDevice::new(patterned_blocks(8)));
+    let device: Arc<dyn BlockDevice> = inner.clone();
+    let mut cache = BlockCache::with_tuning(2, 3);
+
+    // Cache block 2 (device sector 16) is dirty with a partial write.
+    cache
+        .buffer_write(&device, 512, 16, &[0xAAu8; 512])
+        .unwrap()
+        .unwrap();
+    assert_eq!(inner.write_count(), 0);
+
+    // A miss on block 0 prefetches blocks 0..3; cache block 2 is evicted
+    // while the prefetched blocks are installed. Its dirty data must be
+    // written back before the device snapshot is inserted for block 2.
+    let mut first = [0u8; 4096];
+    cache_read(&mut cache, &device, 0, &mut first).unwrap();
+    let mut refreshed = [0u8; 4096];
+    cache_read(&mut cache, &device, 16, &mut refreshed).unwrap();
+    assert_eq!(&refreshed[..512], &[0xAAu8; 512][..]);
+    assert_eq!(&refreshed[512..], &[2u8; 4096 - 512][..]);
+}
