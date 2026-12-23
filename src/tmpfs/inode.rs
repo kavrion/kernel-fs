@@ -271,8 +271,9 @@ impl Inode for TmpInode {
             return device_read(self.mode().get(), dev, buf);
         }
         let data = self.data.lock();
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
         let (bytes, len) = match &*data {
-            NodeData::File(file) => (file.bytes(), file.len()),
+            NodeData::File(file) => return Ok(file.read_at(offset, buf)),
             NodeData::Symlink(target) => (target.as_bytes(), target.len()),
             NodeData::Dir(_) => return Err(KernelError::Abi(Errno::EISDIR)),
             // A FIFO is only read through the descriptor layer, which keeps
@@ -281,7 +282,6 @@ impl Inode for TmpInode {
             NodeData::Socket => return Err(KernelError::Abi(Errno::ENXIO)),
             NodeData::Device(_) => return Err(KernelError::Abi(Errno::ENXIO)),
         };
-        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
         if offset >= len {
             return Ok(0);
         }
@@ -323,15 +323,13 @@ impl Inode for TmpInode {
                     if growth > 0 {
                         self.account.reserve(growth)?;
                     }
-                    if let Err(error) = file.materialize(end_len) {
+                    if let Err(error) = file.write_at(start, data) {
                         self.account.release(growth);
                         return Err(error);
                     }
                     if end_len > old_len {
                         file.set_len(end_len);
                     }
-                    let bytes = file.bytes_mut();
-                    bytes[start..end_len].copy_from_slice(data);
                 }
                 // FIFO I/O is resolved in the descriptor Pipe; a direct write
                 // to the inode has no endpoint to write to.

@@ -15,7 +15,7 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
 | `path::tests::*` | 5 | normalización, join, límites, split |
 | `vfs::tests::*` + `vfs/tests/{walk,permissions,mount_api}.rs` + `vfs/permissions.rs` | 45 | resolución, symlinks y chroot, montajes anidados, `ro`, sobremontaje, bind de directorio/fichero y recursivo, `MS_REMOUNT`/`MS_MOVE`, umount normal y detach, identidad de caché y snapshots; walk con permisos (search), DAC owner/group/other, grupos suplementarios, root/capabilities, execute bits, open/create/write/truncate, sticky/rename, `open_as`/`resolve_as`; namespaces clonados aislados, atributos recursivos, árboles detached y `mount_fs_with_data` con opciones tmpfs |
 | `mount::tests::*` + `mount/attrs.rs` | 19 | flags y máscara mutable, cobertura de prefijos y de componentes, IDs únicos, bind/move sobre `MountPoint` y montajes anidados; `MOUNT_ATTR_*`, `MountAttrUpdate`, atime, máscaras disjuntas y rechazos (`IDMAP`/bits desconocidos) |
-| `tmpfs::tests::*` + `tmpfs/tests/{options,size}.rs` + `tmpfs/options.rs` | 32 | crear/leer/escribir, sparse, truncate, readdir, errores, identidad de caché, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs (`user.*`, flags, límites, hard links y `ENODATA`); parseo `mode=`/`size=` (octal, K/M/G binario, duplicados, inválidos), aplicación a la raíz, contabilidad de bytes vivos, `ENOSPC`, `EFBIG` antes del cargo, shrink/unlink/hard links, `with_mount_data` y timestamps con avance de reloj (`wall_clock_timespec`, create/write/truncate/set_times y mutaciones de directorio) |
+| `tmpfs::tests::*` + `tmpfs/tests/{options,size}.rs` + `tmpfs/options.rs` | 38 | crear/leer/escribir, sparse, truncate, readdir, errores, identidad de caché, `shared_writable`/`cache_sharable`, `mknod` de ficheros/FIFOs y xattrs (`user.*`, flags, límites, hard links y `ENODATA`); parseo `mode=`/`size=` (octal, K/M/G binario, duplicados, inválidos), aplicación a la raíz, contabilidad de bytes vivos, `ENOSPC`, `EFBIG` antes del cargo, shrink/unlink/hard links, `with_mount_data` y timestamps con avance de reloj (`wall_clock_timespec`, create/write/truncate/set_times y mutaciones de directorio) |
 | `cpio_fs::tests::*` | 8 | índice por prefijo, inos deterministas, `cache_id`, symlinks, `EROFS` |
 | `procfs::tests::*` | 15 | backend dinámico, `self`, readlink, fallback, offsets, `EROFS`, VFS `ro`, `proc_sys` incluido hostname/domainname y seguimiento VFS de `/proc/self/exe` |
 | `procfs::fdinfo_tests::*` | 4 | formato `pos:`/`flags:`/`mnt_id:`/`ino:`/`Pid:`, listado dinámico, `lookup` de fd cerrado y contenido del backend |
@@ -181,14 +181,19 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   `SYSNAME=Linux`, release `0.1.0-kavrion`), el tiempo de arranque (caché de
   directorios de ext4, ~28 s de pared en VM) y `xinstall` (validación
   post-instalación y autoinstalación `cidata`, confirmado en la ISO online final
-  del 2026-12-20) quedaron cerrados el 2026-12-17. Los sockets ICMP
-  `SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range` funcionan; faltan los errores
-  ICMP completos, el DNS externo no es verificable en el entorno, systemd
-  mantiene el Warning/taint old-kernel por versión numérica `0.1.0` y polkit/
-  ACL de journal tienen limitaciones. La ISO live aún usa el kernel de
-  compatibilidad Arch enmascarado con `quiet` (Kavrion no tiene ISO9660,
-  SquashFS ni loop devices); el sistema instalado arranca con Kavrion sobre
-  ext4.
+  del 2026-12-20) quedaron cerrados el 2026-12-17. El live Kavrion real
+  (ISO9660/SquashFS/loop/overlay, initramfs live, KBI UEFI) está cerrado y
+  validado en libvirt con la ISO final
+  `out/kavrion-live-final31/kavrion-2026.12.20-x86_64.iso` (SHA-256
+  `7129e16a0f50289fda91493f78b4eb6b5cf2033581aa6d5d6def20df2165e86e`),
+  reproducible en `out/kavrion-live-final32/`; la autoinstalación core bajó a
+  ~8,5 min tras amortiguar la extracción de `xpm` con `BufWriter` de 1 MiB y
+  `parallel_downloads = 32`. Los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y
+  `ping_group_range` funcionan; faltan los errores ICMP completos, el DNS
+  externo no es verificable en el entorno, systemd mantiene el Warning/taint
+  old-kernel por versión numérica `0.1.0` y polkit/ACL de journal tienen
+  limitaciones. Quedan pendientes el E2E interactivo full/Hyprland con el live
+  Kavrion, el release firmado y el hardware físico UEFI/Secure Boot/TPM.
 - cgroup2 es un árbol en memoria sin controladores reales: `memory.current`,
   `memory.peak`, `memory.stat`, `memory.events` y `pids.peak` son constantes o
   contadores de laboratorio; `memory.max`/`high`/`low`/`min`,

@@ -91,7 +91,9 @@ impl Ext4Inode {
     }
 
     fn modified(&self) {
-        notify_modified((self.ctx.fs_id, u64::from(self.ino)));
+        if let Some(id) = self.cache_id() {
+            notify_modified(id);
+        }
     }
 
     fn refresh_slot_from_disk(&self, filesystem: &mut Ext4Reader<Ext4Device>) {
@@ -177,7 +179,7 @@ impl Inode for Ext4Inode {
     }
 
     fn cache_id(&self) -> Option<CacheId> {
-        Some((self.ctx.fs_id, u64::from(self.ino)))
+        Some((self.ctx.fs_id, self.slot.cache_key()))
     }
 
     fn cache_sharable(&self) -> bool {

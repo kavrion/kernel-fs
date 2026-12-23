@@ -8,7 +8,7 @@ use kernel_abi::types::{Ino, Mode, Off, seek};
 use kernel_core::KernelError;
 
 use super::*;
-use crate::mount::{MountFlags, MountPoint};
+use crate::mount::{MountFlags, MountPoint, OpenTree};
 use crate::tmpfs::Tmpfs;
 
 mod mount_api;
@@ -377,5 +377,78 @@ fn assert_same_inode(left: &InodeRef, right: &InodeRef) {
         "expected the same inode, got {} and {}",
         left.ino().get(),
         right.ino().get()
+    );
+}
+
+#[test]
+fn bind_mount_subdirectory_under_a_child_mount_keeps_the_subdirectory_root() {
+    let root = Tmpfs::new();
+    let child = Tmpfs::new();
+    let mut vfs = Vfs::new();
+    vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+        .unwrap();
+    vfs.mkdir("/mnt", Mode::new(0o755)).unwrap();
+    vfs.mount_fs("/mnt", &child, "tmpfs", MountFlags::empty())
+        .unwrap();
+    vfs.mkdir("/mnt/src", Mode::new(0o755)).unwrap();
+    vfs.create("/mnt/src/file", Mode::new(0o644)).unwrap();
+    vfs.mkdir("/dst", Mode::new(0o755)).unwrap();
+
+    vfs.bind_mount("/mnt/src", "/dst", false, MountFlags::empty())
+        .unwrap();
+
+    let source_dir = vfs.resolve("/mnt/src").unwrap();
+    let bound_dir = vfs.resolve("/dst").unwrap();
+    assert!(Arc::ptr_eq(&source_dir, &bound_dir));
+    assert!(Arc::ptr_eq(
+        &vfs.resolve("/mnt/src/file").unwrap(),
+        &vfs.resolve("/dst/file").unwrap()
+    ));
+}
+
+#[test]
+fn open_tree_clone_of_subdirectory_roots_at_subdirectory_and_rebases_children() {
+    let root = Tmpfs::new();
+    let child = Tmpfs::new();
+    let nested = Tmpfs::new();
+    let mut vfs = Vfs::new();
+    vfs.mount_fs("/", &root, "tmpfs", MountFlags::empty())
+        .unwrap();
+    vfs.mkdir("/mnt", Mode::new(0o755)).unwrap();
+    vfs.mount_fs("/mnt", &child, "tmpfs", MountFlags::empty())
+        .unwrap();
+    vfs.mkdir("/mnt/src", Mode::new(0o755)).unwrap();
+    vfs.create("/mnt/src/file", Mode::new(0o644)).unwrap();
+    vfs.mkdir("/mnt/src/inner", Mode::new(0o755)).unwrap();
+    vfs.mount_fs("/mnt/src/inner", &nested, "tmpfs", MountFlags::empty())
+        .unwrap();
+    vfs.create("/mnt/src/inner/deep", Mode::new(0o644)).unwrap();
+    vfs.mkdir("/copy", Mode::new(0o755)).unwrap();
+
+    let tree = match vfs.open_tree("/mnt/src", true, true).unwrap() {
+        OpenTree::Detached(tree) => tree,
+        OpenTree::Reference(_) => panic!("expected detached tree"),
+    };
+    assert!(Arc::ptr_eq(
+        &tree.root_inode().unwrap(),
+        &vfs.resolve("/mnt/src").unwrap()
+    ));
+    assert!(
+        tree.mounts().iter().any(|mount| mount.target() == "/inner"),
+        "child mounts must be re-based relative to the cloned subdirectory"
+    );
+    vfs.attach_mount_tree(&tree, "/copy").unwrap();
+    assert!(Arc::ptr_eq(
+        &vfs.resolve("/mnt/src").unwrap(),
+        &vfs.resolve("/copy").unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &vfs.resolve("/mnt/src/inner/deep").unwrap(),
+        &vfs.resolve("/copy/inner/deep").unwrap()
+    ));
+    assert!(
+        vfs.mounts()
+            .iter()
+            .any(|mount| mount.target() == "/copy/inner")
     );
 }

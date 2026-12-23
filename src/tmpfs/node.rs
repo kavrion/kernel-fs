@@ -155,23 +155,19 @@ impl TmpAccounting {
     }
 }
 
-/// Regular-file payload: logical length plus the contiguous backing grown on
-/// demand.
-///
-/// `len` is the file size reported by `stat` and used for tmpfs accounting;
-/// `bytes` only holds the highest byte range that has actually been written
-/// (or whose gap had to be materialized for a later write). `ftruncate` grows
-/// `len` without allocating, so sparse files (for example 64 MiB PulseAudio
-/// shared-memory ring buffers) cost no heap until pages are written.
+/// Regular-file payload: logical length plus page-sized chunks grown on
+/// demand. Large writes never require one huge contiguous heap allocation.
 pub(super) struct TmpFile {
-    bytes: Vec<u8>,
+    pages: BTreeMap<usize, Vec<u8>>,
     len: usize,
 }
+
+pub(super) const TMPFS_PAGE_SIZE: usize = 4096;
 
 impl TmpFile {
     pub(super) const fn new() -> Self {
         Self {
-            bytes: Vec::new(),
+            pages: BTreeMap::new(),
             len: 0,
         }
     }
@@ -180,43 +176,80 @@ impl TmpFile {
         self.len
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
-        &self.bytes
+    pub(super) fn read_at(&self, offset: usize, buf: &mut [u8]) -> usize {
+        if offset >= self.len || buf.is_empty() {
+            return 0;
+        }
+        let count = buf.len().min(self.len - offset);
+        let mut done = 0;
+        while done < count {
+            let position = offset + done;
+            let index = position / TMPFS_PAGE_SIZE;
+            let within = position % TMPFS_PAGE_SIZE;
+            let chunk = (count - done).min(TMPFS_PAGE_SIZE - within);
+            let dst = &mut buf[done..done + chunk];
+            if let Some(page) = self.pages.get(&index) {
+                dst.copy_from_slice(&page[within..within + chunk]);
+            } else {
+                dst.fill(0);
+            }
+            done += chunk;
+        }
+        count
     }
 
-    pub(super) fn bytes_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.bytes
+    pub(super) fn write_at(&mut self, offset: usize, data: &[u8]) -> KernelResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(data.len())
+            .ok_or(KernelError::InvalidArgument)?;
+        let first_page = offset / TMPFS_PAGE_SIZE;
+        let last_page = (end - 1) / TMPFS_PAGE_SIZE;
+        let mut missing: Vec<(usize, Vec<u8>)> = Vec::new();
+        for index in first_page..=last_page {
+            if self.pages.contains_key(&index) {
+                continue;
+            }
+            missing.try_reserve(1).map_err(|_| KernelError::NoMemory)?;
+            let mut page = Vec::new();
+            page.try_reserve_exact(TMPFS_PAGE_SIZE)
+                .map_err(|_| KernelError::NoMemory)?;
+            page.resize(TMPFS_PAGE_SIZE, 0);
+            missing.push((index, page));
+        }
+        for (index, page) in missing {
+            self.pages.insert(index, page);
+        }
+        let mut done = 0;
+        while done < data.len() {
+            let position = offset + done;
+            let index = position / TMPFS_PAGE_SIZE;
+            let within = position % TMPFS_PAGE_SIZE;
+            let chunk = (data.len() - done).min(TMPFS_PAGE_SIZE - within);
+            let page = self.pages.get_mut(&index).ok_or(KernelError::NoMemory)?;
+            page[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
+            done += chunk;
+        }
+        Ok(())
     }
 
     pub(super) fn set_len(&mut self, len: usize) {
         self.len = len;
     }
 
-    /// Number of bytes currently materialized in the backing vector.
-    #[cfg(test)]
-    pub(super) fn stored(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Grow the backing vector to cover `end` bytes, zero-filling the gap
-    /// fallibly. Does not change `len` or accounting.
-    pub(super) fn materialize(&mut self, end: usize) -> KernelResult<()> {
-        if end <= self.bytes.len() {
-            return Ok(());
-        }
-        let extra = end - self.bytes.len();
-        self.bytes
-            .try_reserve(extra)
-            .map_err(|_| KernelError::NoMemory)?;
-        self.bytes.resize(end, 0);
-        Ok(())
-    }
-
     /// Truncate the materialized backing to `len` bytes.
     pub(super) fn truncate_backing(&mut self, len: usize) {
-        if len < self.bytes.len() {
-            self.bytes.truncate(len);
+        let boundary = len / TMPFS_PAGE_SIZE;
+        let inside = len % TMPFS_PAGE_SIZE;
+        if inside != 0
+            && let Some(page) = self.pages.get_mut(&boundary)
+        {
+            page[inside..].fill(0);
         }
+        let remove_from = if inside == 0 { boundary } else { boundary + 1 };
+        self.pages.retain(|&index, _| index < remove_from);
     }
 }
 
@@ -436,23 +469,56 @@ impl Drop for TmpInode {
 
 #[cfg(test)]
 mod tests {
-    use super::TmpFile;
+    use super::{TMPFS_PAGE_SIZE, TmpFile};
+
+    #[test]
+    fn large_writes_are_split_into_bounded_pages() {
+        let mut file = TmpFile::new();
+        let len = 2 * 1024 * 1024 + 123;
+        file.set_len(len);
+        let mut data = vec![0; len];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        file.write_at(0, &data).unwrap();
+        assert_eq!(file.pages.len(), len.div_ceil(TMPFS_PAGE_SIZE));
+        assert!(
+            file.pages
+                .values()
+                .all(|page| page.len() == TMPFS_PAGE_SIZE)
+        );
+        let mut readback = vec![0; len];
+        assert_eq!(file.read_at(0, &mut readback), len);
+        assert_eq!(readback, data);
+    }
 
     #[test]
     fn sparse_file_materializes_only_written_ranges() {
         let mut file = TmpFile::new();
         file.set_len(64 * 1024 * 1024);
         assert_eq!(file.len(), 64 * 1024 * 1024);
-        assert_eq!(file.stored(), 0);
+        assert!(file.pages.is_empty());
 
-        file.materialize(16).unwrap();
-        file.bytes_mut()[..2].copy_from_slice(b"hi");
-        assert_eq!(file.stored(), 16);
-        assert_eq!(&file.bytes()[..4], b"hi\0\0");
+        file.write_at(0, b"hi").unwrap();
+        let mut head = [0xffu8; 4];
+        assert_eq!(file.read_at(0, &mut head), 4);
+        assert_eq!(&head, b"hi\0\0");
+        assert_eq!(file.pages.len(), 1);
 
-        file.truncate_backing(8);
-        assert_eq!(file.stored(), 8);
-        file.truncate_backing(4);
-        assert_eq!(file.stored(), 4);
+        let far = 3 * TMPFS_PAGE_SIZE + 5;
+        file.write_at(far, b"xy").unwrap();
+        assert_eq!(file.pages.len(), 2);
+        let mut tail = [0u8; 2];
+        assert_eq!(file.read_at(far, &mut tail), 2);
+        assert_eq!(&tail, b"xy");
+
+        file.truncate_backing(far + 1);
+        assert_eq!(file.pages.len(), 2);
+        assert_eq!(file.pages[&3][6], 0);
+        file.truncate_backing(2);
+        assert_eq!(file.pages.len(), 1);
+        let mut reduced = [0xffu8; 4];
+        assert_eq!(file.read_at(0, &mut reduced), 4);
+        assert_eq!(&reduced, b"hi\0\0");
     }
 }

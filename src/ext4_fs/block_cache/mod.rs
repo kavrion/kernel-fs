@@ -201,6 +201,12 @@ impl BlockCache {
             return Err(KernelError::NoMemory);
         }
 
+        if prefetch > 1
+            && let Some(end) = block_index.checked_add(prefetch as u64)
+            && self.dirty.range(block_index..end).next().is_some()
+        {
+            self.flush_dirty(inner, device_block_size)?;
+        }
         let mut loaded_count = prefetch;
         if prefetch > 1 {
             match inner.read_blocks(first_device_block, &mut self.scratch[..prefetch_bytes]) {
