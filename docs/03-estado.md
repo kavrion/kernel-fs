@@ -220,10 +220,10 @@ identidad Kavrion (`kernel-abi::identity`, `SYSNAME=Linux`, release
 autoinstalación `cidata`) quedaron cerrados el 2026-12-17. El live Kavrion real
 (ISO9660/SquashFS/loop/overlay, initramfs live, KBI UEFI) está cerrado y
 validado en libvirt (`live`, `auto` core e `installed`) con la ISO final
-`out/kavrion-live-final31/kavrion-2026.12.20-x86_64.iso` (SHA-256
-`7129e16a0f50289fda91493f78b4eb6b5cf2033581aa6d5d6def20df2165e86e`),
-reproducible bit a bit en `out/kavrion-live-final32/`; la autoinstalación core
-bajó a ~8,5 min (ciclo `--phase all` 8 min 52 s). Los sockets ICMP
+`out/kavrion-live-final57/kavrion-2026.12.20-x86_64.iso` (SHA-256
+`b45af54df3224c6f91a8db6efaa905f4fb70f16352c02eb149217815c4d06c94`),
+reproducible bit a bit en `out/kavrion-live-final58/`; la autoinstalación core
+bajó a ~12 min 50 s (ciclo `--phase all` 13 min 53 s). Los sockets ICMP
 `SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range` funcionan; faltan los errores ICMP
 completos. Siguen como límites conocidos el DNS externo no verificable en el
 entorno, LUKS/btrfs fuera del MVP, el Warning/taint old-kernel de systemd por

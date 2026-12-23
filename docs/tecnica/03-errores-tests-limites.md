@@ -184,10 +184,10 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   del 2026-12-20) quedaron cerrados el 2026-12-17. El live Kavrion real
   (ISO9660/SquashFS/loop/overlay, initramfs live, KBI UEFI) está cerrado y
   validado en libvirt con la ISO final
-  `out/kavrion-live-final31/kavrion-2026.12.20-x86_64.iso` (SHA-256
-  `7129e16a0f50289fda91493f78b4eb6b5cf2033581aa6d5d6def20df2165e86e`),
-  reproducible en `out/kavrion-live-final32/`; la autoinstalación core bajó a
-  ~8,5 min tras amortiguar la extracción de `xpm` con `BufWriter` de 1 MiB y
+  `out/kavrion-live-final57/kavrion-2026.12.20-x86_64.iso` (SHA-256
+  `b45af54df3224c6f91a8db6efaa905f4fb70f16352c02eb149217815c4d06c94`),
+  reproducible en `out/kavrion-live-final58/`; la autoinstalación core bajó a
+  ~12 min 50 s tras amortiguar la extracción de `xpm` con `BufWriter` de 1 MiB y
   `parallel_downloads = 32`. Los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y
   `ping_group_range` funcionan; faltan los errores ICMP completos, el DNS
   externo no es verificable en el entorno, systemd mantiene el Warning/taint
