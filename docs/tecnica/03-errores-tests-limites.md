@@ -184,16 +184,15 @@ con `KernelError::Abi(Errno::E*)`. Todas las APIs públicas devuelven
   del 2026-12-20) quedaron cerrados el 2026-12-17. El live Kavrion real
   (ISO9660/SquashFS/loop/overlay, initramfs live, KBI UEFI) está cerrado y
   validado en libvirt con la ISO final
-  `out/kavrion-live-final57/kavrion-2026.12.20-x86_64.iso` (SHA-256
-  `b45af54df3224c6f91a8db6efaa905f4fb70f16352c02eb149217815c4d06c94`),
-  reproducible en `out/kavrion-live-final58/`; la autoinstalación core bajó a
-  ~12 min 50 s tras amortiguar la extracción de `xpm` con `BufWriter` de 1 MiB y
+  `out/kavrion-live-final65/kavrion-2026.12.20-x86_64.iso` (SHA-256
+  `616997ff3358909a37fbee90251b6f1ecc8ce667f5e96a9510e171d2924cb665`),
+  reproducible en `out/kavrion-live-final66/`; la autoinstalación core bajó a
+  ~12 min 20 s tras amortiguar la extracción de `xpm` con `BufWriter` de 1 MiB y
   `parallel_downloads = 32`. Los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y
   `ping_group_range` funcionan; faltan los errores ICMP completos, el DNS
   externo no es verificable en el entorno, systemd mantiene el Warning/taint
   old-kernel por versión numérica `0.1.0` y polkit/ACL de journal tienen
-  limitaciones. Quedan pendientes el E2E interactivo full/Hyprland con el live
-  Kavrion, el release firmado y el hardware físico UEFI/Secure Boot/TPM.
+  limitaciones. El E2E interactivo full/Hyprland y el login gráfico SDDM están validados con `final65`; quedan pendientes el release firmado y el hardware físico UEFI/Secure Boot/TPM.
 - cgroup2 es un árbol en memoria sin controladores reales: `memory.current`,
   `memory.peak`, `memory.stat`, `memory.events` y `pids.peak` son constantes o
   contadores de laboratorio; `memory.max`/`high`/`low`/`min`,

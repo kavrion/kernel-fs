@@ -220,15 +220,14 @@ identidad Kavrion (`kernel-abi::identity`, `SYSNAME=Linux`, release
 autoinstalación `cidata`) quedaron cerrados el 2026-12-17. El live Kavrion real
 (ISO9660/SquashFS/loop/overlay, initramfs live, KBI UEFI) está cerrado y
 validado en libvirt (`live`, `auto` core e `installed`) con la ISO final
-`out/kavrion-live-final57/kavrion-2026.12.20-x86_64.iso` (SHA-256
-`b45af54df3224c6f91a8db6efaa905f4fb70f16352c02eb149217815c4d06c94`),
-reproducible bit a bit en `out/kavrion-live-final58/`; la autoinstalación core
-bajó a ~12 min 50 s (ciclo `--phase all` 13 min 53 s). Los sockets ICMP
+`out/kavrion-live-final65/kavrion-2026.12.20-x86_64.iso` (SHA-256
+`616997ff3358909a37fbee90251b6f1ecc8ce667f5e96a9510e171d2924cb665`),
+reproducible bit a bit en `out/kavrion-live-final66/`; la autoinstalación core
+bajó a ~12 min 20 s (ciclo `--phase all` 13 min 25 s). Los sockets ICMP
 `SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range` funcionan; faltan los errores ICMP
 completos. Siguen como límites conocidos el DNS externo no verificable en el
 entorno, LUKS/btrfs fuera del MVP, el Warning/taint old-kernel de systemd por
-versión numérica `0.1.0` y las limitaciones de polkit/ACL de journal. Quedan
-pendientes el E2E interactivo full/Hyprland con el live Kavrion, el release
+versión numérica `0.1.0` y las limitaciones de polkit/ACL de journal. El E2E interactivo full/Hyprland y el login gráfico SDDM están validados; quedan pendientes el release
 firmado y la validación en hardware físico UEFI/Secure Boot/TPM.
 
 ## Extensiones de escritorio (2026-12-19)
