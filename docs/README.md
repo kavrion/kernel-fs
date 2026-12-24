@@ -295,9 +295,9 @@ Límites actuales:
   (`/dev/loop-control`, `LOOP_SET_FD`, `LOOP_SET_STATUS64`, `LOOP_CLR_FD`) y
   overlay están implementados y son la base del live Kavrion; el sistema
   instalado arranca con Kavrion sobre ext4 sin journal. La ISO final validada es
-  `out/kavrion-live-final57/kavrion-2026.12.20-x86_64.iso` (SHA-256
-  `b45af54df3224c6f91a8db6efaa905f4fb70f16352c02eb149217815c4d06c94`),
-  reproducible bit a bit en `out/kavrion-live-final58/` y validada en libvirt
+  `out/kavrion-live-final65/kavrion-2026.12.20-x86_64.iso` (SHA-256
+  `616997ff3358909a37fbee90251b6f1ecc8ce667f5e96a9510e171d2924cb665`),
+  reproducible bit a bit en `out/kavrion-live-final66/` y validada en libvirt
   (`live`, `auto` core e `installed`).
 - ext4 persiste datos, namespace, `mode`/`uid`/`gid`/`atime`/`mtime`/`ctime`,
   `nlink`, `size`/`i_blocks`, xattrs (incluido `security.capability` y ACLs) y
@@ -422,11 +422,11 @@ directorios de ext4; QEMU/OVMF/KVM de ~41 s a ~28 s de pared) y `xinstall`
 (validación post-instalación y autoinstalación `cidata`) quedaron cerrados el
 2026-12-17. El live Kavrion real (ISO9660/SquashFS/loop/overlay, initramfs live
 y KBI UEFI) y el ciclo `xinstall` se cerraron después: la ISO final
-`out/kavrion-live-final57/kavrion-2026.12.20-x86_64.iso` (SHA-256
-`b45af54df3224c6f91a8db6efaa905f4fb70f16352c02eb149217815c4d06c94`) es
-reproducible bit a bit (`out/kavrion-live-final58/`) y pasó libvirt `live`,
-`auto` core e `installed`; la autoinstalación core bajó a ~12 min 50 s (ciclo
-`--phase all` 13 min 53 s) tras amortiguar la extracción de `xpm` con
+`out/kavrion-live-final65/kavrion-2026.12.20-x86_64.iso` (SHA-256
+`616997ff3358909a37fbee90251b6f1ecc8ce667f5e96a9510e171d2924cb665`) es
+reproducible bit a bit (`out/kavrion-live-final66/`) y pasó libvirt `live`,
+`auto` core e `installed`; la autoinstalación core bajó a ~12 min 20 s (ciclo
+`--phase all` 13 min 25 s) tras amortiguar la extracción de `xpm` con
 `BufWriter` de 1 MiB y bins por tamaño en el heap del kernel
 (`free-list-alloc`). Correcciones de kernel-fs cubiertas por tests: ACL POSIX
 en ext4-ro (`system.posix_acl_access/default` con nombre vacío y bloque
@@ -438,13 +438,13 @@ en `kernel`. Los sockets ICMP `SOCK_DGRAM`/`SOCK_RAW` y `ping_group_range`
 funcionan; faltan los errores ICMP completos. Límites conocidos: DNS externo
 no verificable en el entorno, LUKS/btrfs fuera del MVP, Warning/taint
 old-kernel de systemd por la versión numérica `0.1.0` y limitaciones de
-polkit/ACL de journal. El E2E interactivo full/Hyprland con `final57` completó
+polkit/ACL de journal. El E2E interactivo full/Hyprland con `final65` completó
 paquetes/AUR y provisión (el wrapper de 3 h agotó el tiempo en `x setup --user`
 y la finalización se completó manualmente); el disco instalado arranca con
-SDDM activo, pero el login gráfico Hyprland queda pendiente por el fallo del
-bus de usuario `dbus-broker` (`launcher_add_listener ... Invalid argument`).
-Quedan pendientes ese bus de usuario, el release firmado y el hardware físico
-UEFI/Secure Boot/TPM.
+SDDM activo y el login gráfico Hyprland vía SDDM funciona con contraseña y con
+autologin (Hyprland 0.57.2 + Quickshell), tras resolver el bus de usuario
+`dbus-broker` y los sockets Unix/inotify afectados. Quedan pendientes el
+release firmado y el hardware físico UEFI/Secure Boot/TPM.
 
 ## Documentos relacionados y mantenimiento
 
